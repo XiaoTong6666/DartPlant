@@ -73,6 +73,7 @@ extern "C" uint64_t dartplant_module_external_ordinary_probe();
 extern "C" uint64_t dartplant_module_physical_mapping_control();
 extern "C" uint8_t dartplant_lsposed_native_host_ready();
 extern "C" uint8_t dartplant_lsposed_native_backend_selftest();
+extern "C" uint8_t dartplant_lsposed_native_reinstall_host_api();
 
 namespace {
 
@@ -1774,12 +1775,19 @@ extern "C" __attribute__((visibility("default"))) uint64_t dartplant_module_exte
         return Fail("entry_contract", DARTPLANT_INVALID_ARGUMENT);
     }
     if (dartplant_is_initialized() == 0) {
+        const bool guest_backend_prepared =
+            g_guest_backend_prepared.load(std::memory_order_acquire);
+        // dartplant_shutdown clears the old runtime's host binding. Native API
+        // v2 itself is still resident, but its local-gate adapter must be
+        // rebound before the next owner incarnation can call dartplant_init.
+        if (!guest_backend_prepared && dartplant_lsposed_native_host_ready() != 0 &&
+            dartplant_lsposed_native_reinstall_host_api() == 0) {
+            return Fail("native_v2_host_reinstall", DARTPLANT_HOST_API_UNAVAILABLE);
+        }
         const DartPlantInitInfo init = {
             .struct_size = sizeof(DartPlantInitInfo),
             .version = DARTPLANT_INIT_API_VERSION,
-            .host_api = g_guest_backend_prepared.load(std::memory_order_acquire)
-                            ? dartplant_dobby_host_api()
-                            : nullptr,
+            .host_api = guest_backend_prepared ? dartplant_dobby_host_api() : nullptr,
             .artifact_bundle = nullptr,
             .app_module_name = nullptr,
             .runtime_module_name = nullptr,

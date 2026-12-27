@@ -78,6 +78,41 @@ struct LsposedHostState {
 
 LsposedHostState g_host;
 
+enum class NativeUnhookConvention : uint32_t {
+    kUnverified = 0,
+    kZeroMeansSuccess = 1,
+    kOneMeansSuccess = 2,
+};
+
+std::atomic<NativeUnhookConvention> g_native_unhook_convention{NativeUnhookConvention::kUnverified};
+
+const char* NativeUnhookConventionName(NativeUnhookConvention convention) {
+    switch (convention) {
+    case NativeUnhookConvention::kZeroMeansSuccess:
+        return "zero_success";
+    case NativeUnhookConvention::kOneMeansSuccess:
+        return "one_success";
+    case NativeUnhookConvention::kUnverified:
+        return "unverified";
+    }
+    return "invalid";
+}
+
+int HostHook(void* user_data, void* target, void* replacement, void** backup);
+int HostUnhook(void* user_data, void* target);
+
+void InstallLsposedHostApi() {
+    const DartPlantHostApi host_api = {
+        .struct_size = sizeof(DartPlantHostApi),
+        .version = DARTPLANT_HOST_API_VERSION,
+        .user_data = &g_host,
+        .hook = HostHook,
+        .unhook = HostUnhook,
+        .hook_with_publication = nullptr,
+    };
+    dartplant::InstallHostApi(&host_api, dartplant::HostPublicationPolicy::kLocalGate);
+}
+
 #if defined(DARTPLANT_FIXED_VM_FAMILY)
 // Test-only preflight: the framework must be able to unhook its *own* two
 // Dobby entries in either order. The first entry is intentionally removed
@@ -117,11 +152,20 @@ int HostHook(void* user_data, void* target, void* replacement, void** backup) {
 
 int HostUnhook(void* user_data, void* target) {
     const auto* host = static_cast<const LsposedHostState*>(user_data);
-    const int status = host == nullptr || host->unhook == nullptr ? -1 : host->unhook(target);
+    const int raw_status = host == nullptr || host->unhook == nullptr ? -1 : host->unhook(target);
+    const auto convention = g_native_unhook_convention.load(std::memory_order_acquire);
+    // When the fixture's startup self-test proves a host-specific convention,
+    // translate its success value into DartPlant's 0-success host contract.
+    // Otherwise preserve the existing 0-success interpretation instead of
+    // guessing that an arbitrary nonzero value means success.
+    const int status =
+        convention == NativeUnhookConvention::kZeroMeansSuccess  ? (raw_status == 0 ? 0 : -1)
+        : convention == NativeUnhookConvention::kOneMeansSuccess ? (raw_status == 1 ? 0 : -1)
+                                                                 : raw_status;
     __android_log_print(status == 0 ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kLogTag,
-                        "DARTPLANT_HOST {event=native_v2_unhook, status=%d, target=%p, "
-                        "unhook_callback=%p}",
-                        status, target,
+                        "DARTPLANT_HOST {event=native_v2_unhook, status=%d, raw_status=%d, "
+                        "convention=%s, target=%p, unhook_callback=%p}",
+                        status, raw_status, NativeUnhookConventionName(convention), target,
                         host == nullptr ? nullptr : reinterpret_cast<void*>(host->unhook));
     return status;
 }
@@ -157,8 +201,31 @@ extern "C" __attribute__((visibility("default"))) uint8_t dartplant_lsposed_nati
     return g_initialized.load(std::memory_order_acquire) ? 1 : 0;
 }
 
-extern "C" __attribute__((visibility("default"))) void
-dartplant_lsposed_native_close_callback_admission() {
+// dartplant_shutdown intentionally clears the current process host binding.
+// The framework's Native API v2 callbacks remain valid for the process
+// lifetime, so an owner-incarnation rebootstrap must explicitly reinstall the
+// adapter binding rather than relying on the previous runtime's borrowed one.
+#if defined(DARTPLANT_FIXED_VM_FAMILY)
+extern "C"
+    __attribute__((visibility("default"))) uint8_t dartplant_lsposed_native_reinstall_host_api() {
+    if (!g_initialized.load(std::memory_order_acquire) || g_host.hook == nullptr ||
+        g_host.unhook == nullptr ||
+        g_native_unhook_convention.load(std::memory_order_acquire) ==
+            NativeUnhookConvention::kUnverified) {
+        return 0;
+    }
+    InstallLsposedHostApi();
+    __android_log_print(
+        ANDROID_LOG_INFO, kLogTag,
+        "DARTPLANT_HOST {event=native_host_reinstall, state=pass, "
+        "convention=%s}",
+        NativeUnhookConventionName(g_native_unhook_convention.load(std::memory_order_acquire)));
+    return 1;
+}
+#endif
+
+extern "C" __attribute__((
+    visibility("default"))) void dartplant_lsposed_native_close_callback_admission() {
     CloseLoaderCallbackAdmission();
 }
 
@@ -196,19 +263,65 @@ extern "C"
         reinterpret_cast<Probe>(target_a)(5) == 15 && reinterpret_cast<Probe>(target_b)(5) == 25 &&
         reinterpret_cast<Probe>(backup_a)(5) == 6 && reinterpret_cast<Probe>(backup_b)(5) == 6;
     const int unhook_a = hook_a == 0 ? g_host.unhook(target_a) : -1;
+    // A second call on an already restored target is a no-op diagnostic. It
+    // helps distinguish a host's nonzero-success convention from a generic
+    // positive failure status without changing any production hook state.
+    const int repeat_unhook_a = hook_a == 0 ? g_host.unhook(target_a) : -1;
     const int unhook_b = hook_b == 0 ? g_host.unhook(target_b) : -1;
-    const bool restored = unhook_a == 0 && unhook_b == 0 &&
-                          reinterpret_cast<Probe>(target_a)(5) == 6 &&
-                          reinterpret_cast<Probe>(target_b)(5) == 6;
-    g_selftest_passed = hook_proved && restored;
-    __android_log_print(g_selftest_passed ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kLogTag,
-                        "DARTPLANT_HOST {event=native_v2_selftest, state=%s, "
-                        "hook_a=%d, hook_b=%d, unhook_a=%d, unhook_b=%d, "
-                        "backup_a=%u, backup_b=%u, hook_proved=%u, restored=%u}",
-                        g_selftest_passed ? "pass" : "fail", hook_a, hook_b, unhook_a, unhook_b,
-                        static_cast<unsigned>(backup_a != nullptr),
-                        static_cast<unsigned>(backup_b != nullptr),
-                        static_cast<unsigned>(hook_proved), static_cast<unsigned>(restored));
+    // Observe actual target behavior even if the host reports unhook failure.
+    // The return status alone cannot tell us whether the patch remained live.
+    const uint64_t after_unhook_a = reinterpret_cast<Probe>(target_a)(5);
+    const uint64_t after_unhook_b = reinterpret_cast<Probe>(target_b)(5);
+    const bool restored_calls = after_unhook_a == 6 && after_unhook_b == 6;
+    // Diagnostic only: a nonzero host status must not be silently accepted,
+    // but if both targets behave as restored, test whether rebind works.
+    int rehook_a = -1;
+    int reunhook_a = -1;
+    uint64_t rebound_a = 0;
+    uint64_t after_reunhook_a = 0;
+    bool rebound_proved = false;
+    if (hook_proved && restored_calls) {
+        void* rebound_backup = nullptr;
+        rehook_a = g_host.hook(target_a, replace_a, &rebound_backup);
+        if (rehook_a == 0) {
+            rebound_a = reinterpret_cast<Probe>(target_a)(5);
+            rebound_proved = rebound_backup != nullptr && rebound_a == 15 &&
+                             reinterpret_cast<Probe>(rebound_backup)(5) == 6;
+            reunhook_a = g_host.unhook(target_a);
+            after_reunhook_a = reinterpret_cast<Probe>(target_a)(5);
+        }
+    }
+    const bool zero_success_convention =
+        unhook_a == 0 && repeat_unhook_a != 0 && unhook_b == 0 && reunhook_a == 0;
+    const bool one_success_convention =
+        unhook_a == 1 && repeat_unhook_a == 0 && unhook_b == 1 && reunhook_a == 1;
+    const bool status_contract_proved = zero_success_convention || one_success_convention;
+    const bool rebound_cleanup_proved = rehook_a == 0 && rebound_proved && after_reunhook_a == 6;
+    const bool restored = restored_calls && rebound_cleanup_proved;
+    g_selftest_passed = hook_proved && restored && status_contract_proved;
+    const auto convention = !g_selftest_passed        ? NativeUnhookConvention::kUnverified
+                            : zero_success_convention ? NativeUnhookConvention::kZeroMeansSuccess
+                                                      : NativeUnhookConvention::kOneMeansSuccess;
+    g_native_unhook_convention.store(convention, std::memory_order_release);
+    __android_log_print(
+        g_selftest_passed ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kLogTag,
+        "DARTPLANT_HOST {event=native_v2_selftest, state=%s, "
+        "hook_a=%d, hook_b=%d, unhook_a=%d, repeat_unhook_a=%d, unhook_b=%d, "
+        "unhook_convention=%s, status_contract_proved=%u, "
+        "backup_a=%u, backup_b=%u, hook_proved=%u, "
+        "after_unhook_a=%llu, after_unhook_b=%llu, restored_calls=%u, "
+        "rehook_a=%d, rebound_a=%llu, rebound_proved=%u, "
+        "reunhook_a=%d, after_reunhook_a=%llu, hook_fn=%p, unhook_fn=%p, "
+        "restored=%u}",
+        g_selftest_passed ? "pass" : "fail", hook_a, hook_b, unhook_a, repeat_unhook_a, unhook_b,
+        NativeUnhookConventionName(convention), static_cast<unsigned>(status_contract_proved),
+        static_cast<unsigned>(backup_a != nullptr), static_cast<unsigned>(backup_b != nullptr),
+        static_cast<unsigned>(hook_proved), static_cast<unsigned long long>(after_unhook_a),
+        static_cast<unsigned long long>(after_unhook_b), static_cast<unsigned>(restored_calls),
+        rehook_a, static_cast<unsigned long long>(rebound_a), static_cast<unsigned>(rebound_proved),
+        reunhook_a, static_cast<unsigned long long>(after_reunhook_a),
+        reinterpret_cast<void*>(g_host.hook), reinterpret_cast<void*>(g_host.unhook),
+        static_cast<unsigned>(restored));
     return g_selftest_passed ? 1 : 0;
 }
 #endif
@@ -230,21 +343,13 @@ native_init(const DartPlantNativeApiEntries* entries) {
         .hook = entries->hook_func,
         .unhook = entries->unhook_func,
     };
-    const DartPlantHostApi host_api = {
-        .struct_size = sizeof(DartPlantHostApi),
-        .version = DARTPLANT_HOST_API_VERSION,
-        .user_data = &g_host,
-        .hook = HostHook,
-        .unhook = HostUnhook,
-        .hook_with_publication = nullptr,
-    };
     // The LSPosed/Vector Native API v2 implementations audited by DartPlant are
     // synchronous Dobby wrappers: a successful backup remains callable until
     // unhook, and every reported hook failure occurs before Dobby Commit().
     // They can still publish replacement before hook() returns its backup, so
     // DartPlant never exposes the real callback directly to that ABI. The
     // local publication gate remains closed until the call returns.
-    dartplant::InstallHostApi(&host_api, dartplant::HostPublicationPolicy::kLocalGate);
+    InstallLsposedHostApi();
     // Do not create the default runtime here: Vector/LSPosed calls native_init
     // while Flutter has not yet dlopened libflutter and libapp. The first
     // exact owner-thread FFI invocation creates the runtime after the images

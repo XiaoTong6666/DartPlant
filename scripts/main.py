@@ -26,6 +26,12 @@ from util import (
 
 
 def cmd_build(args: argparse.Namespace) -> None:
+    if args.target == "flutter":
+        flutter_cold_cmd.build_flutter_fixture(
+            flutter=args.flutter, build_mode=args.flutter_mode,
+            dobby_root=Path(args.dobby_root) if args.dobby_root else None,
+        )
+        return
     ctx = create_context(args.build_type, ndk_override=args.ndk)
     if args.target == "host":
         build_host(ctx, force=args.force)
@@ -49,6 +55,7 @@ def cmd_test(args: argparse.Namespace) -> None:
             build=not args.no_flutter_build,
             build_mode=args.flutter_mode,
             dobby_root=Path(args.dobby_root) if args.dobby_root else None,
+            preserve_device_state=args.preserve_device_state,
         )
         return
 
@@ -89,11 +96,13 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     build_parser = subparsers.add_parser("build")
-    build_parser.add_argument("target", choices=["host", "android", "all"])
+    build_parser.add_argument("target", choices=["host", "android", "all", "flutter"])
     build_parser.add_argument("-t", "--build-type", choices=BUILD_TYPE_TO_CMAKE, default="debug")
     build_parser.add_argument("--force", action="store_true")
     build_parser.add_argument("--ndk")
     build_parser.add_argument("--dobby-root")
+    build_parser.add_argument("--flutter")
+    build_parser.add_argument("--flutter-mode", choices=["release", "profile"], default="release")
     build_parser.set_defaults(func=cmd_build)
 
     test_parser = subparsers.add_parser("test")
@@ -110,6 +119,7 @@ def main() -> None:
     test_parser.add_argument("--rounds", type=int, default=10)
     test_parser.add_argument("--timeout", type=float, default=5.0)
     test_parser.add_argument("--no-flutter-build", action="store_true")
+    test_parser.add_argument("--preserve-device-state", action="store_true")
     test_parser.set_defaults(func=cmd_test)
 
     clean_parser = subparsers.add_parser("clean")

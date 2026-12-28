@@ -8,7 +8,14 @@ import subprocess as sp
 import time
 from pathlib import Path
 
-from common import ACTIVITY, ARM64_ABI, PACKAGE, RUNTIME_SCENARIOS, inspect_arm64_apk
+from common import (
+    ACTIVITY,
+    ARM64_ABI,
+    PACKAGE,
+    RUNTIME_SCENARIOS,
+    inspect_arm64_apk,
+    select_fixture_run_window,
+)
 
 
 def _adb(serial: str, *args: str) -> list[str]:
@@ -56,10 +63,17 @@ def _resolve_serial(requested: str | None) -> str:
     return devices[0]
 
 
-def _dump_logcat(serial: str, path: Path) -> None:
+def _logcat_command(serial: str, log_format: str, pid: str | None = None) -> list[str]:
+    command = _adb(serial, "logcat", "-d", "-v", log_format)
+    if pid is not None:
+        command.append(f"--pid={pid}")
+    return command
+
+
+def _dump_logcat(serial: str, path: Path, pid: str | None = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        text = _capture(_adb(serial, "logcat", "-d", "-v", "threadtime"), check=False)
+        text = _capture(_logcat_command(serial, "threadtime", pid), check=False)
     except Exception as error:  # Preserve runner metadata even when adb itself is gone.
         text = f"logcat collection failed: {error}\n"
     path.write_text(text, errors="replace")
@@ -177,13 +191,15 @@ def _clean_install(serial: str, apks: list[Path], *, timeout: float) -> str:
     return " | ".join(uninstall_attempts)
 
 
-def _launch_command(serial: str, test: str) -> list[str]:
+def _launch_command(
+    serial: str, test: str, run_id: str | None = None, finish_after_suite: bool = False
+) -> list[str]:
     # Keep runtime fixtures in fullscreen. Some vendor Android builds may
     # restore a freshly installed activity into freeform/multi-window and then
     # relaunch it once the final window configuration arrives. That starts a
     # second Dart runtime in the same process and contaminates cold lifecycle
     # proofs (notably deferred image-set state).
-    return _adb(
+    command = _adb(
         serial,
         "shell",
         "am",
@@ -197,6 +213,11 @@ def _launch_command(serial: str, test: str) -> list[str]:
         "dartplant_test",
         test,
     )
+    if run_id is not None:
+        command.extend(["--es", "dartplant_run_id", run_id])
+    if finish_after_suite:
+        command.extend(["--ez", "dartplant_finish_after_suite", "true"])
+    return command
 
 
 def _write_metadata(path: Path, metadata: dict[str, object]) -> None:
@@ -215,12 +236,26 @@ def main() -> int:
     parser.add_argument("--serial")
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--test", default="all", choices=("all", *RUNTIME_SCENARIOS))
+    parser.add_argument("--fixture-run-id", help="Require a matching run window in a compatible fixture")
+    parser.add_argument("--finish-after-suite", action="store_true",
+                        help="Require an observed normal Activity/Engine exit after the suite")
+    parser.add_argument("--preserve-device-state", action="store_true",
+                        help="Update in place and keep logcat; requires --fixture-run-id")
     parser.add_argument(
         "--runtime-tier", default="native", choices=("native", "translated-smoke")
     )
     args = parser.parse_args()
+    if args.preserve_device_state and not args.fixture_run_id:
+        parser.error("--preserve-device-state requires --fixture-run-id")
+    if args.finish_after_suite and not args.fixture_run_id:
+        parser.error("--finish-after-suite requires --fixture-run-id")
     if args.timeout <= 0:
         raise ValueError("--timeout must be greater than zero")
+    if (
+        args.fixture_run_id is not None
+        and select_fixture_run_window("", args.fixture_run_id).status == "invalid_expected_run_id"
+    ):
+        parser.error("invalid --fixture-run-id")
 
     metadata: dict[str, object] = {
         "package": PACKAGE,
@@ -228,7 +263,13 @@ def main() -> int:
         "test": args.test,
         "runtime_tier": args.runtime_tier,
     }
+    if args.fixture_run_id is not None:
+        metadata["fixture_run_id"] = args.fixture_run_id
+    if args.finish_after_suite:
+        metadata["host_exit_required"] = True
+        metadata["host_exit_observed"] = False
     serial: str | None = None
+    logcat_pid: str | None = None
     try:
         metadata["apk"] = inspect_arm64_apk(args.apk, args.deferred_apk)
         serial = _resolve_serial(args.serial)
@@ -268,12 +309,18 @@ def main() -> int:
         install_apks = [args.apk]
         if args.deferred_apk is not None:
             install_apks.append(args.deferred_apk)
-        metadata["uninstall"] = _clean_install(
-            serial, install_apks, timeout=install_timeout
-        )
+        if args.preserve_device_state:
+            metadata["install"] = _capture(
+                _adb(serial, "install-multiple", "-r", *(str(apk) for apk in install_apks)),
+                timeout=install_timeout,
+            )
+            metadata["preserved_device_state"] = True
+        else:
+            metadata["uninstall"] = _clean_install(serial, install_apks, timeout=install_timeout)
 
-        _capture(_adb(serial, "logcat", "-G", "16M"), check=False)
-        _capture(_adb(serial, "logcat", "-c"), check=False)
+        if not args.preserve_device_state:
+            _capture(_adb(serial, "logcat", "-G", "16M"), check=False)
+            _capture(_adb(serial, "logcat", "-c"), check=False)
         _capture(
             _adb(serial, "shell", "am", "force-stop", PACKAGE),
             check=False,
@@ -284,7 +331,10 @@ def main() -> int:
         # If we launch immediately, pidof may still report that stale process
         # and the runner can mistake its expected SIGKILL for a test crash.
         _wait_for_package_stopped(serial, timeout=launch_timeout)
-        launch = _capture(_launch_command(serial, args.test), timeout=launch_timeout)
+        launch = _capture(
+            _launch_command(serial, args.test, args.fixture_run_id, args.finish_after_suite),
+            timeout=launch_timeout
+        )
         metadata["launch"] = launch.strip()
 
         pid = ""
@@ -295,19 +345,38 @@ def main() -> int:
                 break
             time.sleep(0.1)
         metadata["pid"] = pid
+        if args.preserve_device_state and pid.isdecimal():
+            logcat_pid = pid
+            metadata["logcat_pid"] = pid
 
         deadline = time.monotonic() + args.timeout
         terminal_seen = False
         process_exited = False
         while time.monotonic() < deadline:
             current = _capture(
-                _adb(serial, "logcat", "-d", "-v", "brief"),
+                _logcat_command(serial, "brief", logcat_pid),
                 check=False,
                 timeout=20.0,
             )
             if '"event":"suite"' in current and (
                 '"state":"pass"' in current or '"state":"fail"' in current
+            ) and (
+                args.fixture_run_id is None
+                or select_fixture_run_window(current, args.fixture_run_id).status
+                == "window_scoped"
             ):
+                if args.finish_after_suite:
+                    owned = [line for line in current.splitlines()
+                             if "DPFixtureLifecycle" in line and
+                             f"run_id={args.fixture_run_id}" in line]
+                    metadata["host_exit_observed"] = all(
+                        any(f"event={event} " in line for line in owned)
+                        for event in ("engine_cleanup_return", "engine_will_destroy",
+                                      "activity_destroy_return")
+                    )
+                    if not metadata["host_exit_observed"]:
+                        time.sleep(0.1)
+                        continue
                 terminal_seen = True
                 break
             if pid:
@@ -331,7 +400,7 @@ def main() -> int:
         metadata["runner_error"] = str(error)
     finally:
         if serial is not None:
-            _dump_logcat(serial, args.log)
+            _dump_logcat(serial, args.log, logcat_pid)
             try:
                 _capture(_adb(serial, "shell", "am", "force-stop", PACKAGE), check=False)
             except Exception as cleanup_error:

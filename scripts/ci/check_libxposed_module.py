@@ -24,6 +24,7 @@ def main() -> int:
         "META-INF/xposed/native_init.list",
         "META-INF/xposed/scope.list",
         "lib/arm64-v8a/libdartplant.so",
+        "lib/arm64-v8a/libdartplant_lifecycle_fixture.so",
     }
     with zipfile.ZipFile(args.apk) as archive:
         names = set(archive.namelist())
@@ -72,6 +73,8 @@ def main() -> int:
         "dartplant_module_external_bootstrap",
         "dartplant_module_external_counts",
         "dartplant_module_physical_mapping_control",
+        "dartplant_fixture_loader_lifecycle",
+        "dartplant_lsposed_fixture_loader_counts",
         "Java_dev_dartplant_integration_DartPlantModule_nativeStatus",
     ):
         if not any(line.rstrip().endswith(f" {symbol}") and " GLOBAL " in line

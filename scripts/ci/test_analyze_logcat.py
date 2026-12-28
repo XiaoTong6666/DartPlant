@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import copy
 import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import analyze_logcat
 from capability_registry import mask as capability_mask
@@ -12,6 +14,15 @@ from common import COMMON_RUNTIME_SCENARIOS, RUNTIME_SCENARIOS
 
 def _event(**fields: object) -> str:
     return "I/DartPlant: DARTPLANT_CI " + json.dumps(fields, separators=(",", ":"))
+
+
+def _run_segment(run_id: str, token: str, lines: list[str]) -> list[str]:
+    def marker(event: str, **extra: str) -> str:
+        return "I/flutter: DPFixtureRun " + json.dumps(
+            {"event": event, "trace_token": token, **extra}
+        )
+
+    return [marker("begin"), marker("bind", run_id=run_id), *lines, marker("end")]
 
 
 def _metadata() -> dict[str, object]:
@@ -86,7 +97,28 @@ def _passing_lines() -> list[str]:
             )
         )
     for name in COMMON_RUNTIME_SCENARIOS + RUNTIME_SCENARIOS:
-        lines.append(_event(event="scenario", name=name, state="pass"))
+        fields: dict[str, object] = {}
+        if name == "hook_plan":
+            fields = dict(baseline=True, prepare=1, rollback=1, after_rollback=True,
+                          install=1, original_results=True, exact_callback_counts=1,
+                          remove_primary=1, observer_results=True, remove_observer=1,
+                          restored=True, no_callbacks_after_unhook=1)
+        elif name == "loader_lifecycle":
+            fields = {"receipt": 255}
+            lines.append(_event(event="loader_lifecycle", state="pass", receipt=255,
+                                binding_a_unhooks=2, binding_b_unhooks=0,
+                                safe_to_close=1, dart_owner_bound=False))
+        elif name == "host_teardown":
+            fields = dict(prepared=True, groups_drained=3, engines_remaining=0, cleanup_status=0)
+        elif name == "multi_isolate_group":
+            keys = [*(f"owner_{label}" for label in range(4, 8)),
+                    *(f"retired_{label}" for label in range(4, 8)),
+                    "three_live_groups", "distinct_epochs", "incompatible_handle",
+                    "invalid_retire_rejected", "duplicate_start_rejected", "survivor_c",
+                    "fresh_b", "c_reactivation", "fresh_c", "a_survives", "root_only",
+                    "engines_destroyed"]
+            fields = {"checks": dict.fromkeys(keys, True)}
+        lines.append(_event(event="scenario", name=name, state="pass", **fields))
     lines.append(
         _event(
             event="type_arguments",
@@ -141,6 +173,177 @@ class AnalyzeLogcatTest(unittest.TestCase):
     def test_passing_log(self) -> None:
         analysis = self._analyze(_passing_lines())
         self.assertTrue(analysis.passed, [check for check in analysis.checks if not check.passed])
+        receipt = analysis.fixture_coverage
+        self.assertTrue(receipt.requested_scope_verified)
+        self.assertTrue(receipt.full_scenario_set_verified)
+        self.assertEqual(receipt.runtime_tier, "native")
+        self.assertEqual(receipt.required_scenarios, len(COMMON_RUNTIME_SCENARIOS + RUNTIME_SCENARIOS))
+        self.assertEqual(receipt.verified_scenarios, receipt.required_scenarios)
+        self.assertEqual(receipt.semantic_function_coverage, "not_established")
+
+    def test_scenario_pass_label_requires_receipts(self) -> None:
+        for name in ("hook_plan", "multi_isolate_group", "loader_lifecycle", "host_teardown"):
+            with self.subTest(name=name):
+                lines = [_event(event="scenario", name=name, state="pass")
+                         if f'"name":"{name}"' in line else line for line in _passing_lines()]
+                self.assertFalse(self._analyze(lines).passed)
+
+    def test_hook_plan_requires_callback_and_rollback_proofs(self) -> None:
+        for invalid in ('"rollback":0', '"exact_callback_counts":0',
+                        '"original_results":false', '"no_callbacks_after_unhook":true'):
+            with self.subTest(invalid=invalid):
+                field = invalid.split(":")[0]
+                valid = field + (":true" if field == '"original_results"' else ":1")
+                lines = [line.replace(valid, invalid) if '"name":"hook_plan"' in line else line
+                         for line in _passing_lines()]
+                self.assertFalse(self._analyze(lines).passed)
+
+    def test_loader_unhook_must_use_original_binding(self) -> None:
+        lines = [line.replace('"binding_b_unhooks":0', '"binding_b_unhooks":1')
+                 for line in _passing_lines()]
+        self.assertFalse(self._analyze(lines).passed)
+
+    def test_suite_success_does_not_prove_host_exit(self) -> None:
+        metadata = dict(_metadata(), host_exit_required=True, host_exit_observed=False)
+        self.assertFalse(self._analyze(_passing_lines(), metadata=metadata).passed)
+        metadata["host_exit_observed"] = True
+        self.assertTrue(self._analyze(_passing_lines(), metadata=metadata).passed)
+
+    def test_fixture_receipt_missing_suite_is_not_verified(self) -> None:
+        lines = [line for line in _passing_lines() if '"event":"suite"' not in line]
+        analysis = self._analyze(lines)
+        receipt = analysis.fixture_coverage
+        self.assertEqual(receipt.verified_scenarios, receipt.required_scenarios)
+        self.assertFalse(receipt.requested_scope_verified)
+        self.assertFalse(receipt.full_scenario_set_verified)
+
+    def test_fixture_receipt_missing_scenario_is_not_verified(self) -> None:
+        lines = [
+            line
+            for line in _passing_lines()
+            if not ('"event":"scenario"' in line and '"name":"multi_engine"' in line)
+        ]
+        analysis = self._analyze(lines)
+        receipt = analysis.fixture_coverage
+        self.assertEqual(receipt.verified_scenarios, receipt.required_scenarios - 1)
+        self.assertFalse(receipt.requested_scope_verified)
+        self.assertFalse(receipt.full_scenario_set_verified)
+
+    def test_fixture_receipt_is_serialized(self) -> None:
+        analysis = self._analyze(_passing_lines())
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "report.json"
+            analyze_logcat._write_json(output, analysis)
+            receipt = json.loads(output.read_text())["fixture_coverage"]
+        self.assertTrue(receipt["full_scenario_set_verified"])
+        self.assertEqual(receipt["semantic_function_coverage"], "not_established")
+        self.assertIn("Semantic function coverage: not established", analyze_logcat._markdown(analysis))
+
+    def test_fixture_phase_success_does_not_replace_missing_artifact_event(self) -> None:
+        lines = [
+            line for line in _passing_lines() if '"event":"artifact_lifecycle"' not in line
+        ]
+        lines.append('I/flutter: DPFixturePhase {"phase":"artifact_check_return","ok":true}')
+        analysis = self._analyze(lines)
+        self.assertFalse(analysis.passed)
+        self.assertIsNotNone(analysis.fixture_phase)
+        assert analysis.fixture_phase is not None
+        self.assertTrue(analysis.fixture_phase.artifact_check_returned)
+        self.assertFalse(analysis.fixture_phase.artifact_event_observed)
+        self.assertEqual(analysis.fixture_phase.status, "success_without_pass_event")
+
+    def test_fixture_phase_success_with_observed_artifact_event(self) -> None:
+        lines = _passing_lines()
+        lines.append('I/flutter: DPFixturePhase {"phase":"artifact_check_return","ok":true}')
+        analysis = self._analyze(lines)
+        self.assertTrue(analysis.passed)
+        assert analysis.fixture_phase is not None
+        self.assertEqual(analysis.fixture_phase.status, "success_with_pass_event")
+        self.assertTrue(analysis.fixture_phase.artifact_pass_event_observed)
+
+    def test_fixture_phase_duplicate_return_is_ambiguous(self) -> None:
+        lines = _passing_lines()
+        lines.extend(
+            [
+                'I/flutter: DPFixturePhase {"phase":"artifact_check_return","ok":true}',
+                'I/flutter: DPFixturePhase {"phase":"artifact_check_return","ok":false}',
+            ]
+        )
+        analysis = self._analyze(lines)
+        assert analysis.fixture_phase is not None
+        self.assertIsNone(analysis.fixture_phase.artifact_check_returned)
+        self.assertEqual(analysis.fixture_phase.status, "return_not_unambiguously_observed")
+
+    def test_fixture_run_window_does_not_borrow_prior_artifact_event(self) -> None:
+        old = _run_segment("run-old", "old", _passing_lines())
+        new_lines = [
+            line for line in _passing_lines() if '"event":"artifact_lifecycle"' not in line
+        ]
+        new_lines.append(
+            'I/flutter: DPFixturePhase {"phase":"artifact_check_return","ok":true,"trace_token":"new"}'
+        )
+        new = _run_segment("run-new", "new", new_lines)
+        metadata = {**_metadata(), "fixture_run_id": "run-new"}
+        analysis = self._analyze(old + new, metadata)
+        self.assertFalse(analysis.passed)
+        assert analysis.fixture_run is not None
+        assert analysis.fixture_phase is not None
+        self.assertEqual(analysis.fixture_run.status, "window_scoped")
+        self.assertEqual(analysis.fixture_phase.status, "success_without_pass_event")
+        self.assertFalse(
+            next(check for check in analysis.checks if check.name == "Artifact lifecycle").passed
+        )
+
+    def test_fixture_run_window_can_select_complete_second_run(self) -> None:
+        old = _run_segment("run-old", "old", _passing_lines())
+        new = _run_segment("run-new", "new", _passing_lines())
+        metadata = {**_metadata(), "fixture_run_id": "run-new"}
+        analysis = self._analyze(old + new, metadata)
+        self.assertTrue(analysis.passed)
+        assert analysis.fixture_run is not None
+        self.assertEqual(analysis.fixture_run.status, "window_scoped")
+
+    def test_overlapping_activity_diagnostics_do_not_borrow_prior_evidence(self) -> None:
+        old = _run_segment("run-old", "old", _passing_lines())
+        new_lines = [
+            line for line in _passing_lines() if '"event":"artifact_lifecycle"' not in line
+        ]
+        new_lines.append(
+            "I/DPFixtureLifecycle: activity=1 event=activity_destroy_return run_id=run-old"
+        )
+        new = _run_segment("run-new", "new", new_lines)
+        analysis = self._analyze(
+            old + new, {**_metadata(), "fixture_run_id": "run-new"}
+        )
+        self.assertFalse(analysis.passed)
+        assert analysis.fixture_run is not None
+        self.assertEqual(analysis.fixture_run.status, "foreign_activity_overlap")
+        self.assertFalse(
+            next(check for check in analysis.checks if check.name == "Artifact lifecycle").passed
+        )
+
+    def test_fixture_run_missing_end_fails_attribution_even_with_pass_suite(self) -> None:
+        lines = _run_segment("run-a", "a", _passing_lines())[:-1]
+        analysis = self._analyze(lines, {**_metadata(), "fixture_run_id": "run-a"})
+        self.assertFalse(analysis.passed)
+        self.assertFalse(
+            next(check for check in analysis.checks if check.name == "Fixture run attribution").passed
+        )
+
+    def test_incomplete_second_run_does_not_borrow_prior_suite_completion(self) -> None:
+        old = _run_segment("run-old", "old", _passing_lines())
+        partial = _run_segment(
+            "run-new", "new", [line for line in _passing_lines() if '"event":"suite"' not in line]
+        )[:-1]
+        analysis = self._analyze(
+            old + partial, {**_metadata(), "fixture_run_id": "run-new"}
+        )
+        self.assertFalse(analysis.passed)
+        assert analysis.fixture_run is not None
+        self.assertEqual(analysis.fixture_run.status, "end_missing")
+        self.assertFalse(
+            next(check for check in analysis.checks if check.name == "Suite completion").passed
+        )
 
     def test_mixed_runtime_provenance_fails(self) -> None:
         lines = _passing_lines()
@@ -455,6 +658,8 @@ class AnalyzeLogcatTest(unittest.TestCase):
         self.assertFalse(analysis.passed)
         failed = {check.name for check in analysis.checks if not check.passed}
         self.assertIn("Native ARM64 provenance", failed)
+        self.assertFalse(analysis.fixture_coverage.requested_scope_verified)
+        self.assertFalse(analysis.fixture_coverage.full_scenario_set_verified)
 
     def test_translated_smoke_accepts_x86_guest(self) -> None:
         metadata = copy.deepcopy(_metadata())
@@ -481,6 +686,11 @@ class AnalyzeLogcatTest(unittest.TestCase):
             runtime_tier="translated-smoke",
         )
         self.assertTrue(analysis.passed, [check for check in analysis.checks if not check.passed])
+        receipt = analysis.fixture_coverage
+        self.assertTrue(receipt.requested_scope_verified)
+        self.assertFalse(receipt.full_scenario_set_verified)
+        self.assertEqual(receipt.runtime_tier, "translated-smoke")
+        self.assertEqual(receipt.semantic_function_coverage, "not_established")
 
     def test_non_gc_selector_does_not_require_gc_legacy_markers(self) -> None:
         lines = _passing_lines()

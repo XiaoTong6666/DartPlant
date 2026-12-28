@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import struct
 import tempfile
 import unittest
@@ -12,7 +13,97 @@ from common import (
     APK_NATIVE_ENTRIES,
     ELF_MACHINE_AARCH64,
     inspect_arm64_apk,
+    select_fixture_run_window,
 )
+
+
+def _run_event(event: str, token: str, run_id: str | None = None) -> str:
+    payload = {"event": event, "trace_token": token}
+    if run_id is not None:
+        payload["run_id"] = run_id
+    return "I/flutter: DPFixtureRun " + json.dumps(payload)
+
+
+class FixtureRunWindowTest(unittest.TestCase):
+    def test_closed_window_is_selected(self) -> None:
+        lines = [
+            "unrelated earlier event",
+            _run_event("begin", "trace-a"),
+            _run_event("bind", "trace-a", "run-a"),
+            'I/flutter: DPFixturePhase {"phase":"first_frame","trace_token":"trace-a"}',
+            _run_event("end", "trace-a"),
+            "unrelated later event",
+        ]
+        result = select_fixture_run_window("\n".join(lines), "run-a")
+        self.assertEqual(result.status, "window_scoped")
+        self.assertEqual((result.start_line, result.end_line), (1, 4))
+
+    def test_missing_end_is_rejected(self) -> None:
+        lines = [_run_event("begin", "a"), _run_event("bind", "a", "run-a")]
+        result = select_fixture_run_window("\n".join(lines), "run-a")
+        self.assertEqual(result.status, "end_missing")
+        self.assertFalse(result.end_observed)
+        self.assertEqual((result.start_line, result.end_line), (0, 1))
+
+    def test_duplicate_binding_is_rejected(self) -> None:
+        lines = [
+            _run_event("begin", "a"),
+            _run_event("bind", "a", "run-a"),
+            _run_event("bind", "a", "run-a"),
+            _run_event("end", "a"),
+        ]
+        self.assertEqual(
+            select_fixture_run_window("\n".join(lines), "run-a").status,
+            "binding_ambiguous",
+        )
+
+    def test_other_activity_in_window_is_rejected(self) -> None:
+        lines = [
+            _run_event("begin", "a"),
+            "I/DPFixtureLifecycle: activity=1 event=activity_destroy_return run_id=run-old",
+            _run_event("bind", "a", "run-a"),
+            _run_event("end", "a"),
+        ]
+        self.assertEqual(
+            select_fixture_run_window("\n".join(lines), "run-a").status,
+            "foreign_activity_overlap",
+        )
+
+    def test_earlier_unfinished_run_is_rejected(self) -> None:
+        lines = [
+            _run_event("begin", "old"),
+            _run_event("begin", "a"),
+            _run_event("bind", "a", "run-a"),
+            _run_event("end", "a"),
+        ]
+        self.assertEqual(
+            select_fixture_run_window("\n".join(lines), "run-a").status,
+            "earlier_run_not_closed",
+        )
+
+    def test_foreign_phase_marker_is_rejected(self) -> None:
+        lines = [
+            _run_event("begin", "a"),
+            _run_event("bind", "a", "run-a"),
+            'I/flutter: DPFixturePhase {"phase":"artifact_check_return","trace_token":"old"}',
+            _run_event("end", "a"),
+        ]
+        self.assertEqual(
+            select_fixture_run_window("\n".join(lines), "run-a").status,
+            "foreign_phase_marker",
+        )
+
+    def test_malformed_run_marker_is_rejected(self) -> None:
+        lines = [
+            _run_event("begin", "a"),
+            _run_event("bind", "a", "run-a"),
+            "I/flutter: DPFixtureRun {",
+            _run_event("end", "a"),
+        ]
+        self.assertEqual(
+            select_fixture_run_window("\n".join(lines), "run-a").status,
+            "malformed_run_marker",
+        )
 
 
 def _elf64(machine: int = ELF_MACHINE_AARCH64) -> bytes:

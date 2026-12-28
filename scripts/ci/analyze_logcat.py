@@ -14,11 +14,21 @@ from typing import Iterable
 try:
     from .capability_registry import mask as capability_mask
     from .capability_registry import required_event_capabilities
-    from .common import COMMON_RUNTIME_SCENARIOS, RUNTIME_SCENARIOS
+    from .common import (
+        COMMON_RUNTIME_SCENARIOS,
+        RUNTIME_SCENARIOS,
+        FixtureRunWindow,
+        select_fixture_run_window,
+    )
 except ImportError:
     from capability_registry import mask as capability_mask
     from capability_registry import required_event_capabilities
-    from common import COMMON_RUNTIME_SCENARIOS, RUNTIME_SCENARIOS
+    from common import (
+        COMMON_RUNTIME_SCENARIOS,
+        RUNTIME_SCENARIOS,
+        FixtureRunWindow,
+        select_fixture_run_window,
+    )
 
 
 CI_PREFIX = "DARTPLANT_CI "
@@ -58,6 +68,29 @@ class Check:
 
 
 @dataclass(frozen=True)
+class FixtureCoverageReceipt:
+    """Evidence about the selected fixture run, not about a function's coverage."""
+
+    requested_scope: str
+    runtime_tier: str
+    required_scenarios: int
+    verified_scenarios: int
+    requested_scope_verified: bool
+    full_scenario_set_verified: bool
+    semantic_function_coverage: str = "not_established"
+
+
+@dataclass(frozen=True)
+class FixturePhaseReceipt:
+    """Reports observable test-phase signals; never substitutes for a CI gate."""
+
+    artifact_check_returned: bool | None
+    artifact_event_observed: bool
+    artifact_pass_event_observed: bool
+    status: str
+
+
+@dataclass(frozen=True)
 class Analysis:
     flutter: str
     dart: str
@@ -66,10 +99,43 @@ class Analysis:
     checks: tuple[Check, ...]
     malformed_events: tuple[str, ...]
     crash_hits: tuple[str, ...]
+    fixture_phase: FixturePhaseReceipt | None = None
+    fixture_run: FixtureRunWindow | None = None
 
     @property
     def passed(self) -> bool:
         return all(check.passed for check in self.checks)
+
+    @property
+    def fixture_coverage(self) -> FixtureCoverageReceipt:
+        requested = RUNTIME_SCENARIOS if self.test == "all" else (self.test,)
+        required = COMMON_RUNTIME_SCENARIOS + tuple(
+            name for name in requested if name not in COMMON_RUNTIME_SCENARIOS
+        )
+        scenario_names = {f"Scenario {name}" for name in required}
+        passed_names = {
+            check.name
+            for check in self.checks
+            if check.name in scenario_names and check.passed
+        }
+        suite_verified = any(
+            check.name == "Suite completion" and check.passed for check in self.checks
+        )
+        scope_verified = (
+            self.test in ("all", *RUNTIME_SCENARIOS)
+            and self.runtime_tier in ("native", "translated-smoke")
+            and self.passed
+            and suite_verified
+            and passed_names == scenario_names
+        )
+        return FixtureCoverageReceipt(
+            requested_scope=self.test,
+            runtime_tier=self.runtime_tier,
+            required_scenarios=len(scenario_names),
+            verified_scenarios=len(passed_names),
+            requested_scope_verified=scope_verified,
+            full_scenario_set_verified=scope_verified and self.test == "all",
+        )
 
 
 def _hex(value: object) -> int:
@@ -345,10 +411,44 @@ def _check_scenarios(
     )
     for name in required:
         named = [event for event in scenarios if event.get("name") == name]
+        def scenario_receipt(event: dict[str, object]) -> bool:
+            if name == "hook_plan":
+                results = ("baseline", "after_rollback", "original_results",
+                           "observer_results", "restored")
+                probes = ("prepare", "rollback", "install", "exact_callback_counts",
+                          "remove_primary", "remove_observer", "no_callbacks_after_unhook")
+                return all(event.get(key) is True for key in results) and all(
+                    type(event.get(key)) is int and event[key] == 1 for key in probes
+                )
+            if name == "loader_lifecycle":
+                native = _event_group(events, "loader_lifecycle")
+                return event.get("receipt") == 255 and bool(native) and all(
+                    item.get("state") == "pass" and item.get("receipt") == 255
+                    and item.get("binding_a_unhooks") == 2
+                    and item.get("binding_b_unhooks") == 0
+                    and item.get("safe_to_close") == 1
+                    and item.get("dart_owner_bound") is False for item in native
+                )
+            if name == "host_teardown":
+                return (event.get("prepared") is True and event.get("groups_drained") == 3
+                        and event.get("engines_remaining") == 0 and event.get("cleanup_status") == 0)
+            if name == "multi_isolate_group":
+                proof = event.get("checks")
+                required_proofs = {
+                    *(f"owner_{label}" for label in range(4, 8)),
+                    *(f"retired_{label}" for label in range(4, 8)),
+                    "three_live_groups", "distinct_epochs", "incompatible_handle",
+                    "invalid_retire_rejected", "duplicate_start_rejected", "survivor_c",
+                    "fresh_b", "c_reactivation", "fresh_c", "a_survives", "root_only",
+                    "engines_destroyed",
+                }
+                return isinstance(proof, dict) and all(proof.get(key) is True for key in required_proofs)
+            return True
         checks.append(
             Check(
                 f"Scenario {name}",
-                bool(named) and all(event.get("state") == "pass" for event in named),
+                bool(named) and all(event.get("state") == "pass" and scenario_receipt(event)
+                                    for event in named),
                 f"events={len(named)} states={[event.get('state') for event in named]}",
             )
         )
@@ -539,6 +639,34 @@ def _crash_hits(log_text: str, metadata: dict[str, object]) -> list[str]:
     return hits
 
 
+def _fixture_phase_receipt(
+    log_text: str, events: list[dict[str, object]]
+) -> FixturePhaseReceipt | None:
+    observed = []
+    for line in log_text.splitlines():
+        if "DPFixturePhase " not in line:
+            continue
+        try:
+            phase = json.loads(line.split("DPFixturePhase ", 1)[1])
+        except ValueError:
+            continue
+        if isinstance(phase, dict):
+            observed.append(phase)
+    if not observed:
+        return None
+    returns = [phase.get("ok") for phase in observed if phase.get("phase") == "artifact_check_return"]
+    returned = returns[0] if len(returns) == 1 and isinstance(returns[0], bool) else None
+    lifecycle_events = [event for event in events if event.get("event") == "artifact_lifecycle"]
+    pass_observed = any(event.get("state") == "pass" for event in lifecycle_events)
+    if returned is None:
+        status = "return_not_unambiguously_observed"
+    elif returned:
+        status = "success_with_pass_event" if pass_observed else "success_without_pass_event"
+    else:
+        status = "failure_with_pass_event" if pass_observed else "failure_without_pass_event"
+    return FixturePhaseReceipt(returned, bool(lifecycle_events), pass_observed, status)
+
+
 def analyze(
     log_text: str,
     metadata: dict[str, object],
@@ -548,7 +676,27 @@ def analyze(
     expected_test: str = "all",
     runtime_tier: str = "native",
 ) -> Analysis:
+    fixture_run = None
+    if "fixture_run_id" in metadata:
+        requested = metadata["fixture_run_id"]
+        fixture_run = select_fixture_run_window(
+            log_text, requested if isinstance(requested, str) else ""
+        )
+        # Even an ambiguous window is useful for diagnostics, but must never
+        # borrow evidence from another run to make its checks look successful.
+        if (
+            fixture_run.start_line is not None
+            and fixture_run.end_line is not None
+            and fixture_run.start_line < fixture_run.end_line
+        ):
+            log_text = (
+                "\n".join(
+                    log_text.splitlines()[fixture_run.start_line : fixture_run.end_line + 1]
+                )
+                + "\n"
+            )
     events, malformed = parse_events(log_text)
+    fixture_phase = _fixture_phase_receipt(log_text, events)
     checks: list[Check] = [
         Check(
             "Structured event syntax",
@@ -559,6 +707,17 @@ def analyze(
         _check_runtime(events, expected_flutter, expected_dart),
         _check_core_binding(events),
     ]
+    if fixture_run is not None:
+        checks.append(
+            Check(
+                "Fixture run attribution",
+                fixture_run.status == "window_scoped",
+                fixture_run.status,
+            )
+        )
+    if metadata.get("host_exit_required") is True:
+        checks.append(Check("Fixture host exit", metadata.get("host_exit_observed") is True,
+                            "normal Activity/Engine exit observed for the requested run"))
     if runtime_tier == "translated-smoke":
         checks.extend(_check_scenarios(events, expected_test))
         crash_hits = _crash_hits(log_text, metadata)
@@ -577,6 +736,8 @@ def analyze(
             checks=tuple(checks),
             malformed_events=tuple(malformed),
             crash_hits=tuple(crash_hits),
+            fixture_phase=fixture_phase,
+            fixture_run=fixture_run,
         )
     lifecycle_check, generation, isolate_generation = _select_lifecycle(events)
     checks.append(lifecycle_check)
@@ -604,6 +765,8 @@ def analyze(
         checks=tuple(checks),
         malformed_events=tuple(malformed),
         crash_hits=tuple(crash_hits),
+        fixture_phase=fixture_phase,
+        fixture_run=fixture_run,
     )
 
 
@@ -615,14 +778,20 @@ def _write_json(path: Path, analysis: Analysis) -> None:
         "test": analysis.test,
         "runtime_tier": analysis.runtime_tier,
         "result": "PASS" if analysis.passed else "FAIL",
+        "fixture_coverage": asdict(analysis.fixture_coverage),
         "checks": [asdict(check) for check in analysis.checks],
         "malformed_events": list(analysis.malformed_events),
         "crash_hits": list(analysis.crash_hits),
     }
+    if analysis.fixture_phase is not None:
+        payload["fixture_phase"] = asdict(analysis.fixture_phase)
+    if analysis.fixture_run is not None:
+        payload["fixture_run"] = asdict(analysis.fixture_run)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
 def _markdown(analysis: Analysis) -> str:
+    receipt = analysis.fixture_coverage
     tier_label = (
         "native ARM64" if analysis.runtime_tier == "native" else "API 35 translated ARM smoke"
     )
@@ -640,8 +809,33 @@ def _markdown(analysis: Analysis) -> str:
             "",
             f"**RESULT: {'PASS' if analysis.passed else 'FAIL'}**",
             "",
+            (
+                f"Fixture scope: {receipt.requested_scope}; "
+                f"verified scenarios: {receipt.verified_scenarios}/"
+                f"{receipt.required_scenarios}; "
+                f"full scenario set for this run verified: "
+                f"{'yes' if receipt.full_scenario_set_verified else 'no'}."
+            ),
+            "Semantic function coverage: not established by this fixture report.",
+            "",
         ]
     )
+    if analysis.fixture_phase is not None:
+        lines.extend(
+            [
+                f"Fixture artifact phase observation: {analysis.fixture_phase.status}.",
+                "This diagnostic does not replace the artifact lifecycle gate.",
+                "",
+            ]
+        )
+    if analysis.fixture_run is not None:
+        lines.extend(
+            [
+                f"Fixture run window: {analysis.fixture_run.status}.",
+                "A scoped log window does not establish native event ownership.",
+                "",
+            ]
+        )
     return "\n".join(lines)
 
 

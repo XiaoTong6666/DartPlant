@@ -174,6 +174,25 @@ class CleanInstallTest(unittest.TestCase):
 
 
 class RunnerTransportTest(unittest.TestCase):
+    def test_logcat_capture_can_preserve_other_process_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            log_path = Path(temp_dir) / "fixture.logcat"
+            with patch.object(run_flutter_device, "_capture", return_value="fixture log\n") as capture:
+                run_flutter_device._dump_logcat(TEST_SERIAL, log_path, "12345")
+            capture.assert_called_once_with(
+                ["adb", "-s", TEST_SERIAL, "logcat", "-d", "-v", "threadtime", "--pid=12345"],
+                check=False,
+            )
+            self.assertEqual(log_path.read_text(), "fixture log\n")
+        self.assertEqual(
+            run_flutter_device._logcat_command(TEST_SERIAL, "brief", "12345"),
+            ["adb", "-s", TEST_SERIAL, "logcat", "-d", "-v", "brief", "--pid=12345"],
+        )
+        self.assertEqual(
+            run_flutter_device._logcat_command(TEST_SERIAL, "brief"),
+            ["adb", "-s", TEST_SERIAL, "logcat", "-d", "-v", "brief"],
+        )
+
     def test_launch_command_forces_fullscreen_for_deterministic_cold_start(self) -> None:
         self.assertEqual(
             run_flutter_device._launch_command(TEST_SERIAL, "all"),
@@ -192,6 +211,23 @@ class RunnerTransportTest(unittest.TestCase):
                 "--es",
                 "dartplant_test",
                 "all",
+            ],
+        )
+
+    def test_launch_command_can_include_fixture_run_id(self) -> None:
+        self.assertEqual(
+            run_flutter_device._launch_command(TEST_SERIAL, "all", "run-123")[-3:],
+            ["--es", "dartplant_run_id", "run-123"],
+        )
+
+    def test_launch_command_can_request_owned_fixture_finish(self) -> None:
+        self.assertEqual(
+            run_flutter_device._launch_command(
+                TEST_SERIAL, "all", "run-123", finish_after_suite=True
+            )[-6:],
+            [
+                "--es", "dartplant_run_id", "run-123",
+                "--ez", "dartplant_finish_after_suite", "true",
             ],
         )
 

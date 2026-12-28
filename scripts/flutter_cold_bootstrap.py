@@ -396,7 +396,11 @@ def _build_fixture(
         "#pragma once\n"
         "#define DARTPLANT_EXTERNAL_ROOT_SIDECAR_AVAILABLE 0\n"
     )
-    run([flutter, "pub", "get"], cwd=FIXTURE_DIR, env=build_env)
+    pub_offline = build_env.get("DARTPLANT_PUB_OFFLINE") == "1"
+    pub_command = [flutter, "pub", "get"]
+    if pub_offline:
+        pub_command.append("--offline")
+    run(pub_command, cwd=FIXTURE_DIR, env=build_env)
     build_command = [
         flutter,
         "build",
@@ -409,6 +413,8 @@ def _build_fixture(
         f"--dart-define=DARTPLANT_CI_DART_VERSION={toolchain.dart_version}",
         "--dart-define=DARTPLANT_CI_TARGET_ABI=arm64-v8a",
     ]
+    if pub_offline:
+        build_command.append("--no-pub")
     build_command.extend(
         f"--dart-define={define}" for define in _external_module_dart_defines(build_env)
     )
@@ -940,8 +946,10 @@ def _validate_round(
     timeout_seconds: float,
     build_mode: str,
     toolchain: FlutterToolchain,
+    preserve_device_state: bool = False,
 ) -> ColdStartResult:
-    run(adb_cmd(["logcat", "-c"], device=serial))
+    if not preserve_device_state:
+        run(adb_cmd(["logcat", "-c"], device=serial))
     run(adb_cmd(["shell", "am", "force-stop", PACKAGE], device=serial))
     run(
         adb_cmd(
@@ -1353,6 +1361,7 @@ def run_flutter_cold_bootstrap_test(
     build: bool,
     build_mode: str = "release",
     dobby_root: Path | None = None,
+    preserve_device_state: bool = False,
 ) -> None:
     if rounds <= 0:
         raise ValueError("rounds must be greater than zero")
@@ -1384,13 +1393,14 @@ def run_flutter_cold_bootstrap_test(
     # arm64-v8a in ro.product.cpu.abilist and supplies native translation. Keep
     # the stricter native-only gate for device/core tests in util.test_device().
     serial = find_arm64_device(device, allow_translated=True)
-    sp.run(
-        adb_cmd(["uninstall", PACKAGE], device=serial),
-        check=False,
-        stdout=sp.PIPE,
-        stderr=sp.STDOUT,
-        text=True,
-    )
+    if not preserve_device_state:
+        sp.run(
+            adb_cmd(["uninstall", PACKAGE], device=serial),
+            check=False,
+            stdout=sp.PIPE,
+            stderr=sp.STDOUT,
+            text=True,
+        )
     run(
         adb_cmd(
             ["install-multiple", "-r", str(apk_path), str(deferred_apk_path)],
@@ -1399,7 +1409,7 @@ def run_flutter_cold_bootstrap_test(
     )
 
     results = [
-        _validate_round(serial, index, timeout_seconds, build_mode, toolchain)
+        _validate_round(serial, index, timeout_seconds, build_mode, toolchain, preserve_device_state)
         for index in range(1, rounds + 1)
     ]
     sampled = [result.sampled for result in results]

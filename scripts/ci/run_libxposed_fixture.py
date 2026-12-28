@@ -10,9 +10,11 @@ import argparse
 import json
 import subprocess
 import time
+import uuid
 from pathlib import Path
 
-from common import COMMON_RUNTIME_SCENARIOS, RUNTIME_SCENARIOS
+from common import COMMON_RUNTIME_SCENARIOS, RUNTIME_SCENARIOS, select_fixture_run_window
+from run_flutter_device import _launch_command
 
 TARGET = "dev.dartplant.dartplant_fixture"
 MODULE = "dev.dartplant.integration"
@@ -49,12 +51,63 @@ def extract_scenario(logs: str, name: str = "external_module") -> dict | None:
     return events[-1] if events else None
 
 
+def lifecycle_evidence(logs: str) -> dict[str, bool]:
+    groups = extract_scenario(logs, "external_multi_isolate_group")
+    teardown = extract_scenario(logs, "external_host_teardown")
+    required = {
+        *(f"owner_{label}" for label in range(4, 8)),
+        *(f"retired_{label}" for label in range(4, 8)),
+        "three_live_groups", "distinct_epochs", "incompatible_handle",
+        "invalid_retire_rejected", "duplicate_start_rejected", "survivor_c",
+        "fresh_b", "c_reactivation", "fresh_c", "a_survives", "root_only",
+        "engines_destroyed", "drain_failure_keeps_owner",
+    }
+    proofs = groups.get("checks") if groups is not None else None
+    return {
+        "multi_isolate_group": groups is not None and groups.get("state") == "pass"
+        and isinstance(proofs, dict) and all(proofs.get(key) is True for key in required)
+        and "event=external_owner_operation, op=6, label=4, result=1" in logs,
+        "host_teardown": teardown is not None and teardown.get("state") == "pass"
+        and teardown.get("prepared") is True and teardown.get("groups_drained") == 3
+        and teardown.get("engines_remaining") == 0 and teardown.get("cleanup_status") == 0
+        and "event=external_owner_shutdown, state=pass, groups=3, inactive_hooks_detached=1" in logs,
+        "loader_lifecycle": '"event":"loader_lifecycle","state":"pass","receipt":255' in logs
+        and '"binding_a_unhooks":2,"binding_b_unhooks":0,"safe_to_close":1' in logs,
+    }
+
+
+def runtime_evidence(logs: str, flutter: str | None, dart: str | None, mode: str | None) -> bool:
+    runtime = []
+    for line in logs.splitlines():
+        if "DARTPLANT_CI " not in line:
+            continue
+        try:
+            event = json.loads(line.split("DARTPLANT_CI ", 1)[1])
+        except json.JSONDecodeError:
+            continue
+        if event.get("event") == "runtime":
+            runtime.append(event)
+    return bool(runtime) and all(
+        event.get("abi") == "arm64-v8a"
+        and (flutter is None or event.get("flutter") == flutter)
+        and (dart is None or event.get("dart") == dart == event.get("dart_runtime"))
+        and (mode is None or event.get("mode") == mode)
+        for event in runtime
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--serial", required=True)
     parser.add_argument("--module", type=Path)
     parser.add_argument("--fixture", type=Path)
     parser.add_argument("--configure-vector", action="store_true")
+    parser.add_argument("--preserve-device-state", action="store_true",
+                        help="Keep logcat and capture only the newly launched fixture PID")
+    parser.add_argument("--finish-after-suite", action="store_true")
+    parser.add_argument("--flutter-version")
+    parser.add_argument("--dart-version")
+    parser.add_argument("--flutter-mode", choices=("release", "profile"))
     parser.add_argument("--expect-backend", choices=("translated-dobby", "native-v2",
                                                     "native-strict-dobby"),
                         required=True)
@@ -101,19 +154,51 @@ def main() -> int:
         print(cli(args.serial, "scope", "set", MODULE, TARGET))
 
     adb(args.serial, "shell", "am", "force-stop", TARGET)
-    adb(args.serial, "logcat", "-c")
-    print(adb(args.serial, "shell", "am", "start", "-n", TARGET + "/.MainActivity"))
+    if not args.preserve_device_state:
+        adb(args.serial, "logcat", "-c")
+    run_id = "external_" + uuid.uuid4().hex
+    print(adb(args.serial, *_launch_command(
+        args.serial, "all", run_id, args.finish_after_suite)[3:]))
     deadline = time.monotonic() + args.timeout
+    fixture_pid = ""
     logs = ""
     scenario = None
+    host_exit_observed = False
     while time.monotonic() < deadline:
-        logs = adb(args.serial, "logcat", "-d")
+        if args.preserve_device_state:
+            if not fixture_pid:
+                candidate = adb(args.serial, "shell", "pidof", TARGET, check=False).strip()
+                if not candidate.isdecimal():
+                    time.sleep(0.25)
+                    continue
+                fixture_pid = candidate
+            logs = adb(args.serial, "logcat", "-d", f"--pid={fixture_pid}")
+        else:
+            logs = adb(args.serial, "logcat", "-d")
         scenario = extract_scenario(logs)
         if scenario is not None:
+            if select_fixture_run_window(logs, run_id).status != "window_scoped":
+                time.sleep(0.25)
+                continue
+            if args.finish_after_suite and scenario.get("state") == "pass":
+                owned = [line for line in logs.splitlines()
+                         if "DPFixtureLifecycle" in line and f"run_id={run_id}" in line]
+                host_exit_observed = all(
+                    any(f"event={event} " in line for line in owned)
+                    for event in ("engine_cleanup_return", "engine_will_destroy", "activity_destroy_return")
+                )
+                if not host_exit_observed:
+                    time.sleep(0.25)
+                    continue
             break
         time.sleep(1.0)
     args.log.parent.mkdir(parents=True, exist_ok=True)
     args.log.write_text(logs)
+    startup_logs = logs
+    run_window = select_fixture_run_window(logs, run_id)
+    logs = "\n".join(logs.splitlines()[run_window.start_line:run_window.end_line + 1]) \
+        if run_window.status == "window_scoped" else ""
+    scenario = extract_scenario(logs)
     backend_markers = {
         "translated-dobby": "event=translated_backend, mode=arm64_strict_dobby, status=0",
         "native-v2": "event=native_v2_selftest, state=pass",
@@ -139,6 +224,7 @@ def main() -> int:
         "event=changed_slotless_reject, state=pass" in logs
         and "event=deferred_lifecycle, state=pass" in logs
     )
+    lifecycle = lifecycle_evidence(logs)
     semantic_native = (
         "event=semantic_probe, state=pass, null_enter=2, null_leave=2, "
         "null_override=1, null_failures=0, bool_true=1, bool_false=1, "
@@ -193,8 +279,8 @@ def main() -> int:
     initialization_verified = (
         scenario is not None
         and scenario.get("bootstrap") == 1
-        and backend_marker in logs
-        and "event=module_loaded, native_ready=true" in logs
+        and backend_marker in startup_logs
+        and "event=module_loaded, native_ready=true" in startup_logs
         and "event=owner_entry, state=hooked" in logs
     )
     live_vm_startup_verified = (
@@ -230,6 +316,7 @@ def main() -> int:
         "phase_safe=1, object_api_available=0, hook_idle=1" in logs
     )
     independent_parity = {
+        **lifecycle,
         "initialization": initialization_verified,
         "null_semantics": null_semantics is not None
         and null_semantics.get("state") == "pass" and semantic_native,
@@ -256,6 +343,8 @@ def main() -> int:
         and deferred_lifecycle.get("state") == "pass"
         and deferred_lifecycle.get("value") == 42
         and deferred_lifecycle.get("post_refresh_hook") == 115
+        and deferred_lifecycle.get("mapping_retained") is True
+        and deferred_lifecycle.get("physical_unload_supported") is False
         and "event=deferred_lifecycle, state=pass" in logs,
         "changed_slotless_reject": changed_slotless_verified,
     }
@@ -273,6 +362,16 @@ def main() -> int:
     )
     root_relocated = root_pass and object_root_scenario.get("root_address_changed") is True
     evidence = {
+        "fixture_run_id": run_id,
+        "fixture_pid": fixture_pid,
+        "run_window_verified": run_window.status == "window_scoped",
+        "runtime_verified": runtime_evidence(logs, args.flutter_version, args.dart_version, args.flutter_mode),
+        "host_exit_required": args.finish_after_suite,
+        "host_exit_observed": host_exit_observed,
+        "multi_isolate_group": extract_scenario(logs, "external_multi_isolate_group"),
+        "host_teardown": extract_scenario(logs, "external_host_teardown"),
+        "lifecycle_verified": lifecycle,
+        "deferred_physical_unload_supported": False,
         "backend": args.expect_backend,
         "scenario": scenario,
         "owner_lifecycle": extract_scenario(logs, "external_owner_lifecycle"),
@@ -313,17 +412,21 @@ def main() -> int:
             "external owner-thread argument ABI remains unverified",
             "ordinary strong-result object root relocation and TypeArguments generated-root relocation have separate evidence",
             "basic external exception unwind and P6 exception object access are ported; bridge self-unhook lifetime is not",
-            "external forced-closure/deferred suites are not yet ported",
+            "physical Flutter deferred unload is outside the stock Android host contract",
         ],
-        "backend_verified": backend_marker in logs,
+        "backend_verified": backend_marker in startup_logs,
         "physical_hooked": logs.count("event=owner_entry, state=hooked") >= 2,
-        "retirement_verified": "event=owner_retire, state=pass" in logs,
+        "retirement_verified": "event=owner_retire, state=pass" in logs
+        and "rewrite_failures=0, host_unbound=1" in logs,
         "loader_callback_drain_verified": (
             callback_drain is not None
             and callback_drain.get("state") == "pass"
             and callback_drain.get("runtime_retired") == 1
             and callback_drain.get("loader_callback_drained") == 1
             and "event=loader_callback_drain, state=pass, in_flight=0" in logs
+            and "worker_drained=1, late_load=1" in logs
+            and (args.expect_backend != "native-v2" or
+                 "late_callback_rejected=1, native_loader=1" in logs)
         ),
         "rewrite_verified": (
             "event=result_rewrite, state=pass, before=5, after=115, proof=result_only" in logs
@@ -340,11 +443,13 @@ def main() -> int:
         "mapping_control_verified": (
             "event=physical_mapping_control, state=pass" in logs
             and "mapping_removed=1, same_va=1, different_inode=1, owner_reconciled=1" in logs
+            and '"event":"loader_lifecycle","state":"pass","receipt":255' in logs
+            and '"binding_a_unhooks":2,"binding_b_unhooks":0,"safe_to_close":1' in logs
         ),
-        "java_module_loaded": "event=module_loaded, native_ready=true" in logs,
+        "java_module_loaded": "event=module_loaded, native_ready=true" in startup_logs,
         "callback_abi_verified": (
-            "event=package_ready, hook=installed, bootstrap=registered, callback_abi=2"
-            in logs
+            "event=package_ready, hook=installed, bootstrap=registered, callback_abi=3"
+            in startup_logs
         ),
         "process_alive": TARGET in adb(args.serial, "shell", "ps", "-A", check=False),
     }
@@ -427,6 +532,11 @@ def main() -> int:
             and evidence["java_module_loaded"]
             and evidence["callback_abi_verified"]
             and evidence["process_alive"]
+            and evidence["run_window_verified"]
+            and evidence["runtime_verified"]
+            and all(lifecycle.values())
+            and independent_parity["deferred_lifecycle"]
+            and (not args.finish_after_suite or host_exit_observed)
         )
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)

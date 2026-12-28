@@ -54,6 +54,41 @@ bool SameRuntimeIsolateGroupSemanticContext(const DartPlantLiveVmContext& left,
 
 namespace {
 
+// Called with the runtime mutex held. Compare native owner containers only;
+// logging must not dereference an old VM owner during teardown.
+void TraceOwnerLifecycle(DartPlantRuntime* runtime, const char* event,
+                         const DartPlantLiveVmContext* incoming = nullptr) {
+#if defined(__ANDROID__)
+    const auto& engine = RuntimeEngine(runtime);
+    const auto& group = RuntimeIsolateGroup(runtime);
+    const auto* previous = group.live_vm_context ? &*group.live_vm_context : nullptr;
+    AndroidLogPrint(
+        ANDROID_LOG_INFO, "Lifecycle",
+        "event=%s runtime=%p engine_epoch=%llu group_epoch=%llu generation=%llu retired=%u "
+        "group=0x%llx class_table=0x%llx object_store=0x%llx heap=0x%llx "
+        "incoming_group=0x%llx incoming_class_table=0x%llx incoming_object_store=0x%llx "
+        "incoming_heap=0x%llx images=%zu",
+        event, static_cast<void*>(runtime),
+        static_cast<unsigned long long>(engine.incarnation_epoch),
+        static_cast<unsigned long long>(group.incarnation_epoch),
+        static_cast<unsigned long long>(group.generation->load(std::memory_order_acquire)),
+        static_cast<unsigned>(group.retired),
+        static_cast<unsigned long long>(group.isolate_group_identity),
+        static_cast<unsigned long long>(previous ? previous->class_table : 0),
+        static_cast<unsigned long long>(previous ? previous->object_store : 0),
+        static_cast<unsigned long long>(previous ? previous->heap_base : 0),
+        static_cast<unsigned long long>(incoming ? incoming->isolate_group : 0),
+        static_cast<unsigned long long>(incoming ? incoming->class_table : 0),
+        static_cast<unsigned long long>(incoming ? incoming->object_store : 0),
+        static_cast<unsigned long long>(incoming ? incoming->heap_base : 0),
+        group.image_set.size());
+#else
+    (void) runtime;
+    (void) event;
+    (void) incoming;
+#endif
+}
+
 bool BuildIdMatches(const ModuleImage& module, const std::string& expected) {
     return expected.empty() || EqualsIgnoreCaseAscii(module.build_id, expected);
 }
@@ -395,10 +430,12 @@ DartPlantStatus ActivateIsolateGroupOwnerForContextLockedInternal(
     const std::optional<FlutterSnapshotSource> owner_seed_snapshot = active.snapshot;
     const RuntimeImageSet owner_seed_images = active.image_set;
     const bool owner_seed_profile_matched = active.profile_matched;
+    TraceOwnerLifecycle(runtime, "owner_observe", &context);
     if (!active.retired && (active.isolate_group_identity == 0 ||
                             active.isolate_group_identity == context.isolate_group)) {
         if (active.isolate_group_identity == 0 || !active.live_vm_context.has_value() ||
             SameRuntimeIsolateGroupSemanticContext(*active.live_vm_context, context)) {
+            TraceOwnerLifecycle(runtime, "owner_reuse_active", &context);
             return DARTPLANT_OK;
         }
         // Dart's native IsolateGroup allocation can reuse an address after an
@@ -406,6 +443,7 @@ DartPlantStatus ActivateIsolateGroupOwnerForContextLockedInternal(
         // sufficient physical-incarnation receipt. A matching address with a
         // different stable root-container tuple is a new owner: drain/retire
         // the old epoch before publishing the replacement.
+        TraceOwnerLifecycle(runtime, "owner_replace_active", &context);
         const DartPlantStatus retire_status =
             RetireActiveIsolateGroupOwnerLocked(runtime, process.modules);
         if (retire_status != DARTPLANT_OK) return retire_status;
@@ -422,6 +460,7 @@ DartPlantStatus ActivateIsolateGroupOwnerForContextLockedInternal(
             engine.active_isolate_group_index = index;
             ProjectActiveGeneration(runtime);
             ProjectActiveRuntimeState(runtime);
+            TraceOwnerLifecycle(runtime, "owner_replace_inactive", &context);
             const DartPlantStatus retire_status =
                 RetireActiveIsolateGroupOwnerLocked(runtime, process.modules);
             if (retire_status != DARTPLANT_OK) return retire_status;
@@ -430,6 +469,7 @@ DartPlantStatus ActivateIsolateGroupOwnerForContextLockedInternal(
         engine.active_isolate_group_index = index;
         ProjectActiveGeneration(runtime);
         ProjectActiveRuntimeState(runtime);
+        TraceOwnerLifecycle(runtime, "owner_reuse_inactive", &context);
         return DARTPLANT_OK;
     }
 
@@ -463,6 +503,7 @@ DartPlantStatus ActivateIsolateGroupOwnerForContextLockedInternal(
     engine.active_isolate_group_index = engine.isolate_groups.size() - 1;
     ProjectActiveGeneration(runtime);
     ProjectActiveRuntimeState(runtime);
+    TraceOwnerLifecycle(runtime, "owner_created", &context);
     return DARTPLANT_OK;
 }
 
@@ -545,8 +586,17 @@ std::shared_ptr<RuntimeRegistration> CloseRuntime(DartPlantRuntime* runtime) {
     if (found == RuntimeRegistry().end()) return nullptr;
     auto registration = *found;
     registration->closing.store(true, std::memory_order_release);
+#if defined(__ANDROID__)
+    AndroidLogPrint(ANDROID_LOG_INFO, "Lifecycle",
+                    "event=runtime_close runtime=%p active_operations=%zu",
+                    static_cast<void*>(runtime), registration->active_operations);
+#endif
     RuntimeRegistry().erase(found);
     registration->idle.wait(lock, [&registration] { return registration->active_operations == 0; });
+#if defined(__ANDROID__)
+    AndroidLogPrint(ANDROID_LOG_INFO, "Lifecycle", "event=runtime_operations_drained runtime=%p",
+                    static_cast<void*>(runtime));
+#endif
     return registration;
 }
 
@@ -2199,11 +2249,22 @@ void dartplant_runtime_destroy(DartPlantRuntime* runtime) {
     }
     for (const auto& owner : owners) {
         owner.generation->fetch_add(1, std::memory_order_acq_rel);
+        DartPlantStatus drain_status = DARTPLANT_OK;
         if (owner.app_mapping_is_current) {
-            dartplant::InvalidateRuntimeHooks(owner.generation);
+            drain_status = dartplant::InvalidateRuntimeHooks(owner.generation);
         } else {
             dartplant::RetireRuntimeHooks(owner.generation);
         }
+#if defined(__ANDROID__)
+        dartplant::AndroidLogPrint(
+            drain_status == DARTPLANT_OK ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "Lifecycle",
+            "event=runtime_owner_drained runtime=%p generation=%llu mapped=%u status=%d",
+            static_cast<void*>(runtime),
+            static_cast<unsigned long long>(owner.generation->load(std::memory_order_acquire)),
+            static_cast<unsigned>(owner.app_mapping_is_current), drain_status);
+#else
+        (void) drain_status;
+#endif
     }
     delete runtime;
 }
@@ -2241,6 +2302,53 @@ DartPlantStatus dartplant_runtime_bind_engine_anchor(DartPlantRuntime* runtime,
 
 DartPlantStatus dartplant_runtime_on_module_loaded(DartPlantRuntime* runtime, const char*, void*) {
     return dartplant_runtime_refresh_modules(runtime);
+}
+
+DartPlantStatus dartplant_runtime_retire_isolate_group(DartPlantRuntime* runtime,
+                                                       uint64_t engine_incarnation_epoch,
+                                                       uint64_t isolate_group_incarnation_epoch) {
+    if (runtime == nullptr || engine_incarnation_epoch == 0 ||
+        isolate_group_incarnation_epoch == 0) {
+        dartplant::SetLastError("isolate-group retirement requires a complete owner receipt");
+        return DARTPLANT_INVALID_ARGUMENT;
+    }
+    auto operation = dartplant::AcquireRuntimeOperation(runtime);
+    if (!operation) return DARTPLANT_RUNTIME_NOT_READY;
+    std::lock_guard lock(runtime->mutex);
+    auto& process = dartplant::RuntimeProcess(runtime);
+    const size_t saved_engine = process.active_engine_index;
+    std::vector<size_t> saved_groups;
+    for (const auto& engine : process.engines) {
+        saved_groups.push_back(engine == nullptr ? 0 : engine->active_isolate_group_index);
+    }
+    for (size_t e = 0; e < process.engines.size(); ++e) {
+        if (process.engines[e] == nullptr) continue;
+        auto& engine = *process.engines[e];
+        if (engine.incarnation_epoch != engine_incarnation_epoch) continue;
+        for (size_t g = 0; g < engine.isolate_groups.size(); ++g) {
+            if (engine.isolate_groups[g] == nullptr) continue;
+            auto& group = *engine.isolate_groups[g];
+            if (group.incarnation_epoch != isolate_group_incarnation_epoch) continue;
+            if (group.retired) {
+                dartplant::ClearLastError();
+                return DARTPLANT_OK;
+            }
+            process.active_engine_index = e;
+            engine.active_isolate_group_index = g;
+            dartplant::ProjectActiveGeneration(runtime);
+            dartplant::ProjectActiveRuntimeState(runtime);
+            dartplant::TraceOwnerLifecycle(runtime, "host_group_retire_begin");
+            const DartPlantStatus status =
+                dartplant::RetireActiveIsolateGroupOwnerLocked(runtime, process.modules);
+            dartplant::TraceOwnerLifecycle(
+                runtime, status == DARTPLANT_OK ? "host_group_retired" : "host_group_drain_failed");
+            dartplant::RestoreOwnerProjectionLocked(runtime, saved_engine, saved_groups);
+            if (status == DARTPLANT_OK) dartplant::ClearLastError();
+            return status;
+        }
+    }
+    dartplant::SetLastError("isolate-group retirement receipt is not owned by this runtime");
+    return DARTPLANT_RUNTIME_NOT_READY;
 }
 
 DartPlantStatus dartplant_runtime_on_module_unloading(DartPlantRuntime* runtime,
@@ -2438,6 +2546,23 @@ DartPlantStatus dartplant_runtime_get_image_info(const DartPlantRuntime* runtime
     source.engine_incarnation_epoch = image.engine_incarnation_epoch;
     source.isolate_group_incarnation_epoch = image.isolate_group_incarnation_epoch;
     source.lifecycle_state = static_cast<uint32_t>(image.lifecycle);
+
+#if defined(__ANDROID__)
+    dartplant::AndroidLogPrint(
+        ANDROID_LOG_INFO, "Lifecycle",
+        "event=image_observed runtime=%p engine_epoch=%llu group_epoch=%llu generation=%llu "
+        "image_id=%llu image_epoch=%llu unit=%u lifecycle=%u live_entries=%u hash_bound=%u "
+        "deferred_load_state=%u",
+        static_cast<const void*>(runtime),
+        static_cast<unsigned long long>(image.engine_incarnation_epoch),
+        static_cast<unsigned long long>(image.isolate_group_incarnation_epoch),
+        static_cast<unsigned long long>(image.runtime_generation),
+        static_cast<unsigned long long>(image.id),
+        static_cast<unsigned long long>(image.incarnation_epoch), image.loading_unit_id,
+        static_cast<unsigned>(image.lifecycle), image.live_entry_count,
+        static_cast<unsigned>(image.deferred_program_hash_vm_bound),
+        static_cast<unsigned>(image.deferred_load_state));
+#endif
 
     const size_t caller_size = out_info->struct_size;
     const size_t written_size = std::min(caller_size, sizeof(source));

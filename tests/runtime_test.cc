@@ -3681,6 +3681,140 @@ TEST_CASE(FailedRuntimeHookInvalidationRetainsTargetOwnership) {
     dartplant_release_hook(hook);
 }
 
+TEST_CASE(HostGroupRetirementPreventsCompleteOwnerAddressReuse) {
+    InstallTestHost(FakeHook, FakeUnhook);
+    g_fake_unhook_calls = 0;
+    void* fixture = dlopen(DARTPLANT_FIXTURE_PATH, RTLD_NOW | RTLD_LOCAL);
+    EXPECT_TRUE(fixture != nullptr);
+    void* target = dlsym(fixture, "DartPlantFixtureAdd");
+    dartplant::RefreshModules();
+    const auto module =
+        dartplant::FindModule(dartplant::EnumerateModules(), "libdartplant_fixture.so");
+    EXPECT_TRUE(module.has_value());
+    DartPlantRuntimeProfile profile{};
+    dartplant_runtime_profile_init_arm64_aot(&profile);
+    DartPlantRuntime* runtime = nullptr;
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_create(&profile, &runtime));
+    SeedSyntheticLiveFunctionIndex(runtime, *module, target);
+    auto& engine = dartplant::RuntimeEngine(runtime);
+    auto& a = dartplant::RuntimeIsolateGroup(runtime);
+    a.isolate_group_identity = 0xaaaa;
+    a.live_vm_context->isolate_group = 0xaaaa;
+    const auto context_a = *a.live_vm_context;
+    const auto snapshot = *a.snapshot;
+    const auto generation_a = a.generation;
+    runtime->process.next_isolate_group_incarnation_epoch = 2;
+    auto context_b = context_a;
+    context_b.isolate_group = 0xbbbb;
+    context_b.class_table = 0x3000;
+    context_b.object_store = 0x4000;
+    context_b.heap_base = 0x5000;
+    EXPECT_EQ(DARTPLANT_OK, dartplant::ActivateRuntimeIsolateGroupOwnerForContextLocked(
+                                runtime, context_b, snapshot));
+    auto& b = dartplant::RuntimeIsolateGroup(runtime);
+    b.live_vm_context = context_b;
+    const auto old_epoch = b.incarnation_epoch;
+    DartPlantMethod old_method;
+    old_method.runtime_generation = b.generation;
+    old_method.expected_runtime_generation = b.generation->load();
+    old_method.module = *module;
+    old_method.function = std::make_shared<dartplant::DartFunctionHandle>();
+    old_method.function->image_id = b.image_set.Root()->id;
+    old_method.function->owner = b.image_set.Root()->OwnerIdentity();
+
+    DartPlantHook* hook_a = nullptr;
+    DartPlantHook* hook_b = nullptr;
+    void* backup = nullptr;
+    EXPECT_EQ(DARTPLANT_OK,
+              dartplant::InstallHook(reinterpret_cast<uintptr_t>(ImageScopedRootTarget),
+                                     reinterpret_cast<void*>(Replacement), &backup, &hook_a));
+    EXPECT_EQ(DARTPLANT_OK,
+              dartplant::InstallHook(reinterpret_cast<uintptr_t>(ImageScopedDeferredTarget),
+                                     reinterpret_cast<void*>(Replacement), &backup, &hook_b));
+    hook_a->runtime_generation = generation_a;
+    hook_a->expected_runtime_generation = generation_a->load();
+    hook_b->runtime_generation = b.generation;
+    hook_b->expected_runtime_generation = b.generation->load();
+    EXPECT_EQ(DARTPLANT_OK, dartplant::ActivateRuntimeIsolateGroupOwnerForContextLocked(
+                                runtime, context_a, snapshot));
+    EXPECT_TRUE(dartplant::IsRuntimeMethodOwnerAlive(runtime, &old_method));
+    EXPECT_EQ(DARTPLANT_RUNTIME_NOT_READY,
+              dartplant_runtime_retire_isolate_group(runtime, 999, old_epoch));
+    EXPECT_EQ(DARTPLANT_RUNTIME_NOT_READY, dartplant_runtime_retire_isolate_group(runtime, 1, 999));
+    EXPECT_EQ(0, g_fake_unhook_calls);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_retire_isolate_group(runtime, 1, old_epoch));
+    EXPECT_TRUE(runtime->generation == generation_a);
+    EXPECT_TRUE(hook_a->active.load());
+    EXPECT_FALSE(hook_b->active.load());
+    EXPECT_EQ(1, g_fake_unhook_calls);
+    EXPECT_TRUE(b.retired);
+    EXPECT_FALSE(dartplant::IsRuntimeMethodOwnerAlive(runtime, &old_method));
+
+    // Recycle every native address, not just IsolateGroup*. The explicit
+    // retirement, rather than a different pointer tuple, must provide freshness.
+    EXPECT_EQ(DARTPLANT_OK, dartplant::ActivateRuntimeIsolateGroupOwnerForContextLocked(
+                                runtime, context_b, snapshot));
+    const auto replacement_epoch = dartplant::RuntimeIsolateGroup(runtime).incarnation_epoch;
+    EXPECT_TRUE(replacement_epoch > old_epoch);
+    EXPECT_FALSE(dartplant::IsCurrentRuntimeMethod(runtime, &old_method));
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_retire_isolate_group(runtime, 1, old_epoch));
+    EXPECT_EQ(replacement_epoch, dartplant::RuntimeIsolateGroup(runtime).incarnation_epoch);
+    EXPECT_FALSE(dartplant::RuntimeIsolateGroup(runtime).retired);
+    EXPECT_EQ(1, g_fake_unhook_calls);
+    EXPECT_EQ(3U, engine.isolate_groups.size());
+    dartplant_runtime_destroy(runtime);
+    dartplant_release_hook(hook_a);
+    dartplant_release_hook(hook_b);
+    dlclose(fixture);
+}
+
+TEST_CASE(HostGroupRetirementRetainsDrainingOwnerUntilRetrySucceeds) {
+    InstallTestHost(FakeHook, FakeFailUnhook);
+    g_fake_fail_unhook_enabled = true;
+    void* fixture = dlopen(DARTPLANT_FIXTURE_PATH, RTLD_NOW | RTLD_LOCAL);
+    EXPECT_TRUE(fixture != nullptr);
+    void* target = dlsym(fixture, "DartPlantFixtureAdd");
+    dartplant::RefreshModules();
+    const auto module =
+        dartplant::FindModule(dartplant::EnumerateModules(), "libdartplant_fixture.so");
+    EXPECT_TRUE(module.has_value());
+    DartPlantRuntimeProfile profile{};
+    dartplant_runtime_profile_init_arm64_aot(&profile);
+    DartPlantRuntime* runtime = nullptr;
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_create(&profile, &runtime));
+    SeedSyntheticLiveFunctionIndex(runtime, *module, target);
+    auto& group = dartplant::RuntimeIsolateGroup(runtime);
+    group.isolate_group_identity = 0xaaaa;
+    group.live_vm_context->isolate_group = 0xaaaa;
+    auto replacement = *group.live_vm_context;
+    replacement.class_table = 0x1234;
+    const auto snapshot = *group.snapshot;
+    DartPlantHook* hook = nullptr;
+    void* backup = nullptr;
+    EXPECT_EQ(DARTPLANT_OK,
+              dartplant::InstallHook(reinterpret_cast<uintptr_t>(ImageScopedRootTarget),
+                                     reinterpret_cast<void*>(Replacement), &backup, &hook));
+    hook->runtime_generation = group.generation;
+    hook->expected_runtime_generation = group.generation->load();
+    EXPECT_EQ(DARTPLANT_UNHOOK_FAILED, dartplant_runtime_retire_isolate_group(runtime, 1, 1));
+    EXPECT_FALSE(group.retired);
+    EXPECT_TRUE(hook->backend_installed.load());
+    EXPECT_FALSE(hook->active.load());
+    EXPECT_EQ(static_cast<unsigned>(dartplant::RuntimeImageLifecycleState::kDraining),
+              static_cast<unsigned>(group.image_set.Root()->lifecycle));
+    EXPECT_EQ(DARTPLANT_UNHOOK_FAILED, dartplant::ActivateRuntimeIsolateGroupOwnerForContextLocked(
+                                           runtime, replacement, snapshot));
+    EXPECT_EQ(1U, dartplant::RuntimeEngine(runtime).isolate_groups.size());
+    g_fake_fail_unhook_enabled = false;
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_retire_isolate_group(runtime, 1, 1));
+    EXPECT_TRUE(group.retired);
+    EXPECT_TRUE(group.image_set.empty());
+    EXPECT_FALSE(hook->backend_installed.load());
+    dartplant_runtime_destroy(runtime);
+    dartplant_release_hook(hook);
+    dlclose(fixture);
+}
+
 TEST_CASE(RuntimeImageTransitionDoesNotPublishReplacementWhenDrainFails) {
     InstallTestHost(FakeHook, FakeFailUnhook);
     g_fake_unhook_calls = 0;

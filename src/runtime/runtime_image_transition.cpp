@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <optional>
 
+#include "android_logging.h"
 #include "runtime/runtime_internal.h"
 
 namespace dartplant {
@@ -101,6 +102,13 @@ DartPlantStatus TransitionRuntimeImages(DartPlantRuntime* runtime, RuntimeImageS
         }
     }
     if (drain_status != DARTPLANT_OK) {
+#if defined(__ANDROID__)
+        AndroidLogPrint(
+            ANDROID_LOG_ERROR, "Lifecycle",
+            "event=image_drain_failed runtime=%p group_epoch=%llu affected=%zu status=%d",
+            static_cast<void*>(runtime), static_cast<unsigned long long>(group.incarnation_epoch),
+            affected.size(), drain_status);
+#endif
         // Deliberately leave affected owners in DRAINING and retain their
         // registries/stubs. Publishing the staged set here would recreate the
         // exact remap race that owner epochs are intended to prevent.
@@ -149,6 +157,16 @@ DartPlantStatus TransitionRuntimeImages(DartPlantRuntime* runtime, RuntimeImageS
         }
     }
     group.image_set = std::move(staged_images);
+#if defined(__ANDROID__)
+    if (!affected.empty() || invalidate_entire_runtime) {
+        AndroidLogPrint(
+            ANDROID_LOG_INFO, "Lifecycle",
+            "event=images_published runtime=%p group_epoch=%llu affected=%zu images=%zu full=%u",
+            static_cast<void*>(runtime), static_cast<unsigned long long>(group.incarnation_epoch),
+            affected.size(), group.image_set.size(),
+            static_cast<unsigned>(invalidate_entire_runtime));
+    }
+#endif
     const bool preserve_stable_live_directory =
         !invalidate_entire_runtime && affected.empty() && group.live_snapshot_index.has_value() &&
         group.live_snapshot_index->stable_live_directory &&

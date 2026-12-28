@@ -440,6 +440,10 @@ if(DARTPLANT_BUILD_TESTS AND NOT ANDROID)
     target_compile_features(dartplant_fixture PRIVATE cxx_std_20)
     target_compile_options(dartplant_fixture PRIVATE -Wall -Wextra -Werror)
 
+    add_library(dartplant_lifecycle_mapping_fixture SHARED tests/fixtures/lifecycle_mapping_fixture.cc)
+    target_compile_features(dartplant_lifecycle_mapping_fixture PRIVATE cxx_std_20)
+    target_compile_options(dartplant_lifecycle_mapping_fixture PRIVATE -Wall -Wextra -Werror)
+
     add_executable(dartplant_elf_contract_probe tests/tools/elf_contract_probe.cpp)
     target_compile_features(dartplant_elf_contract_probe PRIVATE cxx_std_20)
     target_compile_options(dartplant_elf_contract_probe PRIVATE -Wall -Wextra -Werror)
@@ -462,6 +466,7 @@ if(DARTPLANT_BUILD_TESTS AND NOT ANDROID)
         tests/hook_registry_test.cc
         tests/runtime_test.cc
         tests/runtime_image_set_test.cc
+        tests/lifecycle_mapping_test.cc
         tests/live_vm_signature_test.cc
         tests/snapshot_index_test.cc
         tests/flutter_snapshot_test.cc
@@ -493,7 +498,8 @@ if(DARTPLANT_BUILD_TESTS AND NOT ANDROID)
         dartplant_tests
         PRIVATE
         DARTPLANT_FIXTURE_PATH="$<TARGET_FILE:dartplant_fixture>"
+        DARTPLANT_LIFECYCLE_FIXTURE_PATH="$<TARGET_FILE:dartplant_lifecycle_mapping_fixture>"
     )
-    add_dependencies(dartplant_tests dartplant_fixture)
+    add_dependencies(dartplant_tests dartplant_fixture dartplant_lifecycle_mapping_fixture)
     add_test(NAME dartplant_tests COMMAND dartplant_tests)
 endif()

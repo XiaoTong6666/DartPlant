@@ -303,3 +303,64 @@ TEST_CASE(EntryTargetRegistrySeparatesEngineAndIsolateGroupIncarnations) {
     EXPECT_TRUE(engine_restarted != nullptr && engine_restarted != first_target);
     EXPECT_TRUE(group_restarted != nullptr && group_restarted != first_target);
 }
+
+TEST_CASE(RuntimeImageSetOwnerMetadataTeardownLeavesIndependentOwnerIntact) {
+    const auto root_module =
+        MakeModule("libapp.so", "/base/libapp.so", "aaaa", 0x100000, 0x110000, 0x10000, 0x1000);
+    const auto unit_module = MakeModule("libapp.so-2.part.so", "/feature/libapp.so-2.part.so",
+                                        "bbbb", 0x200000, 0x210000, 0x10000, 0x1000);
+    const auto root_snapshot = MakeSnapshot(root_module, 0x110000, 0x10000, 0x1000);
+    const auto unit_snapshot = MakeSnapshot(unit_module, 0x210000, 0x10000, 0x1000, 0x12345678);
+    std::string error;
+
+    // Two independent metadata sets with different group identities. This is
+    // a host model test, not an Android multi-isolate-group integration test.
+    dartplant::RuntimeImageSet owner_a;
+    dartplant::RuntimeImageSet owner_b;
+    for (auto* images : {&owner_a, &owner_b}) {
+        EXPECT_TRUE(images->SetRoot(root_module, root_snapshot, 7, &error));
+        EXPECT_TRUE(images->AddDeferred(unit_module, unit_snapshot, 2, 7, &error));
+        EXPECT_TRUE(images->RecordLiveEntry(images->FindByLoadingUnitId(2)->id));
+        EXPECT_TRUE(images->BindDeferredProgramHash(0x12345678));
+        images->ActivateAll();
+    }
+    owner_a.BindOwnerEpochs(3, 5);
+    owner_b.BindOwnerEpochs(3, 6);
+    const auto a_identity = owner_a.FindByLoadingUnitId(2)->OwnerIdentity();
+    const auto b_identity = owner_b.FindByLoadingUnitId(2)->OwnerIdentity();
+    EXPECT_TRUE(a_identity.isolate_group_incarnation_epoch !=
+                b_identity.isolate_group_incarnation_epoch);
+
+    EXPECT_FALSE(owner_b.BeginDrain(b_identity.image_id, b_identity.image_incarnation_epoch + 1));
+    EXPECT_TRUE(owner_b.FindById(b_identity.image_id)->IsActive());
+    EXPECT_TRUE(owner_b.BeginDrain(b_identity.image_id, b_identity.image_incarnation_epoch));
+    EXPECT_FALSE(owner_b.FindById(b_identity.image_id)->IsActive());
+    EXPECT_FALSE(owner_b.Retire(b_identity.image_id, b_identity.image_incarnation_epoch + 1));
+    EXPECT_TRUE(owner_b.Retire(b_identity.image_id, b_identity.image_incarnation_epoch));
+    EXPECT_FALSE(owner_b.BeginDrain(b_identity.image_id, b_identity.image_incarnation_epoch));
+    owner_b.ResetSemanticBindings();
+    EXPECT_TRUE(owner_b.RemoveById(b_identity.image_id));
+    EXPECT_TRUE(owner_b.FindById(b_identity.image_id) == nullptr);
+    owner_b.Clear();
+    EXPECT_TRUE(owner_b.empty());
+
+    const auto* surviving_a = owner_a.FindById(a_identity.image_id);
+    EXPECT_TRUE(surviving_a != nullptr);
+    EXPECT_TRUE(surviving_a->IsActive());
+    EXPECT_EQ(1U, surviving_a->live_entry_count);
+    EXPECT_TRUE(surviving_a->deferred_program_hash_vm_bound);
+    EXPECT_EQ(a_identity.isolate_group_incarnation_epoch,
+              surviving_a->OwnerIdentity().isolate_group_incarnation_epoch);
+
+    EXPECT_TRUE(owner_b.SetRoot(root_module, root_snapshot, 8, &error));
+    EXPECT_TRUE(owner_b.AddDeferred(unit_module, unit_snapshot, 2, 8, &error));
+    owner_b.BindOwnerEpochs(3, 7);
+    owner_b.ActivateAll();
+    const auto* recreated_b = owner_b.FindByLoadingUnitId(2);
+    EXPECT_TRUE(recreated_b != nullptr);
+    EXPECT_EQ(0U, recreated_b->live_entry_count);
+    EXPECT_FALSE(recreated_b->deferred_program_hash_vm_bound);
+    EXPECT_TRUE(recreated_b->runtime_generation != b_identity.runtime_generation);
+    EXPECT_TRUE(recreated_b->isolate_group_incarnation_epoch !=
+                b_identity.isolate_group_incarnation_epoch);
+}

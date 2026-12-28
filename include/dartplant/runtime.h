@@ -99,10 +99,27 @@ DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_on_module_loaded(DartPlantRun
 // form before dlclose when possible so active hooks are removed while mappings
 // remain valid. Call refresh_modules after the loader operation; replacement
 // incarnations advance runtime generation and require a new live-VM bootstrap.
+// This notification does not unload Dart VM code or grant permission to unmap
+// it. The host must stop VM users and honor a failed drain before releasing a
+// mapping. Stock Flutter Android retains deferred dlopen handles; its supported
+// path is logical invalidation/rebind while mapped. Physical deferred unload
+// requires a separate embedder contract and is not currently supported there.
 DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_on_module_unloading(DartPlantRuntime* runtime,
                                                                        const char* module_name,
                                                                        void* module_handle);
 DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_refresh_modules(DartPlantRuntime* runtime);
+
+// Retires exactly one host-confirmed isolate-group incarnation before the host
+// destroys it. Stop producers first; on failure keep the group alive and retry
+// after draining. Epochs come from this runtime's image receipts. A stale or
+// unknown receipt cannot retire another group. Repeating a completed retirement
+// is harmless. Other owners and their current projection are preserved.
+// Native addresses alone cannot detect an allocator recycling the entire owner
+// tuple; hosts must deliver this notification for group destruction with mapped
+// app/engine images.
+DARTPLANT_EXPORT DartPlantStatus
+dartplant_runtime_retire_isolate_group(DartPlantRuntime* runtime, uint64_t engine_incarnation_epoch,
+                                       uint64_t isolate_group_incarnation_epoch);
 
 // Binds this runtime to the unique Flutter engine mapping containing one
 // engine-owned executable address (for example an API-DL function entry). This

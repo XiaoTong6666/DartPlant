@@ -258,6 +258,14 @@ DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_hook_method_handle(
     DartPlantRuntime* runtime, const DartPlantMethod* method, const DartPlantHookOptions* options,
     DartPlantHookHandle** out_handle);
 
+DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_build_hook_plan(DartPlantRuntime* runtime,
+                                                                   const DartPlantMethod* method,
+                                                                   uint32_t requested_entry_mask,
+                                                                   DartPlantHookPlan** out_plan);
+DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_install_hook_plan(
+    DartPlantRuntime* runtime, const DartPlantHookPlan* plan, const DartPlantHookOptions* options,
+    DartPlantHookCoveragePolicy policy, DartPlantHookHandle** out_handle);
+
 DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_hook_method_with_profile(
     DartPlantRuntime* runtime, const DartPlantMethod* method,
     const DartPlantRuntimeProfile* profile, const DartPlantHookOptions* options,

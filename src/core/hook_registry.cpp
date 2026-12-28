@@ -29,6 +29,40 @@ void ReleaseListenerVmAdapterIfIdle(const std::shared_ptr<DartPlantListenerRecor
     }
 }
 
+bool SameExecutionBinding(const DartPlantListenerRecord& left,
+                          const DartPlantListenerRecord& right) {
+    if (left.vm_adapter != right.vm_adapter ||
+        left.runtime_generation != right.runtime_generation ||
+        left.expected_runtime_generation != right.expected_runtime_generation ||
+        left.validated_null_value != right.validated_null_value ||
+        left.validated_bool_true_value != right.validated_bool_true_value ||
+        left.validated_bool_false_value != right.validated_bool_false_value) {
+        return false;
+    }
+    if (left.exception_bridge_binding.verified != right.exception_bridge_binding.verified ||
+        left.exception_bridge_binding.target != right.exception_bridge_binding.target ||
+        left.exception_bridge_binding.thread_offset !=
+            right.exception_bridge_binding.thread_offset ||
+        left.exception_bridge_binding.artifact_generation !=
+            right.exception_bridge_binding.artifact_generation ||
+        left.exception_bridge_binding.isolate_generation !=
+            right.exception_bridge_binding.isolate_generation ||
+        left.exception_bridge_binding.profile_version !=
+            right.exception_bridge_binding.profile_version ||
+        left.exception_bridge_binding.abi_domain_key !=
+            right.exception_bridge_binding.abi_domain_key) {
+        return false;
+    }
+    if (left.call_layout == nullptr || right.call_layout == nullptr) {
+        return left.call_layout == nullptr && right.call_layout == nullptr;
+    }
+    // Listener identity may change during enter/leave, but invocation.call_layout
+    // remains the first admitted listener's layout for the whole physical frame.
+    // Matching VM proof pointers alone does not prove compatible argument/result
+    // transport or closure descriptor semantics.
+    return SameCallLayout(*left.call_layout, *right.call_layout);
+}
+
 namespace {
 
 constexpr uint32_t kSupportedCallbackProfileFlags =
@@ -289,12 +323,14 @@ std::shared_ptr<DartPlantListenerRecord> MakeListenerLocked(
     uint64_t expected_runtime_generation = 0, uint64_t validated_null_value = 0,
     uint64_t validated_bool_true_value = 0, uint64_t validated_bool_false_value = 0,
     std::shared_ptr<const abi::DartCallLayout> call_layout = {},
-    DartPlantListenerRecord::ExceptionBridgeBinding exception_bridge_binding = {}) {
+    DartPlantListenerRecord::ExceptionBridgeBinding exception_bridge_binding = {},
+    std::shared_ptr<std::atomic_bool> admission = {}) {
     auto listener = std::make_shared<DartPlantListenerRecord>();
     listener->id = hook->next_listener_id++;
     listener->priority = priority;
     listener->registration_order = hook->next_registration_order++;
     listener->options = options;
+    listener->admission = std::move(admission);
     listener->vm_adapter = options.vm_adapter;
     listener->runtime_generation =
         runtime_generation != nullptr
@@ -1067,6 +1103,8 @@ bool BeginInvocation(DartPlantHook* hook,
 
     for (const auto& listener : hook->listeners) {
         if (listener == nullptr || !listener->active.load(std::memory_order_acquire)) continue;
+        if (listener->admission != nullptr && !listener->admission->load(std::memory_order_acquire))
+            continue;
         if (listener->runtime_generation != nullptr &&
             (listener->expected_runtime_generation == 0 ||
              listener->runtime_generation->load(std::memory_order_acquire) !=
@@ -1136,7 +1174,8 @@ DartPlantStatus InstallCallbackHook(
     DartPlantListener** out_listener, uint64_t validated_null_value,
     std::shared_ptr<std::atomic_uint64_t> runtime_generation, uint64_t expected_runtime_generation,
     uint64_t validated_bool_true_value, uint64_t validated_bool_false_value,
-    std::shared_ptr<const abi::DartCallLayout> call_layout) {
+    std::shared_ptr<const abi::DartCallLayout> call_layout,
+    std::shared_ptr<std::atomic_bool> admission) {
     const uintptr_t target = MethodTarget(method);
     if (target == 0 || method == nullptr || method->function == nullptr ||
         method->function->code_target == nullptr ||
@@ -1279,7 +1318,7 @@ DartPlantStatus InstallCallbackHook(
         MakeListenerLocked(hook.get(), method, options, priority, hook->runtime_generation,
                            hook->expected_runtime_generation, hook->validated_null_value,
                            hook->validated_bool_true_value, hook->validated_bool_false_value,
-                           hook->call_layout, hook->exception_bridge_binding);
+                           hook->call_layout, hook->exception_bridge_binding, admission);
     InsertListenerLocked(hook.get(), first_listener);
     std::vector<uint8_t> pristine;
     if (!SnapshotEntryTarget(hook->code_target, &pristine)) {
@@ -1301,6 +1340,17 @@ DartPlantStatus InstallCallbackHook(
         listener_handle->hook = hook.get();
         listener_handle->record = first_listener;
     }
+    // Grouped installation needs a retryable inactive handle even if this
+    // target failed after publication. Legacy callers retain their existing
+    // success-only output contract; the registry still owns failed hooks.
+    const auto retain_failed = [&] {
+        if (admission != nullptr && listener_handle != nullptr) {
+            first_listener->active.store(false, std::memory_order_release);
+            ++hook->listener_handles;
+            *out_listener = listener_handle.release();
+        }
+        Hooks().push_back(std::move(hook));
+    };
     if (method->function->source != DartFunctionSource::kSynthetic &&
         !PreparePayloadPristineLocked(hook->code_target->payload)) {
         SetLastError("failed to capture pristine Dart Code payload before return interception");
@@ -1323,7 +1373,7 @@ DartPlantStatus InstallCallbackHook(
                 hook->active.store(false, std::memory_order_release);
                 hook->state = HookRecordState::kFailed;
                 hook->listeners.clear();
-                Hooks().push_back(std::move(hook));
+                retain_failed();
             }
             return return_status;
         }
@@ -1382,7 +1432,7 @@ DartPlantStatus InstallCallbackHook(
                                   ? HookRecordState::kFailedAfterPublished
                                   : HookRecordState::kFailed;
                 hook->listeners.clear();
-                Hooks().push_back(std::move(hook));
+                retain_failed();
             } else {
                 DestroyPublishedHostHookGate(hook->published_entry_hook.get());
                 DestroyArm64CallbackStub(hook->replacement_entry, hook->replacement_entry_size);
@@ -1410,7 +1460,7 @@ DartPlantStatus InstallCallbackHook(
                 hook->state = HookRecordState::kFailedAfterPublished;
                 hook->active.store(false, std::memory_order_release);
                 hook->listeners.clear();
-                Hooks().push_back(std::move(hook));
+                retain_failed();
             } else {
                 DestroyArm64CallbackStub(hook->replacement_entry, hook->replacement_entry_size);
                 hook->replacement_entry = nullptr;
@@ -1455,7 +1505,7 @@ DartPlantStatus InstallCallbackHook(
             hook->replacement_entry = nullptr;
             hook->replacement_entry_size = 0;
         } else {
-            Hooks().push_back(std::move(hook));
+            retain_failed();
         }
         SetLastError("failed to record callback backend code patches");
         return DARTPLANT_HOOK_FAILED;
@@ -1486,7 +1536,8 @@ DartPlantStatus AddCallbackListener(DartPlantHook* hook, const DartPlantMethod* 
                                     uint64_t validated_null_value,
                                     uint64_t validated_bool_true_value,
                                     uint64_t validated_bool_false_value,
-                                    std::shared_ptr<const abi::DartCallLayout> call_layout) {
+                                    std::shared_ptr<const abi::DartCallLayout> call_layout,
+                                    std::shared_ptr<std::atomic_bool> admission) {
     if (hook == nullptr || requested_method == nullptr || out_listener == nullptr ||
         !ValidCallbackOptions(options)) {
         SetLastError("listener arguments are invalid");
@@ -1582,10 +1633,24 @@ DartPlantStatus AddCallbackListener(DartPlantHook* hook, const DartPlantMethod* 
         SetLastError("hook is not active");
         return DARTPLANT_UNHOOK_FAILED;
     }
-    auto record = MakeListenerLocked(hook, requested_method, options, priority, runtime_generation,
-                                     expected_runtime_generation, validated_null_value,
-                                     validated_bool_true_value, validated_bool_false_value,
-                                     std::move(call_layout), std::move(exception_bridge_binding));
+    auto record = MakeListenerLocked(
+        hook, requested_method, options, priority, runtime_generation, expected_runtime_generation,
+        validated_null_value, validated_bool_true_value, validated_bool_false_value,
+        std::move(call_layout), std::move(exception_bridge_binding), std::move(admission));
+    // Dispatch selects one execution binding after filtering by isolate group.
+    // A plan must never claim coverage for a listener that this would drop.
+    for (const auto& other : hook->listeners) {
+        if (!other->active || (!record->admission && !other->admission)) continue;
+        const auto group = [](const DartPlantListenerRecord& listener) {
+            const auto& method = listener.requested_method;
+            return method && method->function ? method->function->isolate_group_identity : 0;
+        };
+        if (group(*record) && group(*other) && group(*record) != group(*other)) continue;
+        if (!SameExecutionBinding(*record, *other)) {
+            SetLastError("hook plan conflicts with an existing listener execution binding");
+            return DARTPLANT_UNSUPPORTED_ABI;
+        }
+    }
     InsertListenerLocked(hook, record);
     auto* listener = new DartPlantListener;
     listener->hook = hook;
@@ -1601,7 +1666,8 @@ DartPlantStatus AddCallbackListenerForMethod(
     const std::shared_ptr<std::atomic_uint64_t>& runtime_generation,
     uint64_t expected_runtime_generation, uint64_t validated_null_value,
     uint64_t validated_bool_true_value, uint64_t validated_bool_false_value,
-    std::shared_ptr<const abi::DartCallLayout> call_layout) {
+    std::shared_ptr<const abi::DartCallLayout> call_layout,
+    std::shared_ptr<std::atomic_bool> admission) {
     if (method == nullptr) {
         SetLastError("listener method is null");
         return DARTPLANT_INVALID_ARGUMENT;
@@ -1616,7 +1682,7 @@ DartPlantStatus AddCallbackListenerForMethod(
     return AddCallbackListener(hook, method, options, priority, out_listener, runtime_generation,
                                expected_runtime_generation, validated_null_value,
                                validated_bool_true_value, validated_bool_false_value,
-                               std::move(call_layout));
+                               std::move(call_layout), std::move(admission));
 }
 
 }  // namespace dartplant

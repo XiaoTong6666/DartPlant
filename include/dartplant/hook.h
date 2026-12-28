@@ -15,6 +15,44 @@ extern "C" {
 typedef struct DartPlantInvocation DartPlantInvocation;
 typedef struct DartPlantVmAdapter DartPlantVmAdapter;
 typedef struct DartPlantHookHandle DartPlantHookHandle;
+typedef struct DartPlantHookPlan DartPlantHookPlan;
+
+enum { DARTPLANT_ENTRY_MASK_ALL = 0x0f, DARTPLANT_ENTRY_KIND_COUNT = 4 };
+
+typedef enum DartPlantEntryCoverage {
+    DARTPLANT_COVERAGE_UNKNOWN = 0,
+    DARTPLANT_COVERAGE_ABSENT,
+    DARTPLANT_COVERAGE_AMBIGUOUS,
+    DARTPLANT_COVERAGE_UNSUPPORTED,
+    DARTPLANT_COVERAGE_PROVEN,
+    DARTPLANT_COVERAGE_HOOKED,
+} DartPlantEntryCoverage;
+
+typedef enum DartPlantHookCoveragePolicy {
+    // All requested entries must be proven or proven absent. Unknown,
+    // ambiguous and unsupported entries reject installation before mutation.
+    DARTPLANT_HOOK_REQUIRE_ALL_PROVEN = 0,
+    // Subscribe only to proven entries; report every omitted entry. A physical
+    // installation failure still rolls back the entire subscription.
+    DARTPLANT_HOOK_ALLOW_PARTIAL_COVERAGE,
+} DartPlantHookCoveragePolicy;
+
+typedef struct DartPlantHookCoverageReceipt {
+    uint32_t struct_size;
+    uint32_t requested_entry_mask;
+    uint32_t proven_entry_mask;
+    uint32_t installed_entry_mask;
+    uint32_t physical_target_count;
+    DartPlantEntryCoverage entries[DARTPLANT_ENTRY_KIND_COUNT];
+    DartPlantStatus entry_status[DARTPLANT_ENTRY_KIND_COUNT];
+    // Aliased entry kinds have the same index. UINT32_MAX means no target.
+    uint32_t target_indices[DARTPLANT_ENTRY_KIND_COUNT];
+    uint8_t requested_coverage_complete;
+    uint8_t all_entries_covered;
+    // Entry hooks cannot cover compiler-eliminated or inlined executions.
+    DartPlantEntryCoverage direct_callsite_coverage;
+    DartPlantEntryCoverage inline_coverage;
+} DartPlantHookCoverageReceipt;
 
 typedef void (*DartPlantInvocationCallback)(DartPlantInvocation* invocation, void* user_data);
 typedef void (*DartPlantExceptionCallback)(DartPlantInvocation* invocation, void* user_data);
@@ -45,6 +83,33 @@ typedef struct DartPlantHookOptions {
 DARTPLANT_EXPORT DartPlantStatus dartplant_hook_method(const DartPlantMethod* method,
                                                        const DartPlantHookOptions* options,
                                                        DartPlantHookHandle** out_handle);
+
+// Plans retain immutable per-entry identities and complete runtime-owner
+// receipts. No executable code is modified by build. A plan may be inspected
+// even when some entries are unknown/ambiguous. Release the plan independently
+// of any installed handles. requested_entry_mask uses (1u << EntryKind).
+// Distinct monomorphic receiver-guard entries are currently UNSUPPORTED;
+// aliases of requested default/unchecked entries can be covered. Plans admit
+// unique Function identities only; shared-Code subscriptions use hook_method.
+DARTPLANT_EXPORT DartPlantStatus dartplant_build_hook_plan(const DartPlantMethod* method,
+                                                           uint32_t requested_entry_mask,
+                                                           DartPlantHookPlan** out_plan);
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_plan_get_coverage(
+    const DartPlantHookPlan* plan, DartPlantHookCoverageReceipt* out_receipt);
+DARTPLANT_EXPORT void dartplant_release_hook_plan(DartPlantHookPlan* plan);
+
+// Resident-owner entry-family subscription: mappings, host binding and callback
+// resources must remain alive during use. All targets share one callback
+// admission boundary. Same-address entries install once and use the first
+// requested entry's callback identity; the receipt preserves all entry kinds.
+// A non-OK result may return an INACTIVE handle if rollback needs recovery.
+// Keep it and retry unhook before release; it never represents partial success.
+DARTPLANT_EXPORT DartPlantStatus dartplant_install_hook_plan(const DartPlantHookPlan* plan,
+                                                             const DartPlantHookOptions* options,
+                                                             DartPlantHookCoveragePolicy policy,
+                                                             DartPlantHookHandle** out_handle);
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_handle_get_coverage(
+    const DartPlantHookHandle* handle, DartPlantHookCoverageReceipt* out_receipt);
 
 // Removes this logical subscription. The physical trampoline is removed only
 // when the final subscription for its entry target disappears.

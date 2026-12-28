@@ -203,6 +203,9 @@ struct DartPlantListenerRecord {
     } exception_bridge_binding;
     std::atomic_bool vm_adapter_retained{false};
     std::shared_ptr<DartPlantMethod> requested_method;
+    // Null for a single-entry subscription. A family publishes all of its
+    // listeners together only after every physical target is ready.
+    std::shared_ptr<std::atomic_bool> admission;
     std::atomic_bool active{true};
     std::atomic_uint64_t in_flight{0};
     std::atomic<DartPlantExceptionCallback> on_exception{nullptr};
@@ -211,6 +214,8 @@ struct DartPlantListenerRecord {
     ~DartPlantListenerRecord();
 };
 
+bool SameExecutionBinding(const DartPlantListenerRecord& left,
+                          const DartPlantListenerRecord& right);
 void ReleaseListenerVmAdapterIfIdle(const std::shared_ptr<DartPlantListenerRecord>& listener);
 
 struct RuntimeState {
@@ -261,21 +266,24 @@ DartPlantStatus InstallCallbackHook(const DartPlantMethod* method,
                                     uint64_t expected_runtime_generation = 0,
                                     uint64_t validated_bool_true_value = 0,
                                     uint64_t validated_bool_false_value = 0,
-                                    std::shared_ptr<const abi::DartCallLayout> call_layout = {});
+                                    std::shared_ptr<const abi::DartCallLayout> call_layout = {},
+                                    std::shared_ptr<std::atomic_bool> admission = {});
 DartPlantStatus AddCallbackListener(
     DartPlantHook* hook, const DartPlantMethod* requested_method,
     const DartPlantHookOptions& options, int32_t priority, DartPlantListener** out_listener,
     const std::shared_ptr<std::atomic_uint64_t>& runtime_generation = {},
     uint64_t expected_runtime_generation = 0, uint64_t validated_null_value = 0,
     uint64_t validated_bool_true_value = 0, uint64_t validated_bool_false_value = 0,
-    std::shared_ptr<const abi::DartCallLayout> call_layout = {});
+    std::shared_ptr<const abi::DartCallLayout> call_layout = {},
+    std::shared_ptr<std::atomic_bool> admission = {});
 DartPlantStatus AddCallbackListenerForMethod(
     const DartPlantMethod* method, const DartPlantHookOptions& options, int32_t priority,
     DartPlantListener** out_listener,
     const std::shared_ptr<std::atomic_uint64_t>& runtime_generation = {},
     uint64_t expected_runtime_generation = 0, uint64_t validated_null_value = 0,
     uint64_t validated_bool_true_value = 0, uint64_t validated_bool_false_value = 0,
-    std::shared_ptr<const abi::DartCallLayout> call_layout = {});
+    std::shared_ptr<const abi::DartCallLayout> call_layout = {},
+    std::shared_ptr<std::atomic_bool> admission = {});
 bool BeginInvocation(DartPlantHook* hook,
                      std::vector<std::shared_ptr<DartPlantListenerRecord>>* listeners);
 void* CreateArm64CallbackStub(DartPlantHook* hook, uintptr_t target, size_t* out_size);
@@ -406,7 +414,10 @@ struct DartPlantListener {
 };
 
 struct DartPlantHookHandle {
-    DartPlantListener* listener = nullptr;
+    std::vector<DartPlantListener*> listeners;
+    std::vector<uint32_t> entry_masks;
+    std::shared_ptr<std::atomic_bool> admission;
+    DartPlantHookCoverageReceipt coverage{};
     bool removed = false;
 };
 

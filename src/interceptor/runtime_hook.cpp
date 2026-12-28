@@ -134,7 +134,7 @@ extern "C" DartPlantStatus dartplant_runtime_hook_method_handle(DartPlantRuntime
         dartplant_runtime_add_listener(runtime, method, options, 0, &listener);
     if (status != DARTPLANT_OK) return status;
     auto* handle = new DartPlantHookHandle;
-    handle->listener = listener;
+    handle->listeners.push_back(listener);
     *out_handle = handle;
     dartplant::ClearLastError();
     return DARTPLANT_OK;
@@ -215,22 +215,26 @@ extern "C" DartPlantStatus dartplant_runtime_add_listener(DartPlantRuntime* runt
         return RejectHook(runtime, DARTPLANT_RUNTIME_NOT_READY, DARTPLANT_REJECT_STALE_GENERATION,
                           "method belongs to a stale or different runtime generation");
     }
-    const uint64_t generation = runtime->generation->load(std::memory_order_acquire);
-    const auto call_layout = dartplant::FindRuntimeCallLayoutLocked(runtime, method);
+    return FinishHook(runtime, dartplant::AttachRuntimeListenerLocked(
+                                   runtime, method, *options, priority, out_listener,
+                                   dartplant::FindRuntimeCallLayoutLocked(runtime, method)));
+}
 
-    DartPlantStatus status = dartplant::AddCallbackListenerForMethod(
-        method, *options, priority, out_listener, runtime->generation, generation,
-        dartplant::RuntimeIsolateGroup(runtime).live_vm_null_value,
-        dartplant::RuntimeIsolateGroup(runtime).live_vm_bool_true_value,
-        dartplant::RuntimeIsolateGroup(runtime).live_vm_bool_false_value, call_layout);
-    if (status == DARTPLANT_NOT_INITIALIZED) {
-        status = dartplant::InstallCallbackHook(
-            method, runtime->profile.profile, *options, priority, nullptr, out_listener,
-            dartplant::RuntimeIsolateGroup(runtime).live_vm_null_value, runtime->generation,
-            generation, dartplant::RuntimeIsolateGroup(runtime).live_vm_bool_true_value,
-            dartplant::RuntimeIsolateGroup(runtime).live_vm_bool_false_value, call_layout);
-    }
-    return FinishHook(runtime, status);
+DartPlantStatus dartplant::AttachRuntimeListenerLocked(
+    DartPlantRuntime* runtime, const DartPlantMethod* method, const DartPlantHookOptions& options,
+    int32_t priority, DartPlantListener** out_listener,
+    const std::shared_ptr<const abi::DartCallLayout>& layout,
+    std::shared_ptr<std::atomic_bool> admission) {
+    const auto& group = RuntimeIsolateGroup(runtime);
+    auto status = AddCallbackListenerForMethod(
+        method, options, priority, out_listener, runtime->generation,
+        method->expected_runtime_generation, group.live_vm_null_value,
+        group.live_vm_bool_true_value, group.live_vm_bool_false_value, layout, admission);
+    if (status != DARTPLANT_NOT_INITIALIZED) return status;
+    return InstallCallbackHook(method, runtime->profile.profile, options, priority, nullptr,
+                               out_listener, group.live_vm_null_value, runtime->generation,
+                               method->expected_runtime_generation, group.live_vm_bool_true_value,
+                               group.live_vm_bool_false_value, layout, std::move(admission));
 }
 
 extern "C" DartPlantStatus dartplant_remove_listener(DartPlantListener* listener) {
@@ -248,8 +252,10 @@ extern "C" DartPlantStatus dartplant_remove_listener(DartPlantListener* listener
             std::remove_if(hook->listeners.begin(), hook->listeners.end(),
                            [listener](const auto& record) { return record == listener->record; }),
             hook->listeners.end());
-        remove_hook =
-            hook->listeners.empty() && hook->state == dartplant::HookRecordState::kInstalled;
+        remove_hook = hook->listeners.empty() &&
+                      (hook->state == dartplant::HookRecordState::kInstalled ||
+                       hook->state == dartplant::HookRecordState::kFailed ||
+                       hook->state == dartplant::HookRecordState::kFailedAfterPublished);
     }
     dartplant::ReleaseListenerVmAdapterIfIdle(listener->record);
     return remove_hook ? dartplant::RemoveHook(hook) : DARTPLANT_OK;
@@ -263,7 +269,7 @@ extern "C" void dartplant_release_listener(DartPlantListener* listener) {
             "listener is still referenced by an in-flight invocation; remove and wait for idle");
         return;
     }
-    dartplant_remove_listener(listener);
+    if (dartplant_remove_listener(listener) != DARTPLANT_OK) return;
     if (listener->hook != nullptr) {
         std::lock_guard lock(listener->hook->mutex);
         if (listener->hook->listener_handles != 0) {
@@ -275,7 +281,12 @@ extern "C" void dartplant_release_listener(DartPlantListener* listener) {
 
 extern "C" uint8_t dartplant_listener_is_active(const DartPlantListener* listener) {
     return listener != nullptr && listener->record != nullptr &&
-                   listener->record->active.load(std::memory_order_acquire)
+                   listener->record->active.load(std::memory_order_acquire) &&
+                   (listener->record->admission == nullptr ||
+                    listener->record->admission->load(std::memory_order_acquire)) &&
+                   (listener->record->runtime_generation == nullptr ||
+                    listener->record->runtime_generation->load(std::memory_order_acquire) ==
+                        listener->record->expected_runtime_generation)
                ? 1
                : 0;
 }

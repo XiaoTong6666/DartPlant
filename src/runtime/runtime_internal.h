@@ -153,6 +153,11 @@ DartPlantStatus ResolveLiveVmCanonicalBoolRoots(const DartPlantLiveVmContext& co
                                                 uint64_t* out_true, uint64_t* out_false);
 std::shared_ptr<const abi::DartCallLayout> FindRuntimeCallLayoutLocked(
     const DartPlantRuntime* runtime, const DartPlantMethod* method);
+DartPlantStatus AttachRuntimeListenerLocked(
+    DartPlantRuntime* runtime, const DartPlantMethod* method, const DartPlantHookOptions& options,
+    int32_t priority, DartPlantListener** out_listener,
+    const std::shared_ptr<const abi::DartCallLayout>& layout,
+    std::shared_ptr<std::atomic_bool> admission = {});
 void SetRuntimeDiagnostics(DartPlantRuntime* runtime, DartPlantResolveStage stage,
                            DartPlantResolveOutcome outcome, DartPlantStatus status,
                            DartPlantResolveRejectReason reject_reason = DARTPLANT_REJECT_NONE);
@@ -313,7 +318,7 @@ const std::vector<dartplant::abi::DartParameterLayout>* InvocationParameters(
     const DartPlantInvocation* invocation);
 
 extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
-    DartPlantArm64Context* context, DartPlantHook* hook);
+    DartPlantArm64Context* context, DartPlantHook* hook, uintptr_t* resume_native_sp = nullptr);
 
 extern "C" uint8_t dartplant_arm64_invoke_original(DartPlantArm64Context* context, void* original);
 

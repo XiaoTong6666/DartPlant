@@ -764,54 +764,89 @@ DartPlantStatus dartplant_hook_method(const DartPlantMethod* method,
     return dartplant_runtime_hook_method_handle(state.runtime, method, options, out_handle);
 }
 
+DartPlantStatus dartplant_build_hook_plan(const DartPlantMethod* method,
+                                          uint32_t requested_entry_mask,
+                                          DartPlantHookPlan** out_plan) {
+    if (out_plan != nullptr) *out_plan = nullptr;
+    auto& state = dartplant::DefaultRuntime();
+    std::lock_guard lock(state.mutex);
+    if (state.runtime == nullptr) return DARTPLANT_NOT_INITIALIZED;
+    return dartplant_runtime_build_hook_plan(state.runtime, method, requested_entry_mask, out_plan);
+}
+
+DartPlantStatus dartplant_install_hook_plan(const DartPlantHookPlan* plan,
+                                            const DartPlantHookOptions* options,
+                                            DartPlantHookCoveragePolicy policy,
+                                            DartPlantHookHandle** out_handle) {
+    if (out_handle != nullptr) *out_handle = nullptr;
+    auto& state = dartplant::DefaultRuntime();
+    std::lock_guard lock(state.mutex);
+    if (state.runtime == nullptr) return DARTPLANT_NOT_INITIALIZED;
+    return dartplant_runtime_install_hook_plan(state.runtime, plan, options, policy, out_handle);
+}
+
 DartPlantStatus dartplant_unhook_handle(DartPlantHookHandle* handle) {
-    if (handle == nullptr || handle->listener == nullptr) {
+    if (handle == nullptr || handle->listeners.empty()) {
         dartplant::SetLastError("logical hook handle is invalid");
         return DARTPLANT_INVALID_ARGUMENT;
     }
     if (handle->removed) return DARTPLANT_OK;
-    const DartPlantStatus status = dartplant_remove_listener(handle->listener);
-    if (status == DARTPLANT_OK) handle->removed = true;
+    if (handle->admission != nullptr) handle->admission->store(false, std::memory_order_release);
+    DartPlantStatus status = DARTPLANT_OK;
+    std::string error;
+    for (auto it = handle->listeners.rbegin(); it != handle->listeners.rend(); ++it) {
+        const auto removed = dartplant_remove_listener(*it);
+        if (status == DARTPLANT_OK && removed != DARTPLANT_OK) {
+            status = removed;
+            error = dartplant::LastError();
+        }
+    }
+    if (status == DARTPLANT_OK)
+        handle->removed = true;
+    else
+        dartplant::SetLastError(std::move(error));
     return status;
 }
 
 uint8_t dartplant_hook_handle_is_active(const DartPlantHookHandle* handle) {
-    return handle != nullptr && handle->listener != nullptr && !handle->removed
-               ? dartplant_listener_is_active(handle->listener)
-               : 0;
+    return handle != nullptr && !handle->listeners.empty() && !handle->removed &&
+           std::all_of(
+               handle->listeners.begin(), handle->listeners.end(),
+               [](const auto* listener) { return dartplant_listener_is_active(listener) != 0; });
 }
 
 uint8_t dartplant_hook_handle_is_idle(const DartPlantHookHandle* handle) {
-    return handle != nullptr && handle->listener != nullptr
-               ? dartplant_listener_is_idle(handle->listener)
-               : 1;
+    return handle == nullptr || std::all_of(handle->listeners.begin(), handle->listeners.end(),
+                                            [](const auto* listener) {
+                                                return dartplant_listener_is_idle(listener) != 0;
+                                            });
 }
 
 DartPlantStatus dartplant_hook_handle_set_exception_callback(DartPlantHookHandle* handle,
                                                              DartPlantExceptionCallback callback,
                                                              void* user_data) {
-    if (handle == nullptr || handle->listener == nullptr || handle->listener->record == nullptr ||
-        handle->removed) {
+    if (handle == nullptr || handle->listeners.empty() || handle->removed) {
         return DARTPLANT_INVALID_ARGUMENT;
     }
-    handle->listener->record->exception_user_data.store(user_data, std::memory_order_release);
-    handle->listener->record->on_exception.store(callback, std::memory_order_release);
+    for (auto* listener : handle->listeners) {
+        listener->record->exception_user_data.store(user_data, std::memory_order_release);
+        listener->record->on_exception.store(callback, std::memory_order_release);
+    }
     return DARTPLANT_OK;
 }
 
 void dartplant_release_hook_handle(DartPlantHookHandle* handle) {
     if (handle == nullptr) return;
-    if (handle->listener != nullptr && !dartplant_listener_is_idle(handle->listener)) {
+    // Close admission before checking idle: an entrant racing release must
+    // either be pinned in a listener snapshot or observe a closed subscription.
+    if (!handle->removed && dartplant_unhook_handle(handle) != DARTPLANT_OK) return;
+    if (!dartplant_hook_handle_is_idle(handle)) {
         dartplant::SetLastError("logical hook handle still has an in-flight invocation");
         return;
     }
-    if (!handle->removed && handle->listener != nullptr) {
-        const DartPlantStatus status = dartplant_remove_listener(handle->listener);
-        if (status != DARTPLANT_OK) return;
-        handle->removed = true;
+    for (auto* listener : handle->listeners) {
+        dartplant_release_listener(listener);
     }
-    dartplant_release_listener(handle->listener);
-    handle->listener = nullptr;
     delete handle;
 }
 

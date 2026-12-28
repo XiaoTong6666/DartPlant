@@ -161,6 +161,7 @@ dartplant_arm64_native_publication_gate_entry:
 //   [256, 264) PC placeholder
 //   [264, 272) PSTATE placeholder
 //   [272, 784) SIMD registers q0..q31
+//   [784, 792) synchronous original frame to resume on a sibling skip
 //   frame size: 816 bytes
 //
 // Dart AOT uses x15 (SPREG) as its logical stack pointer and keeps the
@@ -243,6 +244,7 @@ dartplant_arm64_native_callback_entry:
   stp q30, q31, [sp, #752]
   mov x0, sp
   mov x1, x17
+  add x2, sp, #784
   bl dartplant_arm64_dispatch_enter
   cbz x1, .Ldartplant_skip
 
@@ -297,6 +299,8 @@ dartplant_arm64_native_callback_entry:
   br x17
 
 .Ldartplant_skip:
+  ldr x1, [sp, #784]
+  cbnz x1, .Ldartplant_resume_synchronous_original
   mov x14, x0
   b .Ldartplant_restore_and_return
 

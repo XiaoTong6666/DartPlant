@@ -94,107 +94,6 @@ void FilterListenersForCurrentIsolateGroup(DartPlantInvocation* invocation,
     listeners.erase(out, listeners.end());
 }
 
-bool SameAbiValueLocation(const dartplant::abi::DartAbiValueLocation& left,
-                          const dartplant::abi::DartAbiValueLocation& right) {
-    if (left.count != right.count || left.count > left.locations.size()) return false;
-    for (size_t index = 0; index < left.count; ++index) {
-        if (left.locations[index] != right.locations[index]) return false;
-    }
-    return true;
-}
-
-bool SameParameterLayout(const dartplant::abi::DartParameterLayout& left,
-                         const dartplant::abi::DartParameterLayout& right) {
-    return left.representation == right.representation &&
-           SameAbiValueLocation(left.location, right.location);
-}
-
-bool SameCallLayout(const dartplant::abi::DartCallLayout& left,
-                    const dartplant::abi::DartCallLayout& right) {
-    if (left.vm_artifact_generation != right.vm_artifact_generation ||
-        left.vm_isolate_generation != right.vm_isolate_generation ||
-        left.vm_call_profile != right.vm_call_profile ||
-        left.vm_object_profile != right.vm_object_profile ||
-        left.vm_semantic_observation_receipt != right.vm_semantic_observation_receipt ||
-        left.parameters.size() != right.parameters.size() ||
-        left.stack_words != right.stack_words || left.dart_sp_register != right.dart_sp_register ||
-        left.has_closure_receiver != right.has_closure_receiver ||
-        left.has_arguments_descriptor != right.has_arguments_descriptor ||
-        left.closure_signature.has_value() != right.closure_signature.has_value() ||
-        !SameParameterLayout(left.result, right.result)) {
-        return false;
-    }
-    for (size_t index = 0; index < left.parameters.size(); ++index) {
-        if (!SameParameterLayout(left.parameters[index], right.parameters[index])) return false;
-    }
-    if (left.has_closure_receiver &&
-        left.closure_receiver_location != right.closure_receiver_location) {
-        return false;
-    }
-    if (left.has_arguments_descriptor &&
-        left.arguments_descriptor_location != right.arguments_descriptor_location) {
-        return false;
-    }
-    if (!left.closure_signature.has_value()) return true;
-
-    const auto& first = *left.closure_signature;
-    const auto& second = *right.closure_signature;
-    if (first.implicit_parameter_count != second.implicit_parameter_count ||
-        first.fixed_parameter_count != second.fixed_parameter_count ||
-        first.optional_parameter_count != second.optional_parameter_count ||
-        first.type_parameter_count != second.type_parameter_count ||
-        first.parent_type_argument_count != second.parent_type_argument_count ||
-        first.has_named_optional_parameters != second.has_named_optional_parameters ||
-        first.formals.size() != second.formals.size()) {
-        return false;
-    }
-    for (size_t index = 0; index < first.formals.size(); ++index) {
-        const auto& first_formal = first.formals[index];
-        const auto& second_formal = second.formals[index];
-        if (first_formal.signature_index != second_formal.signature_index ||
-            first_formal.kind != second_formal.kind ||
-            first_formal.is_required != second_formal.is_required ||
-            first_formal.name != second_formal.name) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool SameExecutionBinding(const dartplant::DartPlantListenerRecord& left,
-                          const dartplant::DartPlantListenerRecord& right) {
-    if (left.vm_adapter != right.vm_adapter ||
-        left.runtime_generation != right.runtime_generation ||
-        left.expected_runtime_generation != right.expected_runtime_generation ||
-        left.validated_null_value != right.validated_null_value ||
-        left.validated_bool_true_value != right.validated_bool_true_value ||
-        left.validated_bool_false_value != right.validated_bool_false_value) {
-        return false;
-    }
-    if (left.exception_bridge_binding.verified != right.exception_bridge_binding.verified ||
-        left.exception_bridge_binding.target != right.exception_bridge_binding.target ||
-        left.exception_bridge_binding.thread_offset !=
-            right.exception_bridge_binding.thread_offset ||
-        left.exception_bridge_binding.artifact_generation !=
-            right.exception_bridge_binding.artifact_generation ||
-        left.exception_bridge_binding.isolate_generation !=
-            right.exception_bridge_binding.isolate_generation ||
-        left.exception_bridge_binding.profile_version !=
-            right.exception_bridge_binding.profile_version ||
-        left.exception_bridge_binding.abi_domain_key !=
-            right.exception_bridge_binding.abi_domain_key) {
-        return false;
-    }
-    if (left.call_layout == nullptr || right.call_layout == nullptr) {
-        return left.call_layout == nullptr && right.call_layout == nullptr;
-    }
-    // Listener identity may change during enter/leave, but invocation.call_layout
-    // remains the first admitted listener's layout for the whole physical frame.
-    // Matching VM proof pointers alone does not prove compatible argument/result
-    // transport or closure descriptor semantics.
-    return SameCallLayout(*left.call_layout, *right.call_layout);
-}
-
 std::shared_ptr<dartplant::DartPlantListenerRecord> BindInvocationToCurrentOwner(
     DartPlantInvocation* invocation) {
     if (invocation == nullptr || invocation->entered_listeners.empty()) return {};
@@ -260,6 +159,7 @@ struct DispatchFrame {
     dartplant::DartCodePayload* physical_return_payload = nullptr;
     uintptr_t entry_spreg = 0;
     uintptr_t entry_caller_fp = 0;
+    bool sibling_entry = false;
     uintptr_t invoke_original_native_frame = 0;
     std::array<GeneratedRootBinding, kMaxGeneratedRootBindings> generated_roots{};
     std::array<uint64_t, kMaxGeneratedRootBindings> generated_root_values{};
@@ -272,6 +172,34 @@ struct DispatchStack {
     std::array<DispatchFrame, kMaxInvocationDepth> frames{};
     uint32_t depth = 0;
 };
+
+bool SamePhysicalFrame(const DispatchFrame& left, const DispatchFrame& right) {
+    return left.physical_return_payload != nullptr &&
+           left.physical_return_payload == right.physical_return_payload &&
+           left.context.x[30] == right.context.x[30] && left.entry_spreg == right.entry_spreg &&
+           left.entry_caller_fp == right.entry_caller_fp;
+}
+
+void FilterRepeatedPlanEntries(DispatchStack* stack, DispatchFrame* frame) {
+    if (!frame->sibling_entry) return;
+    auto& listeners = frame->invocation.entered_listeners;
+    std::erase_if(listeners, [&](const auto& listener) {
+        if (listener->admission == nullptr) return false;
+        for (uint32_t index = stack->depth - 1; index != 0; --index) {
+            const auto& parent = stack->frames[index - 1];
+            if (!SamePhysicalFrame(parent, *frame)) break;
+            for (const auto& entered : parent.invocation.entered_listeners) {
+                if (entered->admission == listener->admission) {
+                    listener->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+                    dartplant::ReleaseListenerVmAdapterIfIdle(listener);
+                    return true;
+                }
+            }
+            if (!parent.sibling_entry) break;
+        }
+        return false;
+    });
+}
 
 #if defined(DARTPLANT_USE_PTHREAD_TLS)
 pthread_key_t g_dispatch_stack_key;
@@ -919,10 +847,34 @@ void FinishFrame(DispatchFrame* frame, uint64_t result0, uint64_t result1,
     ReleaseSnapshot(&frame->invocation);
 }
 
+// Sibling entries traversed by one Dart frame share a single RET (or skip).
+// Finish their pins in reverse order and propagate any rewritten result.
+DartPlantArm64ReturnDispatchResult FinishPayloadFrames(DispatchFrame* frame, uint64_t result0,
+                                                       uint64_t result1, uint64_t fp_result_bits) {
+    auto* stack = CurrentDispatchStack();
+    while (true) {
+        if (frame->invoke_original_native_frame != 0) {
+            CaptureReturnChannels(frame, result0, result1, fp_result_bits);
+            const auto native_sp = frame->invoke_original_native_frame;
+            frame->invoke_original_native_frame = 0;
+            return {frame->invocation.context, native_sp};
+        }
+        FinishFrame(frame, result0, result1, fp_result_bits);
+        auto* context = frame->invocation.context;
+        --stack->depth;
+        if (!frame->sibling_entry || stack->depth == 0) return {context, 0};
+        frame = &stack->frames[stack->depth - 1];
+        result0 = context->x[0];
+        result1 = context->x[1];
+        fp_result_bits = ReadV0Bits(*context);
+    }
+}
+
 }  // namespace
 
 extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
-    DartPlantArm64Context* context, DartPlantHook* hook) {
+    DartPlantArm64Context* context, DartPlantHook* hook, uintptr_t* resume_native_sp) {
+    if (resume_native_sp != nullptr) *resume_native_sp = 0;
     DartPlantArm64DispatchResult result{};
     if (context == nullptr || hook == nullptr || !hook->has_method) {
         dartplant::SetLastError("invalid callback dispatch state");
@@ -973,6 +925,12 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
             : hook->code_target->payload.get();
     frame.entry_spreg = static_cast<uintptr_t>(context->x[15]);
     frame.entry_caller_fp = static_cast<uintptr_t>(context->x[29]);
+    // A synthetic native continuation owns a separate return. Only payload
+    // returns (no continuation PC) can share this one Dart caller frame.
+    frame.sibling_entry = context->pc == 0 && stack->depth > 1 &&
+                          stack->frames[stack->depth - 2].context.pc == 0 &&
+                          stack->frames[stack->depth - 2].invocation.hook != hook &&
+                          SamePhysicalFrame(stack->frames[stack->depth - 2], frame);
     frame.invoke_original_native_frame = 0;
     frame.generated_root_count = 0;
     frame.generated_root_lease = nullptr;
@@ -1023,7 +981,6 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
     // after THR identifies the current IsolateGroup.
     const size_t listener_count_before_owner_filter = frame.invocation.entered_listeners.size();
     FilterListenersForCurrentIsolateGroup(&frame.invocation, frame.context);
-    const auto execution_listener = BindInvocationToCurrentOwner(&frame.invocation);
     if (listener_count_before_owner_filter != 0 && frame.invocation.entered_listeners.empty()) {
         // Direct FlutterEngine instances share the process-wide AOT text
         // mapping. Keep the physical hook/return bookkeeping process-wide, but
@@ -1031,6 +988,8 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
         // by that listener's requested method.
         dartplant::SetLastError("callback hook owner does not match the current Dart IsolateGroup");
     }
+    FilterRepeatedPlanEntries(stack, &frame);
+    const auto execution_listener = BindInvocationToCurrentOwner(&frame.invocation);
     const bool late_shared_fail_closed =
         frame.invocation.identity_ambiguous && !hook->shared_code_opt_in;
     const bool has_callbacks = !frame.invocation.entered_listeners.empty();
@@ -1143,9 +1102,10 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
     }
 
     if (frame.invocation.skip_original) {
-        FinishFrame(&frame, frame.context.x[0], frame.context.x[1], ReadV0Bits(frame.context));
-        --stack->depth;
-        result.context = &frame.context;
+        const auto finished = FinishPayloadFrames(&frame, frame.context.x[0], frame.context.x[1],
+                                                  ReadV0Bits(frame.context));
+        if (resume_native_sp != nullptr) *resume_native_sp = finished.resume_native_sp;
+        result.context = finished.context;
         return result;
     }
 
@@ -1177,20 +1137,7 @@ extern "C" DartPlantArm64ReturnDispatchResult dartplant_arm64_dispatch_return_fr
         return output;
     }
 
-    CaptureReturnChannels(frame, result0, result1, fp_result_bits);
-    output.context = frame->invocation.context;
-    if (frame->invoke_original_native_frame != 0) {
-        output.resume_native_sp = frame->invoke_original_native_frame;
-        frame->invoke_original_native_frame = 0;
-        return output;
-    }
-
-    FinishFrame(frame, result0, result1, fp_result_bits);
-    output.context = frame->invocation.context;
-    if (DispatchStack* stack = CurrentDispatchStack(); stack != nullptr && stack->depth != 0) {
-        --stack->depth;
-    }
-    return output;
+    return FinishPayloadFrames(frame, result0, result1, fp_result_bits);
 }
 
 extern "C" DartPlantArm64ReturnDispatchResult dartplant_arm64_dispatch_return_from_hook(

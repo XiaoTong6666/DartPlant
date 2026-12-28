@@ -866,7 +866,7 @@ DartPlantStatus MergeValidatedArtifactIdentityIntoLiveMethod(const SnapshotIndex
     const auto& target = live_method->function->code_target;
     const uint32_t artifact_alias_count = std::max<uint32_t>(1, artifact->entry_alias_count);
     if (artifact->code_identity_proof == DARTPLANT_CODE_IDENTITY_UNIQUE &&
-        (artifact_alias_count != 1 || target->AliasCount() > 1)) {
+        (artifact_alias_count != 1 || target->IsShared())) {
         SetLastError("artifact UNIQUE Code identity conflicts with live alias evidence");
         return DARTPLANT_METADATA_INVALID;
     }

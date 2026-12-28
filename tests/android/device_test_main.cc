@@ -20,6 +20,7 @@
 #include "dartplant/invocation.h"
 #include "dartplant/runtime.h"
 #include "dartplant/runtime_profile.h"
+#include "interceptor/hook_plan.h"
 #include "runtime/runtime_internal.h"
 
 int RunDeviceFlutterSnapshotDiscoveryTests();
@@ -105,6 +106,9 @@ extern "C" int DartPlantDeviceInvokeGeneratedGate(void* target, uintptr_t dart_s
                                                   int right);
 extern "C" uint64_t DartPlantDeviceDobbyX17Target(uint64_t argument);
 extern "C" int DartPlantFixtureAdd(int left, int right);
+extern "C" int DartPlantDevicePlanDefault(int, int);
+extern "C" int DartPlantDevicePlanUnchecked(int, int);
+extern "C" const uint8_t DartPlantDevicePlanEnd[];
 
 int Fail(const char* message);
 
@@ -571,6 +575,113 @@ int LegacyDobbyHostHook(void*, void* target, void* replacement, void** backup) {
 
 int LegacyDobbyHostUnhook(void*, void* target) { return DobbyDestroy(target); }
 
+int ExerciseNativeHookPlan(const DartPlantRuntimeProfile& profile, const DartPlantHostApi& host) {
+    // Synthetic AAPCS64 fixture. The Flutter runner independently verifies
+    // discovery and the actual Dart entry aliases emitted by each SDK.
+    DartPlantRuntime* runtime = nullptr;
+    if (dartplant_runtime_create(&profile, &runtime) != DARTPLANT_OK)
+        return Fail("native plan runtime");
+    dartplant::SetActiveProfileMatched(runtime, true);
+    dartplant::SetActiveRuntimeState(runtime, DARTPLANT_RUNTIME_READY);
+    const auto start = reinterpret_cast<uintptr_t>(DartPlantDevicePlanDefault);
+    const auto end = reinterpret_cast<uintptr_t>(DartPlantDevicePlanEnd);
+    const auto pristine = dartplant::FingerprintCode(reinterpret_cast<void*>(start), end - start);
+    DartPlantHookPlan plan;
+    plan.coverage.struct_size = sizeof(plan.coverage);
+    plan.coverage.requested_entry_mask = plan.coverage.proven_entry_mask = 3;
+    plan.coverage.physical_target_count = 2;
+    plan.coverage.target_indices[2] = plan.coverage.target_indices[3] = UINT32_MAX;
+    for (unsigned kind = 0; kind < 2; ++kind) {
+        const auto entry =
+            kind == 0 ? start : reinterpret_cast<uintptr_t>(DartPlantDevicePlanUnchecked);
+        auto method = std::make_shared<DartPlantMethod>();
+        method->runtime_generation = runtime->generation;
+        method->expected_runtime_generation = runtime->generation->load();
+        method->record.entry_kind = static_cast<DartPlantEntryKind>(kind);
+        method->record.function_name = "nativePlanAdd";
+        method->record.address_kind = DARTPLANT_ADDRESS_RUNTIME;
+        method->record.address = entry;
+        method->record.code_size = end - entry;
+        auto function = std::make_shared<dartplant::DartFunctionHandle>();
+        function->source = dartplant::DartFunctionSource::kSynthetic;
+        function->identity = dartplant::MethodIdentityFromRecord(method->record);
+        function->owner.runtime_generation = method->expected_runtime_generation;
+        function->code_target = dartplant::RuntimeIsolateGroup(runtime).entry_targets.GetOrCreate(
+            entry, end - entry, 0, 1, DARTPLANT_CODE_IDENTITY_UNIQUE, start, end - start, 0,
+            function->owner);
+        if (!function->code_target) return Fail("native plan entry");
+        function->code_target->AddAlias(function->identity);
+        method->function = function;
+        plan.entries[kind] = method;
+        plan.coverage.target_indices[kind] = kind;
+        plan.coverage.entries[kind] = DARTPLANT_COVERAGE_PROVEN;
+    }
+    plan.method = plan.entries[0];
+    struct Probe {
+        int installs = 0;
+        int unhooks = 0;
+        int identities[2]{};
+        bool pending_bypassed = false;
+    } probe;
+    g_enter_calls = g_leave_calls = 0;
+    DartPlantHostApi failing = host;
+    failing.user_data = &probe;
+    failing.hook = [](void* data, void* target, void* replacement, void** backup) {
+        auto& p = *static_cast<Probe*>(data);
+        if (++p.installs == 2) {
+            p.pending_bypassed =
+                DartPlantDevicePlanDefault(2, 3) == 5 && g_enter_calls == 0 && g_leave_calls == 0;
+            return -1;
+        }
+        return LegacyDobbyHostHook(nullptr, target, replacement, backup);
+    };
+    failing.unhook = [](void* data, void* target) {
+        ++static_cast<Probe*>(data)->unhooks;
+        return LegacyDobbyHostUnhook(nullptr, target);
+    };
+    const DartPlantHookOptions options{
+        sizeof(options),
+        0,
+        [](DartPlantInvocation* invocation, void* data) {
+            const auto* method = dartplant_invocation_requested_method(invocation);
+            if (method && method->record.entry_kind <= DARTPLANT_ENTRY_UNCHECKED)
+                ++static_cast<Probe*>(data)->identities[method->record.entry_kind];
+            OnEnter(invocation, nullptr);
+        },
+        OnLeave,
+        &probe,
+        nullptr};
+    DartPlantHookHandle* handle = nullptr;
+    const auto install = [&] {
+        return dartplant_runtime_install_hook_plan(runtime, &plan, &options,
+                                                   DARTPLANT_HOOK_REQUIRE_ALL_PROVEN, &handle);
+    };
+    const auto restored = [&] {
+        return DartPlantDevicePlanDefault(2, 3) == 5 && DartPlantDevicePlanUnchecked(3, 4) == 7 &&
+               dartplant::FingerprintCode(reinterpret_cast<void*>(start), end - start) == pristine;
+    };
+    dartplant::InstallHostApi(&failing, dartplant::HostPublicationPolicy::kLocalGate);
+    if (install() != DARTPLANT_HOOK_FAILED || handle || !probe.pending_bypassed ||
+        probe.installs != 2 || probe.unhooks != 1 || !restored())
+        return Fail("native plan rollback and pending entry bypass");
+    dartplant::InstallHostApi(&host, dartplant::HostPublicationPolicy::kLocalGate);
+    DartPlantHookCoverageReceipt receipt{};
+    receipt.struct_size = sizeof(receipt);
+    if (install() != DARTPLANT_OK ||
+        dartplant_hook_handle_get_coverage(handle, &receipt) != DARTPLANT_OK ||
+        receipt.installed_entry_mask != 3 || !receipt.requested_coverage_complete ||
+        receipt.all_entries_covered || DartPlantDevicePlanDefault(2, 3) != 115 ||
+        DartPlantDevicePlanUnchecked(3, 4) != 117 || probe.identities[0] != 1 ||
+        probe.identities[1] != 1 || dartplant_unhook_handle(handle) != DARTPLANT_OK ||
+        !dartplant_hook_handle_is_idle(handle) || !restored() || g_enter_calls != 2 ||
+        g_leave_calls != 2)
+        return Fail("native plan two-entry identity, rewrite and restore");
+    dartplant_release_hook_handle(handle);
+    dartplant_runtime_destroy(runtime);
+    std::puts("[PASS] ARM64 synthetic HookPlan two entries, pending bypass, rollback and rewrite");
+    return 0;
+}
+
 int ExerciseLegacyDobbyLocalPublicationGate() {
     dartplant::HostApiBinding binding{};
     binding.hook = LegacyDobbyHostHook;
@@ -1000,6 +1111,8 @@ int main() {
     profile.argument_locations[0] = {DARTPLANT_ABI_GP_REGISTER, 0, {0, 0}};
     profile.argument_locations[1] = {DARTPLANT_ABI_GP_REGISTER, 1, {0, 0}};
     profile.result_location = {DARTPLANT_ABI_GP_REGISTER, 0, {0, 0}};
+
+    if (ExerciseNativeHookPlan(profile, legacy_dobby_host) != 0) return 1;
 
     // This executable is intentionally not a Dart VM. Build a synthetic method
     // only to validate the ARM64 callback/trampoline backend; runtime Function

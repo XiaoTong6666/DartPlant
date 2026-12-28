@@ -95,6 +95,7 @@ add_library(
     src/vm/live_vm_bootstrap.cpp
     src/vm/object_bridge.cpp
     src/interceptor/runtime_hook.cpp
+    src/interceptor/hook_plan.cpp
     src/interceptor/invocation.cpp
     src/interceptor/callback_dispatch.cpp
     src/interceptor/arm64_bridge.cpp

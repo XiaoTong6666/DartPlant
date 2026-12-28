@@ -14,6 +14,31 @@ DartPlantDeviceDobbyX17Target:
   add x0, x17, #7
   ret
 .size DartPlantDeviceDobbyX17Target, .-DartPlantDeviceDobbyX17Target
+
+// Two independently callable native fixture entries sharing one add body.
+// Leave each entry enough space for an independent backend trampoline.
+.p2align 5
+.global DartPlantDevicePlanDefault
+.global DartPlantDevicePlanUnchecked
+.global DartPlantDevicePlanEnd
+.type DartPlantDevicePlanDefault, %function
+.type DartPlantDevicePlanUnchecked, %function
+DartPlantDevicePlanDefault:
+  .rept 7
+  nop
+  .endr
+  b .Lplan_add
+DartPlantDevicePlanUnchecked:
+  .rept 8
+  nop
+  .endr
+.Lplan_add:
+  add w0, w0, w1
+  ret
+DartPlantDevicePlanEnd:
+.size DartPlantDevicePlanDefault, .-DartPlantDevicePlanDefault
+.size DartPlantDevicePlanUnchecked, .-DartPlantDevicePlanUnchecked
+
 .align 2
 .global DartPlantDeviceInvokeDartCallbackWithOddSp
 .type DartPlantDeviceInvokeDartCallbackWithOddSp, %function

@@ -16,6 +16,10 @@
 
 #include "runtime/runtime_image_set.h"
 
+#if defined(DARTPLANT_FIXTURE_LOADER_OBSERVATION)
+extern "C" uint64_t dartplant_fixture_loader_lifecycle();
+#endif
+
 namespace {
 constexpr char kTag[] = "DartPlantModule";
 constexpr uint32_t kFirstCode[] = {0xd2800020U, 0xd65f03c0U};
@@ -115,6 +119,9 @@ bool ProvePhysicalOwnerReincarnation(uintptr_t address, size_t page_size) {
 
 extern "C" __attribute__((visibility("default"))) uint64_t
 dartplant_module_physical_mapping_control() {
+#if defined(DARTPLANT_FIXTURE_LOADER_OBSERVATION)
+    if (dartplant_fixture_loader_lifecycle() != 255) return 0;
+#endif
     const long system_page = sysconf(_SC_PAGESIZE);
     if (system_page <= 0) return 0;
     const size_t page_size = static_cast<size_t>(system_page);

@@ -19,7 +19,9 @@
 #include "dartplant/native_api.h"
 #include "dartplant/runtime.h"
 #include "dartplant/runtime_profile.h"
+#include "deferred_lifecycle_contract.h"
 #include "fixture_host.h"
+#include "hook_plan_probe.h"
 #include "runtime/flutter_snapshot_internal.h"
 #include "runtime/runtime_internal.h"
 #include "runtime/snapshot_index.h"
@@ -44,14 +46,6 @@ namespace {
 DartPlantFlutterVmAdapter* g_flutter_vm_adapter = nullptr;
 
 constexpr char kTag[] = "DartPlantFixture";
-
-uint64_t CanonicalFixtureNativePointer(uint64_t value) {
-#if defined(__aarch64__)
-    return value & 0x00ffffffffffffffULL;
-#else
-    return value;
-#endif
-}
 
 DartPlantRuntime* g_runtime = nullptr;
 DartPlantMethod* g_instrumented_add = nullptr;
@@ -125,19 +119,25 @@ std::atomic_bool g_type_arguments_callback_passed{false};
 std::atomic_bool g_type_arguments_require_relocation{true};
 std::atomic_bool g_artifact_lifecycle_passed{false};
 std::atomic<uint64_t> g_snapshot_offset_proof{0};
-std::atomic<uint64_t> g_deferred_root_generation{0};
+dartplant_fixture::DeferredPreloadReceipt g_deferred_preload{};
 std::atomic<int32_t> g_cold_bootstrap_status{-1};
 std::thread g_cold_bootstrap_thread;
+std::atomic<uint64_t> g_next_root_session{1};
+std::mutex g_root_lifecycle_mutex;
+uint64_t g_root_session = 0;
 
 struct MultiOwnerObservation {
     uint64_t isolate_group = 0;
+    uint64_t engine_epoch = 0;
     uint64_t group_epoch = 0;
     uint64_t generation = 0;
     uint32_t image_count = 0;
 };
 
 std::mutex g_multi_owner_mutex;
-std::array<MultiOwnerObservation, 4> g_multi_owner_observations{};
+std::array<MultiOwnerObservation, 10> g_multi_owner_observations{};
+std::array<DartPlantMethod*, 10> g_multi_group_methods{};
+std::atomic_uint64_t g_shutdown_groups_drained{0};
 DartPlantMethod* g_multi_owner_retained_b_method = nullptr;
 DartPlantListener* g_multi_owner_listener = nullptr;
 DartPlantListener* g_multi_owner_exception_listener = nullptr;
@@ -1514,8 +1514,15 @@ DartPlantStatus InstallAdvancedOrdinaryAotHooks() {
                 .user_data = nullptr,
                 .vm_adapter = nullptr,
             };
-            ordinary_hook_status = dartplant_runtime_hook_method_handle(
-                g_runtime, g_verified_abi_double, &ordinary_options, &g_verified_abi_double_hook);
+            DartPlantHookPlan* plan = nullptr;
+            ordinary_hook_status = dartplant_runtime_build_hook_plan(
+                g_runtime, g_verified_abi_double, 1u << DARTPLANT_ENTRY_DEFAULT, &plan);
+            if (ordinary_hook_status == DARTPLANT_OK) {
+                ordinary_hook_status = dartplant_runtime_install_hook_plan(
+                    g_runtime, plan, &ordinary_options, DARTPLANT_HOOK_REQUIRE_ALL_PROVEN,
+                    &g_verified_abi_double_hook);
+            }
+            dartplant_release_hook_plan(plan);
             if (ordinary_hook_status == DARTPLANT_OK) {
                 DartPlantHookOptions observer_options = {
                     .struct_size = sizeof(observer_options),
@@ -2239,6 +2246,7 @@ uint64_t ActivateMultiOwnerForRegisters(uint32_t label, uint64_t null_value, uin
         std::lock_guard runtime_lock(g_runtime->mutex);
         const auto& group = dartplant::RuntimeIsolateGroup(g_runtime);
         observation.isolate_group = group.isolate_group_identity;
+        observation.engine_epoch = dartplant::RuntimeEngine(g_runtime).incarnation_epoch;
         observation.group_epoch = group.incarnation_epoch;
         observation.generation =
             group.generation == nullptr ? 0 : group.generation->load(std::memory_order_acquire);
@@ -2269,6 +2277,13 @@ uint64_t ActivateMultiOwnerForRegisters(uint32_t label, uint64_t null_value, uin
         stale_handle_ok =
             g_multi_owner_retained_b_method != nullptr &&
             !dartplant::IsCurrentRuntimeMethod(g_runtime, g_multi_owner_retained_b_method);
+    }
+    if (label >= 4 && proof_method != nullptr) {
+        std::lock_guard lock(g_multi_owner_mutex);
+        if (g_multi_group_methods[label] == nullptr) {
+            g_multi_group_methods[label] = proof_method;
+            proof_method = nullptr;
+        }
     }
     if (proof_method != nullptr) dartplant_release_method(proof_method);
 
@@ -3011,11 +3026,16 @@ dartplant_fixture_mark_verified_abi_double_shared() {
     abi_info.struct_size = sizeof(abi_info);
     const DartPlantStatus info_status =
         dartplant_runtime_get_method_abi_info(g_runtime, g_verified_abi_double, &abi_info);
-    const bool passed = g_verified_abi_double->function->code_target->IsShared() &&
-                        info_status == DARTPLANT_OK &&
-                        abi_info.state == DARTPLANT_METHOD_ABI_UNSUPPORTED &&
-                        abi_info.has_verified_call_layout == 0 &&
-                        dartplant_hook_handle_is_active(g_verified_abi_double_hook) != 0;
+    DartPlantHookCoverageReceipt receipt{};
+    receipt.struct_size = sizeof(receipt);
+    const bool passed =
+        g_verified_abi_double->function->code_target->IsShared() &&
+        dartplant_hook_handle_get_coverage(g_verified_abi_double_hook, &receipt) == DARTPLANT_OK &&
+        receipt.entries[DARTPLANT_ENTRY_DEFAULT] == DARTPLANT_COVERAGE_AMBIGUOUS &&
+        receipt.installed_entry_mask == 0 && !receipt.requested_coverage_complete &&
+        info_status == DARTPLANT_OK && abi_info.state == DARTPLANT_METHOD_ABI_UNSUPPORTED &&
+        abi_info.has_verified_call_layout == 0 &&
+        dartplant_hook_handle_is_active(g_verified_abi_double_hook) != 0;
     __android_log_print(
         passed ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
         "DartPlant late shared transition: %u info_status=%d abi_state=%u verified_layout=%u aliases=%u opt_in=%u",
@@ -3189,6 +3209,11 @@ dartplant_fixture_simple_facade_stage2() {
     return dartplant_simple_consumer_stage2();
 }
 
+extern "C" __attribute__((visibility("default"))) uint64_t
+dartplant_fixture_hook_plan_probe(uint32_t operation, uint64_t expected) {
+    return RunHookPlanProbe(g_runtime, operation, expected);
+}
+
 extern "C" __attribute__((visibility("default"))) int32_t
 dartplant_fixture_enable_forced_stack_closure_hook() {
     const DartPlantStatus host_status = dartplant_fixture::InstallLocalGateHost();
@@ -3359,9 +3384,20 @@ dartplant_fixture_deferred_before_load() {
     DartPlantRuntimeImageInfo root{};
     root.struct_size = sizeof(root);
     const DartPlantStatus count_status = dartplant_runtime_get_image_count(g_runtime, &image_count);
-    const DartPlantStatus image_status = count_status == DARTPLANT_OK && image_count == 1
-                                             ? dartplant_runtime_get_image_info(g_runtime, 0, &root)
-                                             : DARTPLANT_RUNTIME_NOT_READY;
+    DartPlantStatus image_status = DARTPLANT_RUNTIME_NOT_READY;
+    for (uint32_t index = 0; count_status == DARTPLANT_OK && index < image_count; ++index) {
+        DartPlantRuntimeImageInfo info{};
+        info.struct_size = sizeof(info);
+        const auto status = dartplant_runtime_get_image_info(g_runtime, index, &info);
+        if (status != DARTPLANT_OK) {
+            image_status = status;
+            break;
+        }
+        if (info.kind == DARTPLANT_RUNTIME_IMAGE_ROOT) {
+            root = info;
+            image_status = DARTPLANT_OK;
+        }
+    }
 
     const DartPlantMethodQuery query = {
         .struct_size = sizeof(DartPlantMethodQuery),
@@ -3376,20 +3412,25 @@ dartplant_fixture_deferred_before_load() {
         dartplant_runtime_find_method(g_runtime, &query, &unexpected_method);
     if (unexpected_method != nullptr) dartplant_release_method(unexpected_method);
 
-    const bool passed = count_status == DARTPLANT_OK && image_status == DARTPLANT_OK &&
-                        root.kind == DARTPLANT_RUNTIME_IMAGE_ROOT && root.loading_unit_id == 1 &&
-                        root.live_semantic_bound != 0 &&
-                        lookup_status == DARTPLANT_METHOD_NOT_FOUND;
-    if (passed) {
-        g_deferred_root_generation.store(root.runtime_generation, std::memory_order_release);
+    {
+        std::lock_guard lock(g_runtime->mutex);
+        g_deferred_preload = dartplant_fixture::CaptureDeferredPreload(
+            dartplant::RuntimeIsolateGroup(g_runtime).image_set, lookup_status);
     }
+    const bool passed =
+        count_status == DARTPLANT_OK && image_status == DARTPLANT_OK &&
+        root.kind == DARTPLANT_RUNTIME_IMAGE_ROOT && root.loading_unit_id == 1 &&
+        root.live_semantic_bound != 0 &&
+        g_deferred_preload.mapping != dartplant_fixture::DeferredPreloadMapping::kInvalid;
+    if (!passed) g_deferred_preload = {};
     __android_log_print(passed ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
                         "DARTPLANT_CI {\"event\":\"deferred_before_load\",\"state\":\"%s\","
                         "\"count_status\":%d,\"image_status\":%d,\"lookup_status\":%d,"
-                        "\"image_count\":%u,\"generation\":%llu,\"live_entries\":%u}",
+                        "\"image_count\":%u,\"generation\":%llu,\"live_entries\":%u,"
+                        "\"preload_mapping\":%u}",
                         passed ? "pass" : "fail", count_status, image_status, lookup_status,
                         image_count, static_cast<unsigned long long>(root.runtime_generation),
-                        root.live_entry_count);
+                        root.live_entry_count, static_cast<unsigned>(g_deferred_preload.mapping));
     return passed ? 1 : 0;
 }
 
@@ -3666,7 +3707,7 @@ extern "C" __attribute__((visibility("hidden"))) uint64_t
 dartplant_fixture_deferred_after_load_with_registers(uint64_t null_value, uint64_t thr, uint64_t pp,
                                                      uint64_t heap_bits) {
     if (g_runtime == nullptr) return 0;
-    const uint64_t generation_before = g_deferred_root_generation.load(std::memory_order_acquire);
+    const uint64_t generation_before = g_deferred_preload.root_owner.runtime_generation;
     DartPlantLiveVmArm64Registers registers{};
     registers.struct_size = sizeof(registers);
     registers.thr = thr;
@@ -3748,11 +3789,17 @@ dartplant_fixture_deferred_after_load_with_registers(uint64_t null_value, uint64
                                     method_address < deferred_end;
     if (method != nullptr) dartplant_release_method(method);
 
+    bool owner_and_load_state = false;
+    {
+        std::lock_guard lock(g_runtime->mutex);
+        owner_and_load_state = dartplant_fixture::VerifyDeferredLoaded(
+            dartplant::RuntimeIsolateGroup(g_runtime).image_set, g_deferred_preload);
+    }
     const bool passed =
-        generation_before != 0 && unload_status == DARTPLANT_OK && refresh_status == DARTPLANT_OK &&
-        stale_before_bootstrap == DARTPLANT_RUNTIME_NOT_READY && bootstrap_status == DARTPLANT_OK &&
-        root_handle_after_bootstrap == DARTPLANT_OK && count_status == DARTPLANT_OK &&
-        image_count == 2 && found_root && found_deferred &&
+        owner_and_load_state && generation_before != 0 && unload_status == DARTPLANT_OK &&
+        refresh_status == DARTPLANT_OK && stale_before_bootstrap == DARTPLANT_RUNTIME_NOT_READY &&
+        bootstrap_status == DARTPLANT_OK && root_handle_after_bootstrap == DARTPLANT_OK &&
+        count_status == DARTPLANT_OK && image_count == 2 && found_root && found_deferred &&
         root.runtime_generation == generation_before &&
         deferred.runtime_generation == root.runtime_generation &&
         deferred.has_deferred_program_hash != 0 && deferred.deferred_program_hash_vm_bound != 0 &&
@@ -3768,6 +3815,7 @@ dartplant_fixture_deferred_after_load_with_registers(uint64_t null_value, uint64
                         "\"root_after_bootstrap\":%d,"
                         "\"image_count\":%u,\"generation_before\":%llu,\"generation_after\":%llu,"
                         "\"loading_unit_id\":%u,\"program_hash_bound\":%u,\"live_entries\":%u,"
+                        "\"owner_and_load_state\":%u,"
                         "\"method_address\":\"0x%llx\",\"instructions_start\":\"0x%llx\","
                         "\"bootstrap_error\":\"%s\"}",
                         passed ? "pass" : "fail", unload_status, refresh_status, bootstrap_status,
@@ -3776,7 +3824,8 @@ dartplant_fixture_deferred_after_load_with_registers(uint64_t null_value, uint64
                         static_cast<unsigned long long>(generation_before),
                         static_cast<unsigned long long>(root.runtime_generation),
                         deferred.loading_unit_id, deferred.deferred_program_hash_vm_bound,
-                        deferred.live_entry_count, static_cast<unsigned long long>(method_address),
+                        deferred.live_entry_count, static_cast<unsigned>(owner_and_load_state),
+                        static_cast<unsigned long long>(method_address),
                         static_cast<unsigned long long>(deferred.isolate_instructions_runtime),
                         bootstrap_error.c_str());
     return passed ? 1 : 0;
@@ -3812,44 +3861,98 @@ dartplant_fixture_enable_advanced_ordinary_hook() {
     return InstallAdvancedOrdinaryAotHooks();
 }
 
-extern "C" __attribute__((visibility("default"))) void dartplant_fixture_shutdown();
-
-extern "C" __attribute__((visibility("hidden"))) int dartplant_fixture_initialize_with_registers(
-    void* api_dl_data, uint64_t null_value, uint64_t thr, uint64_t pp, uint64_t heap_bits) {
-    if (api_dl_data == nullptr) return DARTPLANT_INVALID_ARGUMENT;
-    if (g_runtime != nullptr) {
-        uint64_t active_group = 0;
-        {
-            std::lock_guard runtime_lock(g_runtime->mutex);
-            active_group = dartplant::RuntimeIsolateGroup(g_runtime).isolate_group_identity;
+extern "C" __attribute__((visibility("default"))) uint64_t
+dartplant_fixture_allocate_root_session() {
+    uint64_t next = g_next_root_session.load(std::memory_order_relaxed);
+    while (next != UINT64_MAX) {
+        if (g_next_root_session.compare_exchange_weak(next, next + 1, std::memory_order_relaxed)) {
+            return next;
         }
-        uint64_t current_group = 0;
-        if (thr != 0 && g_snapshot_info.snapshot_hash != nullptr &&
-            g_snapshot_info.profile_name != nullptr) {
-            const dartplant::RuntimeProfileRecord* profile =
-                dartplant::FindRuntimeProfileBySnapshot(g_snapshot_info.snapshot_hash,
-                                                        g_snapshot_info.profile_name);
-            if (profile != nullptr) {
-                std::memcpy(
-                    &current_group,
-                    reinterpret_cast<const void*>(static_cast<uintptr_t>(thr) +
-                                                  profile->live_vm.thread_isolate_group_offset),
-                    sizeof(current_group));
+    }
+    return 0;
+}
+
+extern "C" __attribute__((visibility("default"))) uint64_t
+dartplant_fixture_multi_owner_retire(uint32_t label) {
+    if (g_runtime == nullptr || label >= g_multi_owner_observations.size()) return 0;
+    MultiOwnerObservation owner;
+    {
+        std::lock_guard lock(g_multi_owner_mutex);
+        owner = g_multi_owner_observations[label];
+    }
+    const DartPlantStatus status =
+        dartplant_runtime_retire_isolate_group(g_runtime, owner.engine_epoch, owner.group_epoch);
+    __android_log_print(
+        status == DARTPLANT_OK ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
+        "event=fixture_group_retire label=%u engine_epoch=%llu group_epoch=%llu status=%d", label,
+        static_cast<unsigned long long>(owner.engine_epoch),
+        static_cast<unsigned long long>(owner.group_epoch), status);
+    return status == DARTPLANT_OK ? 1 : 0;
+}
+
+// Inspect the production owner tree; an incompatible active projection alone
+// does not prove that an inactive owner was actually retired.
+extern "C" __attribute__((visibility("default"))) uint64_t
+dartplant_fixture_multi_group_receipt(uint32_t label) {
+    if (g_runtime == nullptr) return 0;
+    std::lock_guard runtime_lock(g_runtime->mutex);
+    std::lock_guard owner_lock(g_multi_owner_mutex);
+    uint64_t live_groups = 0;
+    for (const auto& engine : dartplant::RuntimeProcess(g_runtime).engines) {
+        for (const auto& group : engine->isolate_groups) {
+            if (!engine->retired && !group->retired && group->isolate_group_identity != 0) {
+                ++live_groups;
             }
         }
-        active_group = CanonicalFixtureNativePointer(active_group);
-        current_group = CanonicalFixtureNativePointer(current_group);
-        if (active_group != 0 && current_group != 0 && active_group == current_group) {
-            return DARTPLANT_OK;
-        }
-        __android_log_print(
-            ANDROID_LOG_INFO, kTag,
-            "root FlutterEngine owner changed; rebuilding fixture runtime old_group=0x%llx "
-            "new_group=0x%llx",
-            static_cast<unsigned long long>(active_group),
-            static_cast<unsigned long long>(current_group));
-        dartplant_fixture_shutdown();
     }
+    if (label == 0) return live_groups;
+    if (label >= g_multi_group_methods.size() || g_multi_group_methods[label] == nullptr) return 0;
+    const auto* method = g_multi_group_methods[label];
+    const auto& expected = g_multi_owner_observations[label];
+    for (const auto& engine : dartplant::RuntimeProcess(g_runtime).engines) {
+        if (engine->incarnation_epoch != expected.engine_epoch) continue;
+        for (const auto& group : engine->isolate_groups) {
+            if (group->incarnation_epoch != expected.group_epoch) continue;
+            const bool current = dartplant::IsCurrentRuntimeMethod(g_runtime, method);
+            const bool retired = engine->retired || group->retired;
+            const bool owner =
+                method->function != nullptr &&
+                method->function->owner.engine_incarnation_epoch == expected.engine_epoch &&
+                method->function->owner.isolate_group_incarnation_epoch == expected.group_epoch;
+            return (current ? 1U : 0U) | (retired ? 2U : 0U) | (owner ? 4U : 0U);
+        }
+    }
+    return 0;
+}
+
+extern "C" __attribute__((visibility("hidden"))) int dartplant_fixture_initialize_with_registers(
+    void* api_dl_data, uint64_t root_session, uint64_t null_value, uint64_t thr, uint64_t pp,
+    uint64_t heap_bits) {
+    std::lock_guard lifecycle_lock(g_root_lifecycle_mutex);
+    if (api_dl_data == nullptr || root_session == 0) return DARTPLANT_INVALID_ARGUMENT;
+    __android_log_print(ANDROID_LOG_INFO, kTag,
+                        "event=root_initialize_enter session=%llu previous_session=%llu "
+                        "thread=0x%llx runtime=%p adapter=%p",
+                        static_cast<unsigned long long>(root_session),
+                        static_cast<unsigned long long>(g_root_session),
+                        static_cast<unsigned long long>(thr), g_runtime, g_flutter_vm_adapter);
+    if (g_runtime != nullptr) {
+        // A native address (even the entire root tuple) can be recycled. The
+        // fixture's root isolate must release its resources while it is alive;
+        // a later isolate cannot destroy its persistent handles for it. Each
+        // Dart isolate holds its own non-reused native session receipt.
+        if (root_session != g_root_session) {
+            __android_log_print(ANDROID_LOG_ERROR, kTag,
+                                "event=root_cleanup_missing old_session=%llu current_session=%llu",
+                                static_cast<unsigned long long>(g_root_session),
+                                static_cast<unsigned long long>(root_session));
+            return DARTPLANT_VM_ISOLATE_MISMATCH;
+        }
+        return DARTPLANT_OK;
+    }
+    if (g_flutter_vm_adapter != nullptr) return DARTPLANT_VM_ADAPTER_BUSY;
+    g_root_session = root_session;
+    g_deferred_preload = {};
     g_api_dl_data = api_dl_data;
     // Exercise the exact LSPosed/Vector compatibility architecture before any
     // strict consumer can install the process-global JumpToFrame bridge. The
@@ -4059,7 +4162,6 @@ extern "C" __attribute__((visibility("hidden"))) int dartplant_fixture_initializ
     }
 
     g_cold_bootstrap_status.store(-1, std::memory_order_release);
-    g_deferred_root_generation.store(0, std::memory_order_release);
     g_runtime_live_vm_ready.store(false, std::memory_order_release);
     g_shared_policy_ok.store(false, std::memory_order_release);
     g_shared_identity_ambiguous_seen.store(false, std::memory_order_release);
@@ -4077,6 +4179,10 @@ extern "C" __attribute__((visibility("hidden"))) int dartplant_fixture_initializ
     {
         std::lock_guard lock(g_multi_owner_mutex);
         g_multi_owner_observations = {};
+        for (auto*& method : g_multi_group_methods) {
+            if (method != nullptr) dartplant_release_method(method);
+            method = nullptr;
+        }
         if (g_multi_owner_retained_b_method != nullptr) {
             dartplant_release_method(g_multi_owner_retained_b_method);
             g_multi_owner_retained_b_method = nullptr;
@@ -4137,12 +4243,13 @@ dartplant_fixture_multi_owner_deferred(uint32_t) {
         "b dartplant_fixture_multi_owner_deferred_with_registers\n");
 }
 
-extern "C" __attribute__((naked, visibility("default"))) int dartplant_fixture_initialize(void*) {
+extern "C" __attribute__((naked, visibility("default"))) int dartplant_fixture_initialize(
+    void*, uint64_t) {
     __asm__ volatile(
-        "mov x1, x22\n"
-        "mov x2, x26\n"
-        "mov x3, x27\n"
-        "mov x4, x28\n"
+        "mov x2, x22\n"
+        "mov x3, x26\n"
+        "mov x4, x27\n"
+        "mov x5, x28\n"
         "b dartplant_fixture_initialize_with_registers\n");
 }
 #else
@@ -4161,12 +4268,42 @@ dartplant_fixture_multi_owner_deferred(uint32_t) {
 }
 
 extern "C" __attribute__((visibility("default"))) int dartplant_fixture_initialize(
-    void* api_dl_data) {
-    return dartplant_fixture_initialize_with_registers(api_dl_data, 0, 0, 0, 0);
+    void* api_dl_data, uint64_t root_session) {
+    return dartplant_fixture_initialize_with_registers(api_dl_data, root_session, 0, 0, 0, 0);
 }
 #endif
 
-extern "C" __attribute__((visibility("default"))) void dartplant_fixture_shutdown() {
+extern "C"
+    __attribute__((visibility("default"))) int dartplant_fixture_shutdown(uint64_t root_session) {
+    std::lock_guard lifecycle_lock(g_root_lifecycle_mutex);
+    if (root_session == 0 || (g_root_session != 0 && root_session != g_root_session)) {
+        return DARTPLANT_VM_ISOLATE_MISMATCH;
+    }
+    g_shutdown_groups_drained.store(0, std::memory_order_release);
+    std::vector<std::pair<std::shared_ptr<std::atomic_uint64_t>, uint64_t>> generations;
+    std::vector<std::shared_ptr<dartplant::DartEntryTarget>> targets;
+    if (g_runtime != nullptr) {
+        std::lock_guard lock(g_runtime->mutex);
+        for (const auto& engine : dartplant::RuntimeProcess(g_runtime).engines) {
+            for (const auto& group : engine->isolate_groups) {
+                if (!engine->retired && !group->retired && group->isolate_group_identity != 0) {
+                    generations.emplace_back(group->generation, group->generation->load());
+                }
+            }
+        }
+        for (const auto* method :
+             {g_instrumented_add, g_add_int, g_echo_object, g_negate_bool, g_signature_probe,
+              g_verified_abi_double, g_forced_stack_closure, g_type_arguments_closure}) {
+            if (method != nullptr && method->function != nullptr) {
+                targets.push_back(method->function->code_target);
+            }
+        }
+        for (const auto* method : g_multi_group_methods) {
+            if (method != nullptr && method->function != nullptr) {
+                targets.push_back(method->function->code_target);
+            }
+        }
+    }
     if (g_cold_bootstrap_thread.joinable()) g_cold_bootstrap_thread.join();
     ReleaseMultiOwnerListener();
     ReleaseMultiOwnerExceptionHook();
@@ -4228,9 +4365,19 @@ extern "C" __attribute__((visibility("default"))) void dartplant_fixture_shutdow
         g_multi_owner_observations = {};
     }
     if (g_runtime != nullptr) dartplant_runtime_destroy(g_runtime);
+    DartPlantStatus adapter_status = DARTPLANT_OK;
     if (g_flutter_vm_adapter != nullptr) {
-        dartplant_flutter_vm_adapter_destroy(g_flutter_vm_adapter);
-        g_flutter_vm_adapter = nullptr;
+        adapter_status = dartplant_flutter_vm_adapter_destroy(g_flutter_vm_adapter);
+        if (adapter_status == DARTPLANT_OK) g_flutter_vm_adapter = nullptr;
+    }
+    const bool owners_drained =
+        std::all_of(generations.begin(), generations.end(),
+                    [](const auto& receipt) { return receipt.first->load() > receipt.second; });
+    const bool hooks_detached = std::all_of(targets.begin(), targets.end(), [](const auto& target) {
+        return target == nullptr || target->HookRecord() == nullptr;
+    });
+    if (owners_drained && hooks_detached && adapter_status == DARTPLANT_OK) {
+        g_shutdown_groups_drained.store(generations.size(), std::memory_order_release);
     }
     g_instrumented_add = nullptr;
     g_add_int = nullptr;
@@ -4249,6 +4396,10 @@ extern "C" __attribute__((visibility("default"))) void dartplant_fixture_shutdow
     g_verified_abi_double_observer_hook = nullptr;
     g_add_int_listener = nullptr;
     g_runtime = nullptr;
+    if (adapter_status == DARTPLANT_OK) g_root_session = 0;
+    g_deferred_preload = {};
+    g_artifact_lifecycle_passed.store(false, std::memory_order_release);
+    g_snapshot_offset_proof.store(0, std::memory_order_release);
     ClearStoredSnapshotInfo();
     g_cold_bootstrap_status.store(-1, std::memory_order_release);
     g_runtime_live_vm_ready.store(false, std::memory_order_release);
@@ -4263,4 +4414,11 @@ extern "C" __attribute__((visibility("default"))) void dartplant_fixture_shutdow
     dartplant_fixture_reset_null_semantic_probe();
     dartplant_fixture_reset_bool_semantic_probe();
     dartplant_fixture_reset_verified_abi_double_probe();
+    __android_log_print(adapter_status == DARTPLANT_OK ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
+                        "event=fixture_shutdown status=%d", adapter_status);
+    return adapter_status;
+}
+
+extern "C" __attribute__((visibility("default"))) uint64_t dartplant_fixture_shutdown_receipt() {
+    return g_shutdown_groups_drained.load(std::memory_order_acquire);
 }

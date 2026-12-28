@@ -5,6 +5,9 @@
 
 #include <atomic>
 #include <cstdint>
+#if defined(DARTPLANT_FIXTURE_LOADER_OBSERVATION)
+#include <cstring>
+#endif
 #include <limits>
 #include <mutex>
 
@@ -17,6 +20,10 @@ namespace {
 
 constexpr char kLogTag[] = "DartPlant";
 std::atomic_bool g_initialized{false};
+#if defined(DARTPLANT_FIXTURE_LOADER_OBSERVATION)
+std::atomic_uint32_t g_fixture_load_accepted{0};
+std::atomic_uint32_t g_fixture_load_rejected{0};
+#endif
 
 enum class LoaderCallbackState : uint32_t {
     kActive = 0,
@@ -182,7 +189,14 @@ void ReportRuntimeRefresh(DartPlantStatus status, const char* error) {
 }
 
 void OnModuleLoaded(const char* name, void*) {
-    if (!TryEnterLoaderCallback()) return;
+    const bool admitted = TryEnterLoaderCallback();
+#if defined(DARTPLANT_FIXTURE_LOADER_OBSERVATION)
+    if (name != nullptr && std::strstr(name, "libdartplant_lifecycle_fixture.so") != nullptr) {
+        (admitted ? g_fixture_load_accepted : g_fixture_load_rejected)
+            .fetch_add(1, std::memory_order_relaxed);
+    }
+#endif
+    if (!admitted) return;
     struct Exit {
         ~Exit() { ExitLoaderCallback(); }
     } exit;
@@ -193,6 +207,14 @@ void OnModuleLoaded(const char* name, void*) {
 }
 
 }  // namespace
+
+#if defined(DARTPLANT_FIXTURE_LOADER_OBSERVATION)
+extern "C"
+    __attribute__((visibility("default"))) uint64_t dartplant_lsposed_fixture_loader_counts() {
+    return (uint64_t{g_fixture_load_accepted.load(std::memory_order_acquire)} << 32) |
+           g_fixture_load_rejected.load(std::memory_order_acquire);
+}
+#endif
 
 // The Native API loader can initialize us before Flutter's libapp/libflutter
 // mappings exist. Expose readiness of the stable HostApi callback binding,

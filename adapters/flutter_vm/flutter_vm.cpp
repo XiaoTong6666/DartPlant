@@ -58,6 +58,17 @@ struct SafepointBinding {
     uint64_t exit = 0;
 };
 
+#if defined(DARTPLANT_FLUTTER_VM_CODE_GC_LOGGING)
+// Diagnostic state only: indices in this owner's serialized root directory,
+// never movable Code pointers or a source of runtime admission decisions.
+struct CodeGcTraceState {
+    uint64_t loading_state = UINT64_MAX;
+    std::array<uint32_t, 16> pending_indices{};
+    uint32_t pending_count = 0;
+    bool observed_runtime = false;
+};
+#endif
+
 struct State {
     DartPlantVmAdapter* adapter = nullptr;
     DartPlantIsolateIdentity identity{};
@@ -91,6 +102,9 @@ struct State {
     uintptr_t live_heap_enter_runtime_entry = 0;
     uintptr_t live_heap_exit_runtime_entry = 0;
     bool live_heap_observation_owns_transition = false;
+#if defined(DARTPLANT_FLUTTER_VM_CODE_GC_LOGGING)
+    CodeGcTraceState code_gc_trace{};
+#endif
 };
 
 struct DescriptorMetadata {
@@ -198,18 +212,22 @@ uint64_t& ThreadWord(State& state, uintptr_t offset) {
     return *reinterpret_cast<uint64_t*>(state.thread + offset);
 }
 
-template <typename T>
-bool ReadSelf(uintptr_t address, T* out_value) {
-    if (address == 0 || out_value == nullptr) return false;
+bool ReadSelfBytes(uintptr_t address, void* output, size_t size) {
+    if (address == 0 || output == nullptr || size == 0) return false;
 #if defined(__linux__) && defined(SYS_process_vm_readv)
-    iovec local = {.iov_base = out_value, .iov_len = sizeof(T)};
-    iovec remote = {.iov_base = reinterpret_cast<void*>(address), .iov_len = sizeof(T)};
+    iovec local = {.iov_base = output, .iov_len = size};
+    iovec remote = {.iov_base = reinterpret_cast<void*>(address), .iov_len = size};
     return syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0) ==
-           static_cast<ssize_t>(sizeof(T));
+           static_cast<ssize_t>(size);
 #else
     (void) address;
     return false;
 #endif
+}
+
+template <typename T>
+bool ReadSelf(uintptr_t address, T* out_value) {
+    return ReadSelfBytes(address, out_value, sizeof(T));
 }
 
 uintptr_t CanonicalNativePointer(uint64_t pointer) {
@@ -965,6 +983,166 @@ bool ReadCompressedObject(const dartplant::RuntimeProfileRecord& profile, uint64
     *out_raw = heap_base + compressed;
     return TaggedInHeapWindow(profile, heap_base, *out_raw);
 }
+
+#if defined(DARTPLANT_FLUTTER_VM_CODE_GC_LOGGING)
+// Known upstream Dart 3.5.0 deferred-Code GC bug; not patched in DartPlant:
+// https://github.com/dart-lang/sdk/commit/fb0cac7375664e8204ad831af92bedbb79d4ca52
+//
+// Read-only diagnostic inside an already established source-verified VM
+// observation. Dump the raw word between the known object_pool/owner fields;
+// offline source/symbol analysis assigns its meaning. Do not infer a new ABI
+// capability from the value, dereference it, repair it, or retain heap pointers.
+void LogLoadingUnitCodeGcSlots(const LiveHeapObservation& observation, const char* phase,
+                               CodeGcTraceState* trace, bool force) {
+    if (!observation.active || observation.profile == nullptr || trace == nullptr) return;
+    const auto& source = *observation.profile;
+    const auto& vm = source.live_vm;
+    const auto& raw = source.raw_object;
+    const uint64_t thread = observation.thread;
+    if (dartplant::FindRuntimeProfileByVersion(vm.profile_version) != &source ||
+        source.machine.pointer_size != sizeof(uint64_t) ||
+        raw.compressed_word_size != sizeof(uint32_t) || raw.class_id_tag_bits == 0 ||
+        raw.class_id_tag_bits >= 32 ||
+        vm.code_owner_offset != vm.code_object_pool_offset + 2 * sizeof(uint64_t) ||
+        vm.code_owner_offset >= 8 * sizeof(uint64_t) ||
+        vm.code_owner_offset % sizeof(uint64_t) != 0) {
+        return;
+    }
+    uint64_t execution = UINT64_MAX;
+    uint64_t heap = 0, group = 0, store = 0, null_value = 0, units = 0;
+    if (!ReadSelf(thread + source.thread_bridge.execution_state_offset, &execution) ||
+        execution != source.transition.execution_vm ||
+        (LoadThreadSafepointState(thread, source.thread_bridge.safepoint_state_offset) & 1) != 0 ||
+        !ReadSelf(thread + vm.thread_heap_base_offset, &heap) ||
+        !ReadNativePointer(thread + vm.thread_isolate_group_offset, &group) ||
+        !ReadNativePointer(group + vm.isolate_group_object_store_offset, &store) ||
+        !ReadSelf(thread + vm.thread_object_null_offset, &null_value) ||
+        !ReadSelf(store + vm.object_store_loading_units_offset, &units)) {
+        return;
+    }
+    const uint64_t cid_mask = (uint64_t{1} << raw.class_id_tag_bits) - 1;
+    const auto cid_is = [&](uint64_t object, uint32_t expected) {
+        uint64_t tags = 0;
+        return TaggedInHeapWindow(source, heap, object) &&
+               ReadSelf(object - raw.heap_object_tag, &tags) &&
+               ((tags >> raw.class_id_tag_shift) & cid_mask) == expected;
+    };
+    const auto array_length = [&](uint64_t array, uint32_t* length) {
+        uint32_t smi = 0;
+        if ((!cid_is(array, vm.cid_array) && !cid_is(array, vm.cid_immutable_array)) ||
+            !ReadSelf(array - raw.heap_object_tag + vm.array_length_offset, &smi) ||
+            (smi & raw.smi_tag_mask) != raw.smi_tag) {
+            return false;
+        }
+        *length = smi >> raw.smi_tag_shift;
+        return true;
+    };
+    uint32_t unit_count = 0;
+    if (!array_length(units, &unit_count) || unit_count < 3 || unit_count > 32) return;
+    std::array<uint64_t, 32> base_objects{};
+    uint64_t loading_state = static_cast<uint64_t>(unit_count) << 32;
+    for (uint32_t id = 1; id < unit_count; ++id) {
+        uint64_t unit = 0;
+        if (!ReadCompressedObject(source, heap, units, vm.array_elements_offset + id * 4, &unit) ||
+            !cid_is(unit, source.loading_unit.cid) ||
+            !ReadCompressedObject(source, heap, unit, source.loading_unit.base_objects_offset,
+                                  &base_objects[id])) {
+            return;
+        }
+        if (base_objects[id] != null_value) loading_state |= uint64_t{1} << id;
+    }
+    if (!force && trace->loading_state == loading_state) return;
+    uint32_t base_count = 0;
+    if (!array_length(base_objects[1], &base_count) || base_count > (1u << 20)) return;
+    trace->loading_state = loading_state;
+    __android_log_print(
+        ANDROID_LOG_INFO, kTag,
+        "event=code_gc_scan_begin phase=%s thread=0x%llx group=0x%llx profile=%s "
+        "vm_state=%llu at_safepoint=0 units=%u loading_state=0x%llx root_base=0x%llx count=%u",
+        phase, static_cast<unsigned long long>(thread), static_cast<unsigned long long>(group),
+        vm.name, static_cast<unsigned long long>(execution), unit_count,
+        static_cast<unsigned long long>(loading_state),
+        static_cast<unsigned long long>(base_objects[1]), base_count);
+    uint32_t codes = 0, zero_length = 0, non_null_slots = 0, details = 0;
+    bool complete = true;
+    std::array<uint32_t, 128> elements{};
+    for (uint32_t start = 0; start < base_count; start += elements.size()) {
+        const uint32_t count = std::min<uint32_t>(elements.size(), base_count - start);
+        if (!ReadSelfBytes(base_objects[1] - raw.heap_object_tag + vm.array_elements_offset +
+                               start * sizeof(uint32_t),
+                           elements.data(), count * sizeof(uint32_t))) {
+            complete = false;
+            break;
+        }
+        for (uint32_t offset = 0; offset < count; ++offset) {
+            const uint64_t code = heap + elements[offset];
+            if (!cid_is(code, vm.cid_code)) continue;
+            std::array<uint64_t, 8> words{};
+            uint32_t length = 0;
+            if (!ReadSelf(code - raw.heap_object_tag, &words) ||
+                !ReadSelf(code - raw.heap_object_tag + vm.code_instructions_length_offset,
+                          &length)) {
+                complete = false;
+                continue;
+            }
+            ++codes;
+            const uint32_t index = start + offset;
+            const uint32_t slot_offset = vm.code_object_pool_offset + sizeof(uint64_t);
+            const uint64_t slot = words[slot_offset / sizeof(uint64_t)];
+            const uint64_t owner = words[vm.code_owner_offset / sizeof(uint64_t)];
+            zero_length += length == 0;
+            non_null_slots += slot != null_value;
+            const bool tracked =
+                std::find(trace->pending_indices.begin(),
+                          trace->pending_indices.begin() + trace->pending_count,
+                          index) != trace->pending_indices.begin() + trace->pending_count;
+            if (length == 0 && !tracked && trace->pending_count < trace->pending_indices.size()) {
+                trace->pending_indices[trace->pending_count++] = index;
+            }
+            if ((length != 0 && slot == null_value && !tracked) || details++ >= 16) continue;
+            char name[64] = {};
+            uint64_t tagged_name = 0;
+            uint32_t name_length = 0;
+            if (cid_is(owner, vm.cid_function) &&
+                ReadCompressedObject(source, heap, owner, vm.function_name_offset, &tagged_name) &&
+                cid_is(tagged_name, vm.cid_one_byte_string) &&
+                ReadSelf(tagged_name - raw.heap_object_tag + vm.string_length_offset,
+                         &name_length)) {
+                const size_t size =
+                    std::min<size_t>(name_length >> raw.smi_tag_shift, sizeof(name) - 1);
+                if (size != 0 &&
+                    !ReadSelfBytes(tagged_name - raw.heap_object_tag + vm.string_data_offset, name,
+                                   size)) {
+                    name[0] = '\0';
+                }
+            }
+            __android_log_print(
+                ANDROID_LOG_INFO, kTag,
+                "event=code_gc_slot phase=%s group=0x%llx base_index=%u code=0x%llx "
+                "owner=0x%llx name=%s length=%u entry=0x%llx unchecked=0x%llx "
+                "mono=0x%llx mono_unchecked=0x%llx slot_offset=0x%x slot_raw=0x%llx "
+                "canonical_null=0x%llx slot_is_null=%u slot_heap_tag=%u tracked=%u",
+                phase, static_cast<unsigned long long>(group), index,
+                static_cast<unsigned long long>(code), static_cast<unsigned long long>(owner), name,
+                length, static_cast<unsigned long long>(words[vm.code_entry_point_offset / 8]),
+                static_cast<unsigned long long>(words[vm.code_unchecked_entry_point_offset / 8]),
+                static_cast<unsigned long long>(words[vm.code_monomorphic_entry_point_offset / 8]),
+                static_cast<unsigned long long>(
+                    words[vm.code_monomorphic_unchecked_entry_point_offset / 8]),
+                slot_offset, static_cast<unsigned long long>(slot),
+                static_cast<unsigned long long>(null_value),
+                static_cast<unsigned>(slot == null_value),
+                static_cast<unsigned>(IsHeapObject(source, slot)), static_cast<unsigned>(tracked));
+        }
+    }
+    __android_log_print(ANDROID_LOG_INFO, kTag,
+                        "event=code_gc_scan_end phase=%s group=0x%llx complete=%u codes=%u "
+                        "zero_length=%u non_null_slots=%u logged=%u",
+                        phase, static_cast<unsigned long long>(group),
+                        static_cast<unsigned>(complete), codes, zero_length, non_null_slots,
+                        std::min(details, 16u));
+}
+#endif
 
 bool ResolveEvidenceCode(const State& state, const dartplant::RuntimeProfileRecord& profile,
                          const DartPlantVmCapabilityEvidence& evidence, uint64_t* out_code) {
@@ -2214,6 +2392,11 @@ DartPlantStatus BeginLiveHeapObservation(void* user_data, const DartPlantIsolate
     state->live_heap_enter_runtime_entry = observation.enter_runtime_entry;
     state->live_heap_exit_runtime_entry = observation.exit_runtime_entry;
     state->live_heap_observation_owns_transition = observation.owns_transition;
+#if defined(DARTPLANT_FLUTTER_VM_CODE_GC_LOGGING)
+    LogLoadingUnitCodeGcSlots(observation, "runtime_observation", &state->code_gc_trace,
+                              !state->code_gc_trace.observed_runtime);
+    state->code_gc_trace.observed_runtime = true;
+#endif
     *out_lease = state;
     return DARTPLANT_OK;
 }
@@ -2382,6 +2565,13 @@ DartPlantStatus dartplant_flutter_vm_adapter_create(const DartPlantFlutterVmAdap
         dartplant::vm_abi::kCapabilityGeneratedTransitionLayout);
     const bool observation_profile_retained =
         transition_binding != nullptr && transition_binding->Contains(startup_observation.profile);
+#if defined(DARTPLANT_FLUTTER_VM_CODE_GC_LOGGING)
+    CodeGcTraceState startup_code_gc_trace{};
+    if (resolution.passed && observation_profile_retained) {
+        LogLoadingUnitCodeGcSlots(startup_observation, "adapter_pre_publish",
+                                  &startup_code_gc_trace, true);
+    }
+#endif
     EndLiveHeapObservationForProfile(&startup_observation);
     if (!observation_profile_retained) {
         __android_log_print(ANDROID_LOG_ERROR, kTag,
@@ -2474,6 +2664,9 @@ DartPlantStatus dartplant_flutter_vm_adapter_create(const DartPlantFlutterVmAdap
         return DARTPLANT_VM_ADAPTER_BUSY;
     }
     State& state = instance->state;
+#if defined(DARTPLANT_FLUTTER_VM_CODE_GC_LOGGING)
+    state.code_gc_trace = startup_code_gc_trace;
+#endif
     state.abi_candidates = resolution.binding.core.candidates;
     state.capability_bindings = resolution.binding.capability_bindings;
     state.source_candidate_count = resolution.candidates.size();
@@ -2611,7 +2804,15 @@ DartPlantStatus dartplant_flutter_vm_adapter_destroy(DartPlantFlutterVmAdapter* 
     const DartPlantStatus owner = ValidateCurrentOwner(state);
     if (owner != DARTPLANT_OK) {
         __android_log_print(ANDROID_LOG_ERROR, kTag,
-                            "refusing adapter destroy outside its Dart isolate/group");
+                            "event=adapter_destroy_rejected adapter=%p status=%d "
+                            "expected_isolate=0x%llx expected_group=0x%llx current_isolate=%p "
+                            "isolate_generation=%llu artifact_generation=%llu",
+                            static_cast<void*>(instance), owner,
+                            static_cast<unsigned long long>(state.identity.isolate),
+                            static_cast<unsigned long long>(state.identity.isolate_group),
+                            reinterpret_cast<void*>(Dart_CurrentIsolate_DL()),
+                            static_cast<unsigned long long>(state.identity.generation),
+                            static_cast<unsigned long long>(state.artifact_generation.load()));
         return owner;
     }
     if (!state.isolate_detached) {
@@ -2622,6 +2823,10 @@ DartPlantStatus dartplant_flutter_vm_adapter_destroy(DartPlantFlutterVmAdapter* 
     }
     DartPlantStatus status = DARTPLANT_OK;
     status = dartplant_vm_adapter_destroy(state.adapter);
+    __android_log_print(status == DARTPLANT_OK ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
+                        "event=adapter_destroy adapter=%p group=0x%llx status=%d",
+                        static_cast<void*>(instance),
+                        static_cast<unsigned long long>(state.identity.isolate_group), status);
     if (status == DARTPLANT_OK) {
         DeleteRoots(state);
         state.adapter = nullptr;
@@ -2717,8 +2922,17 @@ DartPlantStatus dartplant_flutter_vm_adapter_quiesce_artifacts(
         state.artifact_quiescing.store(true, std::memory_order_release);
     }
     const DartPlantStatus hook_status = dartplant::QuiesceVmAdapterHooks(state.adapter);
-    if (hook_status != DARTPLANT_OK) return hook_status;
-    return dartplant::VmAdapterCheckQuiescent(state.adapter);
+    const DartPlantStatus status = hook_status == DARTPLANT_OK
+                                       ? dartplant::VmAdapterCheckQuiescent(state.adapter)
+                                       : hook_status;
+    __android_log_print(status == DARTPLANT_OK ? ANDROID_LOG_INFO : ANDROID_LOG_WARN, kTag,
+                        "event=artifact_quiesce adapter=%p group=0x%llx generation=%llu "
+                        "valid=%u hook_status=%d status=%d",
+                        static_cast<void*>(instance),
+                        static_cast<unsigned long long>(state.identity.isolate_group),
+                        static_cast<unsigned long long>(state.artifact_generation.load()),
+                        static_cast<unsigned>(state.artifact_valid.load()), hook_status, status);
+    return status;
 }
 
 DartPlantStatus dartplant_flutter_vm_adapter_retire_artifacts(DartPlantFlutterVmAdapter* instance) {

@@ -1,13 +1,19 @@
 import 'dart:ffi';
 
-typedef _InitializeNative = Int32 Function(Pointer<Void> apiData);
-typedef _InitializeDart = int Function(Pointer<Void> apiData);
+typedef _AllocateRootSessionNative = Uint64 Function();
+typedef _AllocateRootSessionDart = int Function();
+typedef _InitializeNative = Int32 Function(
+    Pointer<Void> apiData, Uint64 session);
+typedef _InitializeDart = int Function(Pointer<Void> apiData, int session);
 typedef _ColdBootstrapStatusNative = Int32 Function();
 typedef _ColdBootstrapStatusDart = int Function();
 typedef _SimpleFacadeInstallNative = Int32 Function();
 typedef _SimpleFacadeInstallDart = int Function();
 typedef _SimpleFacadeStageNative = Uint64 Function();
 typedef _SimpleFacadeStageDart = int Function();
+typedef _HookPlanProbeNative = Uint64 Function(
+    Uint32 operation, Uint64 expected);
+typedef _HookPlanProbeDart = int Function(int operation, int expected);
 typedef _EnableAdvancedOrdinaryHookNative = Int32 Function();
 typedef _EnableAdvancedOrdinaryHookDart = int Function();
 typedef _EnableForcedStackClosureHookNative = Int32 Function();
@@ -50,8 +56,8 @@ typedef _ExceptionBridgeLifetimeInstallNative = Int32 Function();
 typedef _ExceptionBridgeLifetimeInstallDart = int Function();
 typedef _ExceptionBridgeLifetimeProbeNative = Uint64 Function();
 typedef _ExceptionBridgeLifetimeProbeDart = int Function();
-typedef _ShutdownNative = Void Function();
-typedef _ShutdownDart = void Function();
+typedef _ShutdownNative = Int32 Function(Uint64 session);
+typedef _ShutdownDart = int Function(int session);
 typedef _BeginObjectProbeNative = Void Function();
 typedef _BeginObjectProbeDart = void Function();
 typedef _ReleaseObjectRootNative = Void Function();
@@ -80,6 +86,18 @@ final class DartPlantNative {
 
   static final DynamicLibrary _library =
       DynamicLibrary.open('libdartplant_fixture_bridge.so');
+  static final _HookPlanProbeDart _hookPlanProbe =
+      _library.lookupFunction<_HookPlanProbeNative, _HookPlanProbeDart>(
+          'dartplant_fixture_hook_plan_probe');
+
+  static int hookPlanProbe(int operation, [int expected = 0]) =>
+      _hookPlanProbe(operation, expected);
+  // Dart statics are isolate-local; native allocation never recycles a receipt.
+  // This does not depend on APIs added after the oldest supported Dart family.
+  static final int _rootSession = _library
+      .lookupFunction<_AllocateRootSessionNative, _AllocateRootSessionDart>(
+    'dartplant_fixture_allocate_root_session',
+  )();
   static final _InitializeDart _initialize = _library
       .lookup<NativeFunction<_InitializeNative>>(
         'dartplant_fixture_initialize',
@@ -179,6 +197,14 @@ final class DartPlantNative {
         'dartplant_fixture_multi_owner_activate',
       )
       .asFunction();
+  static final _MultiOwnerDart _multiOwnerRetire = _library
+      .lookup<NativeFunction<_MultiOwnerNative>>(
+        'dartplant_fixture_multi_owner_retire',
+      )
+      .asFunction();
+  static final _MultiOwnerDart _multiGroupReceipt =
+      _library.lookupFunction<_MultiOwnerNative, _MultiOwnerDart>(
+          'dartplant_fixture_multi_group_receipt');
   static final _MultiOwnerDart _multiOwnerDeferred = _library
       .lookup<NativeFunction<_MultiOwnerNative>>(
         'dartplant_fixture_multi_owner_deferred',
@@ -310,7 +336,8 @@ final class DartPlantNative {
           )
           .asFunction();
 
-  static int startInitialize() => _initialize(NativeApi.initializeApiDLData);
+  static int startInitialize() =>
+      _initialize(NativeApi.initializeApiDLData, _rootSession);
 
   @pragma('vm:never-inline')
   static int _bootstrapHeartbeat(int seed) {
@@ -348,7 +375,11 @@ final class DartPlantNative {
     return startStatus == 0 ? waitForInitialization() : startStatus;
   }
 
-  static void shutdown() => _shutdown();
+  static int shutdown() => _shutdown(_rootSession);
+  static int rejectForeignShutdown() => _shutdown(_rootSession + 1);
+  static int shutdownReceipt() => _library.lookupFunction<
+      _ArtifactLifecycleProofNative,
+      _ArtifactLifecycleProofDart>('dartplant_fixture_shutdown_receipt')();
 
   static void beginObjectProbe() => _beginObjectProbe();
 
@@ -401,6 +432,11 @@ final class DartPlantNative {
   static int deferredAfterLoad() => _deferredAfterLoad();
 
   static int multiOwnerActivate(int label) => _multiOwnerActivate(label);
+  static int multiOwnerRetire(int label) => _multiOwnerRetire(label);
+  static int multiGroupReceipt(int label) => _multiGroupReceipt(label);
+  static int loaderLifecycle() => _library.lookupFunction<
+      _ArtifactLifecycleProofNative,
+      _ArtifactLifecycleProofDart>('dartplant_fixture_loader_lifecycle')();
 
   static int multiOwnerDeferred(int label) => _multiOwnerDeferred(label);
 

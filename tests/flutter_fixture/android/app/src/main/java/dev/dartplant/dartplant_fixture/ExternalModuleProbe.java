@@ -5,7 +5,8 @@ package dev.dartplant.dartplant_fixture;
  * integration tests. Production Dart AOT hooks use the independent C ABI.
  */
 public final class ExternalModuleProbe {
-    private static final int CALLBACK_ABI_VERSION = 2;
+    private static final int CALLBACK_ABI_VERSION = 3;
+    private static volatile long lifecycleEntry;
     private static volatile long bootstrapEntry;
     private static volatile long countersEntry;
     private static volatile long retireEntry;
@@ -39,7 +40,8 @@ public final class ExternalModuleProbe {
                                          long p6Install, long p6Probe,
                                          long closureInstall, long closureProbe,
                                          long ordinaryInstall, long ordinaryMarkShared,
-                                         long ordinaryProbe) {
+                                         long ordinaryProbe, long lifecycle) {
+        lifecycleEntry = lifecycle;
         bootstrapEntry = bootstrap;
         countersEntry = counters;
         retireEntry = retire;
@@ -64,6 +66,10 @@ public final class ExternalModuleProbe {
 
     public static long countersEntry() {
         return countersEntry;
+    }
+
+    public static long lifecycleEntry() {
+        return lifecycleEntry;
     }
 
     public static long retireEntry() {

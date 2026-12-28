@@ -5,6 +5,7 @@
 
 #include <array>
 
+#include "flutter_fixture/android/app/src/main/cpp/deferred_lifecycle_contract.h"
 #include "test_runner.h"
 
 namespace {
@@ -46,6 +47,99 @@ dartplant::FlutterSnapshotSource MakeSnapshot(
 }
 
 }  // namespace
+
+TEST_CASE(DeferredFixtureAcceptsAbsentAndRetainedNotLoadedMappings) {
+    const auto root_module =
+        MakeModule("libapp.so", "/base/libapp.so", "aaaa", 0x100000, 0x110000, 0x10000, 0x1000);
+    const auto unit_module = MakeModule("libapp.so-2.part.so", "/feature/libapp.so-2.part.so",
+                                        "bbbb", 0x200000, 0x210000, 0x10000, 0x1000);
+    dartplant::RuntimeImageSet images;
+    EXPECT_TRUE(
+        images.SetRoot(root_module, MakeSnapshot(root_module, 0x110000, 0x10000, 0x1000), 7));
+    images.BindOwnerEpochs(3, 5);
+    images.ActivateAll();
+    EXPECT_TRUE(images.RecordLiveEntry(images.Root()->id));
+    const auto cold = dartplant_fixture::CaptureDeferredPreload(images, DARTPLANT_METHOD_NOT_FOUND);
+    EXPECT_EQ(static_cast<unsigned>(dartplant_fixture::DeferredPreloadMapping::kAbsent),
+              static_cast<unsigned>(cold.mapping));
+    EXPECT_FALSE(dartplant_fixture::VerifyDeferredLoaded(images, cold));
+
+    EXPECT_TRUE(images.AddDeferred(
+        unit_module, MakeSnapshot(unit_module, 0x210000, 0x10000, 0x1000, 0x12345678), 2, 7));
+    images.BindOwnerEpochs(3, 5);
+    images.ActivateAll();
+    EXPECT_TRUE(images.BindDeferredProgramHash(0x12345678));
+    const auto unit_id = images.FindByLoadingUnitId(2)->id;
+    EXPECT_TRUE(images.BindDeferredLoadState(unit_id, 2, false));
+    const auto retained =
+        dartplant_fixture::CaptureDeferredPreload(images, DARTPLANT_METHOD_NOT_FOUND);
+    EXPECT_EQ(static_cast<unsigned>(dartplant_fixture::DeferredPreloadMapping::kRetainedNotLoaded),
+              static_cast<unsigned>(retained.mapping));
+    EXPECT_FALSE(dartplant_fixture::VerifyDeferredLoaded(images, retained));
+
+    // Deserialization completes without requiring another physical mapping.
+    EXPECT_TRUE(images.BindDeferredLoadState(unit_id, 2, true));
+    EXPECT_TRUE(images.RecordLiveEntry(unit_id));
+    EXPECT_TRUE(dartplant_fixture::VerifyDeferredLoaded(images, cold));
+    EXPECT_TRUE(dartplant_fixture::VerifyDeferredLoaded(images, retained));
+
+    // The same VA and generation must not make a different group current.
+    images.BindOwnerEpochs(3, 6);
+    EXPECT_FALSE(dartplant_fixture::VerifyDeferredLoaded(images, retained));
+}
+
+TEST_CASE(DeferredFixtureRejectsUnprovenLoadedOrStalePreloadState) {
+    const auto root_module =
+        MakeModule("libapp.so", "/base/libapp.so", "aaaa", 0x100000, 0x110000, 0x10000, 0x1000);
+    const auto unit_module = MakeModule("libapp.so-2.part.so", "/feature/libapp.so-2.part.so",
+                                        "bbbb", 0x200000, 0x210000, 0x10000, 0x1000);
+    dartplant::RuntimeImageSet images;
+    EXPECT_TRUE(
+        images.SetRoot(root_module, MakeSnapshot(root_module, 0x110000, 0x10000, 0x1000), 7));
+    EXPECT_TRUE(images.AddDeferred(
+        unit_module, MakeSnapshot(unit_module, 0x210000, 0x10000, 0x1000, 0x12345678), 2, 7));
+    images.BindOwnerEpochs(3, 5);
+    images.ActivateAll();
+    const auto root_id = images.Root()->id;
+    const auto unit_id = images.FindByLoadingUnitId(2)->id;
+    EXPECT_TRUE(images.RecordLiveEntry(root_id));
+    const auto rejected = [](const dartplant::RuntimeImageSet& candidate,
+                             DartPlantStatus lookup = DARTPLANT_METHOD_NOT_FOUND) {
+        return dartplant_fixture::CaptureDeferredPreload(candidate, lookup).mapping ==
+               dartplant_fixture::DeferredPreloadMapping::kInvalid;
+    };
+    EXPECT_TRUE(rejected(images));  // Mapping alone is not VM proof.
+    EXPECT_TRUE(images.BindDeferredLoadState(unit_id, 2, false));
+    EXPECT_TRUE(rejected(images));  // Program hash remains unproven.
+    EXPECT_TRUE(images.BindDeferredProgramHash(0x12345678));
+    EXPECT_FALSE(rejected(images));
+    EXPECT_TRUE(rejected(images, DARTPLANT_OK));
+    EXPECT_TRUE(rejected(images, DARTPLANT_RUNTIME_NOT_READY));
+
+    auto stale = images;
+    EXPECT_TRUE(stale.RecordLiveEntry(unit_id));
+    EXPECT_TRUE(rejected(stale));
+    auto loaded = images;
+    EXPECT_TRUE(loaded.BindDeferredLoadState(unit_id, 2, true));
+    EXPECT_TRUE(rejected(loaded));
+    auto draining = images;
+    EXPECT_TRUE(draining.BeginDrain(unit_id, draining.FindById(unit_id)->incarnation_epoch));
+    EXPECT_TRUE(rejected(draining));
+    auto no_owner = images;
+    no_owner.BindOwnerEpochs(0, 0);
+    EXPECT_TRUE(rejected(no_owner));
+
+    auto unexpected_unit = unit_module;
+    unexpected_unit.name = "libapp.so-3.part.so";
+    unexpected_unit.path = "/feature/libapp.so-3.part.so";
+    unexpected_unit.load_bias = 0x300000;
+    unexpected_unit.executable_ranges[0].start = 0x310000;
+    unexpected_unit.executable_ranges[0].end = 0x311000;
+    EXPECT_TRUE(images.AddDeferred(
+        unexpected_unit, MakeSnapshot(unexpected_unit, 0x310000, 0x10000, 0x1000, 0x12345678), 3,
+        7));
+    EXPECT_TRUE(rejected(images));
+}
 
 TEST_CASE(RuntimeImageSetMapsRootAndDeferredEntryNamespacesIndependently) {
     const auto root_module =

@@ -39,7 +39,7 @@ android {
                 dobbySources.orNull?.let {
                     arguments += "-DDARTPLANT_DOBBY_ROOT=$it"
                 }
-                targets += "dartplant"
+                targets += listOf("dartplant", "dartplant_lifecycle_fixture")
             }
         }
     }

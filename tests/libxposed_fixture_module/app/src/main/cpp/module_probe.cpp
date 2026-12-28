@@ -1,12 +1,14 @@
 // Test-only JNI/FFI entrypoints live inside the SAME libdartplant.so as the
 // Native API host and exact VM adapter. No second copy of dartplant_core.
 #include <android/log.h>
+#include <dlfcn.h>
 #include <jni.h>
 #include <unistd.h>
 
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -55,10 +57,14 @@ extern "C" uint64_t dartplant_module_external_bootstrap(uint64_t api_dl_data, ui
                                                         uint64_t pp, uint64_t heap_bits,
                                                         uint64_t null_value);
 extern "C" uint64_t dartplant_module_external_counts();
+extern "C" uint64_t dartplant_module_external_lifecycle(uint32_t, uint32_t, uint64_t, uint64_t,
+                                                        uint64_t, uint64_t, uint64_t);
+extern "C" bool dartplant_module_lifecycle_finish_shutdown();
 extern "C" uint64_t dartplant_module_external_retire();
 extern "C" uint64_t dartplant_module_external_exception_probe();
 extern "C" uint64_t dartplant_module_external_object_root_probe();
 extern "C" uint64_t dartplant_module_external_loader_callback_retire();
+extern "C" uint64_t dartplant_lsposed_fixture_loader_counts();
 extern "C" int32_t dartplant_module_external_typeargs_prepare(Dart_Handle retained_closure,
                                                               Dart_Handle pressure_send_port,
                                                               uint8_t require_relocation);
@@ -1217,6 +1223,11 @@ Java_dev_dartplant_integration_DartPlantModule_nativeCountsEntry(JNIEnv*, jclass
 }
 
 extern "C" JNIEXPORT jlong JNICALL
+Java_dev_dartplant_integration_DartPlantModule_nativeLifecycleEntry(JNIEnv*, jclass) {
+    return reinterpret_cast<jlong>(&dartplant_module_external_lifecycle);
+}
+
+extern "C" JNIEXPORT jlong JNICALL
 Java_dev_dartplant_integration_DartPlantModule_nativeRetireEntry(JNIEnv*, jclass) {
     return reinterpret_cast<jlong>(&dartplant_module_external_retire);
 }
@@ -1663,14 +1674,41 @@ extern "C" __attribute__((visibility("default"))) uint64_t dartplant_module_exte
 
 extern "C" __attribute__((visibility("default"))) uint64_t
 dartplant_module_external_loader_callback_retire() {
+#if defined(DARTPLANT_FIXTURE_LOADER_OBSERVATION)
+    const auto before = dartplant_lsposed_fixture_loader_counts();
+#endif
     dartplant_lsposed_native_close_callback_admission();
-    for (uint32_t attempt = 0; attempt < 100000; ++attempt) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < deadline) {
         if (dartplant_lsposed_native_callback_in_flight() == 0 &&
             dartplant_lsposed_native_finish_callback_drain() != 0) {
+            const bool worker_drained =
+                dartplant::WaitForRuntimeModuleRefresh(dartplant::ScheduleRuntimeModuleRefresh()) ==
+                DARTPLANT_OK;
+#if defined(DARTPLANT_FIXTURE_LOADER_OBSERVATION)
+            void* late = dlopen("libdartplant_lifecycle_fixture.so", RTLD_NOW | RTLD_LOCAL);
+            const bool late_loaded = late != nullptr;
+            if (late != nullptr) dlclose(late);
+            const auto after = dartplant_lsposed_fixture_loader_counts();
+            const bool native_loader = dartplant_lsposed_native_host_ready() != 0;
+            const bool late_rejected = (before >> 32) > 0 && (after >> 32) == (before >> 32) &&
+                                       uint32_t(after) > uint32_t(before);
+            const bool passed = worker_drained && late_loaded && dartplant_is_initialized() == 0 &&
+                                (!native_loader || late_rejected);
             __android_log_print(
-                ANDROID_LOG_INFO, "DartPlantModule",
-                "DARTPLANT_HOST {event=loader_callback_drain, state=pass, in_flight=0}");
-            return 1;
+                passed ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "DartPlantModule",
+                "DARTPLANT_HOST {event=loader_callback_drain, state=%s, in_flight=0, "
+                "worker_drained=%u, late_load=%u, late_callback_rejected=%u, native_loader=%u}",
+                passed ? "pass" : "fail", unsigned(worker_drained), unsigned(late_loaded),
+                unsigned(late_rejected), unsigned(native_loader));
+            return passed ? 1 : 0;
+#else
+            __android_log_print(
+                worker_drained ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "DartPlantModule",
+                "DARTPLANT_HOST {event=loader_callback_drain, state=%s, in_flight=0}",
+                worker_drained ? "pass" : "fail");
+            return worker_drained ? 1 : 0;
+#endif
         }
         std::this_thread::yield();
     }
@@ -1754,13 +1792,16 @@ extern "C" __attribute__((visibility("default"))) uint64_t dartplant_module_exte
     const auto enter = g_enter.load(std::memory_order_acquire);
     const auto leave = g_leave.load(std::memory_order_acquire);
     const auto rewrite_failures = g_rewrite_failures.load(std::memory_order_acquire);
-    const bool passed =
-        dartplant_is_initialized() == 0 && enter == leave && enter != 0 && rewrite_failures == 0;
+    const bool host_unbound =
+        dartplant::State().host.binding.load(std::memory_order_acquire) == nullptr;
+    const bool owners_drained = dartplant_module_lifecycle_finish_shutdown();
+    const bool passed = owners_drained && dartplant_is_initialized() == 0 && host_unbound &&
+                        enter == leave && enter != 0 && rewrite_failures == 0;
     __android_log_print(passed ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "DartPlantModule",
                         "DARTPLANT_HOST {event=owner_retire, state=%s, "
-                        "initialized=%u, enter=%u, leave=%u, rewrite_failures=%u}",
+                        "initialized=%u, enter=%u, leave=%u, rewrite_failures=%u, host_unbound=%u}",
                         passed ? "pass" : "fail", static_cast<unsigned>(dartplant_is_initialized()),
-                        enter, leave, rewrite_failures);
+                        enter, leave, rewrite_failures, unsigned(host_unbound));
     return passed ? 1 : 0;
 }
 

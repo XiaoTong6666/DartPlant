@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show debugPrintDone;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
@@ -27,6 +28,7 @@ const _ciTargetAbi = String.fromEnvironment(
 );
 const _ciRuntimeTests = <String>{
   'normal',
+  'hook_plan',
   'arguments_descriptor',
   'closure',
   'generic_closure',
@@ -36,6 +38,9 @@ const _ciRuntimeTests = <String>{
   'artifact_revalidate',
   'deferred_lifecycle',
   'multi_engine',
+  'multi_isolate_group',
+  'loader_lifecycle',
+  'host_teardown',
   'changed_slotless_reject',
 };
 const _ciCommonScenarios = <String>{
@@ -55,9 +60,142 @@ const _ciCommonScenarios = <String>{
 };
 final _ciScenarioResults = <String, bool>{};
 
+class HookPlanBase<T extends num> {
+  @pragma('vm:never-inline')
+  int compute(T value) => value.toInt() + 1000;
+}
+
+// Exercise both checked and statically safe calls. Regular AOT methods can
+// share one physical entry even when a call is marked unchecked in the IR.
+class HookPlanSubject<T extends num> extends HookPlanBase<T> {
+  HookPlanSubject(this.bias);
+  final int bias;
+
+  @override
+  @pragma('vm:entry-point')
+  @pragma('vm:never-inline')
+  int compute(T value) {
+    final number = value.toInt();
+    if (number < 0) return compute((number + 1) as T) + 1;
+    return number * 3 + bias;
+  }
+}
+
+@pragma('vm:entry-point')
+@pragma('vm:never-inline')
+int hookPlanAlias(int value) => value + 53;
+
+@pragma('vm:never-inline')
+int hookPlanDynamic(dynamic receiver, int value) =>
+    receiver.compute(value) as int;
+
+@pragma('vm:never-inline')
+int hookPlanChecked(HookPlanBase<num> receiver, num value) =>
+    receiver.compute(value);
+
+bool _hookPlanCalls(HookPlanSubject<int> subject, int rounds,
+    {bool trace = false}) {
+  final control = HookPlanBase<num>();
+  final tearOff = subject.compute;
+  var ok = true;
+  for (var round = 0; round < rounds; ++round) {
+    ok = (subject.compute(4) == 19) && ok;
+    if (trace && round == 0)
+      ok = DartPlantNative.hookPlanProbe(7, 1) == 1 && ok;
+    ok = (hookPlanDynamic(subject, 5) == 22) && ok;
+    ok = (hookPlanDynamic(control, 5) == 1005) && ok;
+    if (trace && round == 0)
+      ok = DartPlantNative.hookPlanProbe(7, 2) == 1 && ok;
+    ok = (hookPlanChecked(subject, 7) == 28) && ok;
+    ok = (hookPlanChecked(control, 7.5) == 1007) && ok;
+    if (trace && round == 0)
+      ok = DartPlantNative.hookPlanProbe(7, 3) == 1 && ok;
+    ok = (tearOff(6) == 25) && ok;
+    if (trace && round == 0)
+      ok = DartPlantNative.hookPlanProbe(7, 4) == 1 && ok;
+    ok = (subject.compute(-3) == 10) && ok;
+    if (trace && round == 0)
+      ok = DartPlantNative.hookPlanProbe(7, 8) == 1 && ok;
+    ok = (hookPlanAlias(round) == round + 53) && ok;
+  }
+  return ok;
+}
+
+void _runHookPlanProof() {
+  final subject = HookPlanSubject<int>(7);
+  var checked = false;
+  try {
+    hookPlanChecked(subject, 1.5);
+  } on TypeError {
+    checked = true;
+  }
+  final baseline = checked && _hookPlanCalls(subject, 2);
+  final prepare = DartPlantNative.hookPlanProbe(0);
+  final rollback = prepare == 1 ? DartPlantNative.hookPlanProbe(1) : 0;
+  final afterRollback = _hookPlanCalls(subject, 2);
+  final install = rollback == 1 ? DartPlantNative.hookPlanProbe(2) : 0;
+  final calls = _hookPlanCalls(subject, 32, trace: true);
+  final counts = DartPlantNative.hookPlanProbe(3, 256);
+  final removePrimary = DartPlantNative.hookPlanProbe(4);
+  final observerCalls = _hookPlanCalls(subject, 8);
+  final removeObserver = DartPlantNative.hookPlanProbe(5, 320);
+  final restored = _hookPlanCalls(subject, 8);
+  final finalCounts = DartPlantNative.hookPlanProbe(6, 320);
+  _ciScenario(
+      'hook_plan',
+      baseline &&
+          prepare == 1 &&
+          rollback == 1 &&
+          afterRollback &&
+          install == 1 &&
+          calls &&
+          counts == 1 &&
+          removePrimary == 1 &&
+          observerCalls &&
+          removeObserver == 1 &&
+          restored &&
+          finalCounts == 1,
+      <String, Object?>{
+        'baseline': baseline,
+        'prepare': prepare,
+        'rollback': rollback,
+        'after_rollback': afterRollback,
+        'install': install,
+        'original_results': calls,
+        'exact_callback_counts': counts,
+        'remove_primary': removePrimary,
+        'observer_results': observerCalls,
+        'remove_observer': removeObserver,
+        'restored': restored,
+        'no_callbacks_after_unhook': finalCounts,
+      });
+}
+
 void _ciEvent(String event, Map<String, Object?> fields) {
   final payload = <String, Object?>{'event': event, ...fields};
   debugPrint('DARTPLANT_CI ${jsonEncode(payload)}', wrapWidth: 4096);
+}
+
+// Report only high-level fixture lifecycle checkpoints, not native targets
+// or internal instrumentation state.
+String? _fixtureTraceToken;
+
+void _fixtureRunEvent(String event, {String? runId}) {
+  final payload = <String, Object?>{
+    'event': event,
+    'trace_token': _fixtureTraceToken,
+    if (runId != null) 'run_id': runId,
+  };
+  debugPrint('DPFixtureRun ${jsonEncode(payload)}', wrapWidth: 4096);
+}
+
+void _fixturePhase(String phase, {bool? ok}) {
+  final payload = <String, Object?>{
+    'phase': phase,
+    'trace_token': _fixtureTraceToken,
+    if (ok != null) 'ok': ok,
+  };
+  debugPrint('DPFixturePhase ${jsonEncode(payload)}', wrapWidth: 4096);
 }
 
 void _ciScenario(String name, bool passed,
@@ -107,6 +245,20 @@ Future<void> secondaryEngineMain() async {
         ? arguments['label'] as int
         : 2;
     switch (call.method) {
+      case 'externalLifecycleActivate':
+        final entry = arguments is Map ? arguments['entry'] as int? ?? 0 : 0;
+        final epoch = ExternalModuleNative.lifecycle(entry, 0, label);
+        final value = epoch == 0
+            ? -1
+            : label.isEven
+                ? externalLifecycleB(7)
+                : externalLifecycleC(7);
+        return <String, Object?>{
+          'epoch': epoch,
+          'value': value,
+          'callbacks': ExternalModuleNative.lifecycle(entry, 4, label),
+          'root_hook_rejected': instrumentedAdd(2, 3) == 5,
+        };
       case 'externalOwnerCall':
         // A's external Hook is installed in the original Engine owner.
         // This call runs in B/B2's real Dart mutator and must not be routed
@@ -115,6 +267,10 @@ Future<void> secondaryEngineMain() async {
       case 'activate':
         return <String, Object?>{
           'epoch': DartPlantNative.multiOwnerActivate(label),
+        };
+      case 'retire':
+        return <String, Object?>{
+          'retired': DartPlantNative.multiOwnerRetire(label)
         };
       case 'hookTarget':
         final install = DartPlantNative.multiOwnerInstallListener(label);
@@ -198,6 +354,14 @@ int externalThrowingProbe(int value) {
   if (value == 99) throw StateError('dartplant-external-throw');
   return value + 1;
 }
+
+@pragma('vm:entry-point')
+@pragma('vm:never-inline')
+int externalLifecycleB(int value) => value + 11;
+
+@pragma('vm:entry-point')
+@pragma('vm:never-inline')
+int externalLifecycleC(int value) => value + 21;
 
 @pragma('vm:entry-point')
 @pragma('vm:never-inline')
@@ -438,6 +602,7 @@ Future<bool> _runMultiEngineLifecycleProof() async {
   var aAfterBRetire = 0;
   var engineIncarnation1 = 0;
   var engineIncarnation2 = 0;
+  var activeSecondaryLabel = 0;
   String? failure;
 
   try {
@@ -449,6 +614,7 @@ Future<bool> _runMultiEngineLifecycleProof() async {
       aExceptionBaseline = verifiedAbiThrowingStack(1, 2, 3, 4, 5, 6, 7, 8);
     }
 
+    activeSecondaryLabel = 2;
     final start = await _launchChannel.invokeMethod<Object?>('multiOwnerStart');
     if (start is Map) {
       engineIncarnation1 =
@@ -506,9 +672,15 @@ Future<bool> _runMultiEngineLifecycleProof() async {
     bRetireProbe = _mapInt(bRace, 'probe');
     aAfterBRetire = instrumentedAdd(2, 3);
 
+    final bRetired = await _multiOwnerCommand('retire', 2);
+    if (_mapInt(bRetired, 'retired') != 1) {
+      throw StateError('B owner retirement did not drain');
+    }
     await _launchChannel.invokeMethod<void>('multiOwnerDestroy');
+    activeSecondaryLabel = 0;
     aPostDestroyEpoch = DartPlantNative.multiOwnerActivate(1);
 
+    activeSecondaryLabel = 3;
     final recreate =
         await _launchChannel.invokeMethod<Object?>('multiOwnerRecreate');
     if (recreate is Map) {
@@ -534,7 +706,12 @@ Future<bool> _runMultiEngineLifecycleProof() async {
     DartPlantNative.resetInstrumentedAddProbe();
     aHookWhileB2Active = instrumentedAdd(2, 3);
 
+    final b2Retired = await _multiOwnerCommand('retire', 3);
+    if (_mapInt(b2Retired, 'retired') != 1) {
+      throw StateError('B2 owner retirement did not drain');
+    }
     await _launchChannel.invokeMethod<void>('multiOwnerDestroy');
+    activeSecondaryLabel = 0;
     aFinalEpoch = DartPlantNative.multiOwnerActivate(1);
     aHookFinal = instrumentedAdd(2, 3);
   } catch (error, stackTrace) {
@@ -542,10 +719,20 @@ Future<bool> _runMultiEngineLifecycleProof() async {
     debugPrint(
         'DartPlant multi-engine lifecycle exception: $error\n$stackTrace');
   } finally {
-    try {
-      await _launchChannel.invokeMethod<void>('multiOwnerDestroy');
-    } catch (_) {
-      // The engine may already be gone after a successful lifecycle run.
+    if (activeSecondaryLabel != 0) {
+      try {
+        final retired =
+            await _multiOwnerCommand('retire', activeSecondaryLabel);
+        if (_mapInt(retired, 'retired') == 1) {
+          await _launchChannel.invokeMethod<void>('multiOwnerDestroy');
+        } else {
+          // A failed drain must keep its VM owner alive. Do not turn an
+          // error-path cleanup into an unconditional FlutterEngine.destroy().
+          failure ??= 'secondary owner retirement did not drain during cleanup';
+        }
+      } catch (error) {
+        failure ??= 'secondary owner cleanup failed: $error';
+      }
     }
     DartPlantNative.multiOwnerExceptionCleanup();
   }
@@ -640,6 +827,126 @@ Future<bool> _runMultiEngineLifecycleProof() async {
     if (failure != null) 'error': failure,
   });
   return passed;
+}
+
+Future<void> _runMultiIsolateGroupProof({int? externalEntry}) async {
+  final owners = <int, int>{};
+  final epochs = <int, int>{};
+  final checks = <String, bool>{};
+  String? failure;
+  int activate(int label) => externalEntry == null
+      ? DartPlantNative.multiOwnerActivate(label)
+      : ExternalModuleNative.lifecycle(externalEntry, 0, label);
+  int receipt(int label) => externalEntry == null
+      ? DartPlantNative.multiGroupReceipt(label)
+      : ExternalModuleNative.lifecycle(externalEntry, 2, label);
+  int retireOwner(int label) => externalEntry == null
+      ? DartPlantNative.multiOwnerRetire(label)
+      : ExternalModuleNative.lifecycle(externalEntry, 1, label);
+  Future<Map<Object?, Object?>> command(
+      int slot, int label, String name) async {
+    final result = await _launchChannel.invokeMethod<Object?>(
+      'multiOwnerCommand',
+      {
+        'slot': slot,
+        'label': label,
+        'command': externalEntry != null && name == 'activate'
+            ? 'externalLifecycleActivate'
+            : name,
+        if (externalEntry != null) 'entry': externalEntry
+      },
+    ).timeout(const Duration(seconds: 30));
+    return result is Map ? Map<Object?, Object?>.from(result) : const {};
+  }
+
+  Future<void> start(int slot, int label) async {
+    await _launchChannel.invokeMethod<Object?>(
+        'multiOwnerStart', {'slot': slot}).timeout(const Duration(seconds: 30));
+    owners[slot] = label;
+    final activated = await command(slot, label, 'activate');
+    epochs[label] = _mapInt(activated, 'epoch');
+    checks['owner_$label'] = epochs[label] != 0 &&
+        receipt(label) == 5 &&
+        (externalEntry == null ||
+            (activated['value'] == (label.isEven ? 18 : 28) &&
+                activated['callbacks'] == 1 &&
+                activated['root_hook_rejected'] == true));
+  }
+
+  Future<void> retire(int slot) async {
+    final label = owners[slot]!;
+    if (retireOwner(label) != 1) {
+      throw StateError('owner $label did not retire');
+    }
+    checks['retired_$label'] = receipt(label) == 6;
+    await _launchChannel
+        .invokeMethod<void>('multiOwnerDestroy', {'slot': slot});
+    owners.remove(slot);
+  }
+
+  try {
+    final a = activate(1);
+    await start(0, 4);
+    await start(1, 5);
+    checks['three_live_groups'] = receipt(0) == 3;
+    checks['distinct_epochs'] = {a, epochs[4], epochs[5]}.length == 3;
+    checks['incompatible_handle'] = receipt(4) == 4;
+    checks['invalid_retire_rejected'] = retireOwner(0) == 0 && receipt(0) == 3;
+    try {
+      await _launchChannel
+          .invokeMethod<Object?>('multiOwnerStart', {'slot': 1});
+      checks['duplicate_start_rejected'] = false;
+    } on PlatformException catch (error) {
+      checks['duplicate_start_rejected'] = error.code == 'already-started';
+    }
+    // C remains active while inactive B is retired and replaced.
+    if (externalEntry != null) {
+      checks['drain_failure_keeps_owner'] =
+          ExternalModuleNative.lifecycle(externalEntry, 6, 4) == 1 &&
+              receipt(0) == 3 &&
+              receipt(5) == 5;
+    }
+    await retire(0);
+    checks['survivor_c'] = receipt(5) == 5 && receipt(0) == 2;
+    await start(0, 6);
+    checks['fresh_b'] = epochs[6] != epochs[4] && receipt(4) == 6;
+    checks['c_reactivation'] =
+        _mapInt(await command(1, 5, 'activate'), 'epoch') == epochs[5];
+    await retire(1);
+    await start(1, 7);
+    checks['fresh_c'] = epochs[7] != epochs[5] && receipt(5) == 6;
+    checks['a_survives'] = activate(1) == a && instrumentedAdd(2, 3) == 115;
+    // Reverse the teardown order; both children are inactive under A.
+    await retire(1);
+    await retire(0);
+    checks['root_only'] =
+        receipt(0) == 1 && activate(1) == a && instrumentedAdd(2, 3) == 115;
+    checks['engines_destroyed'] =
+        await _launchChannel.invokeMethod<int>('multiOwnerCount') == 0;
+  } catch (error) {
+    failure = '$error';
+  } finally {
+    for (final slot in owners.keys.toList().reversed) {
+      try {
+        await retire(slot);
+      } catch (error) {
+        failure ??= 'cleanup: $error';
+      }
+    }
+    activate(1);
+  }
+  _ciScenario(
+      externalEntry == null
+          ? 'multi_isolate_group'
+          : 'external_multi_isolate_group',
+      failure == null &&
+          checks.length == (externalEntry == null ? 20 : 21) &&
+          checks.values.every((value) => value),
+      {
+        'checks': checks,
+        'epochs': epochs.map((label, epoch) => MapEntry('$label', epoch)),
+        if (failure != null) 'error': failure,
+      });
 }
 
 // Keep this as an ordinary direct-call-only optimized AOT body. Without a
@@ -740,14 +1047,30 @@ int verifiedAbiImmediateCatchProbe() {
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   if (const bool.fromEnvironment('DARTPLANT_EXTERNAL_MODULE')) {
+    _fixtureTraceToken = DateTime.now().microsecondsSinceEpoch.toString();
+    _fixtureRunEvent('begin');
+    _ciEvent('runtime', {
+      'flutter': _ciFlutterVersion,
+      'dart': _ciDartVersion,
+      'dart_runtime': Platform.version.split(' ').first,
+      'abi': _ciTargetAbi,
+      'mode':
+          const bool.fromEnvironment('dart.vm.product') ? 'release' : 'profile',
+    });
     _bootstrapRetainedGenericClosure = retainedGenericClosure;
     runApp(const DartPlantFixtureApp());
     WidgetsBinding.instance.addPostFrameCallback((_) async {
+      final runId = await _launchChannel.invokeMethod<String>('launchRunId');
+      _fixtureRunEvent('bind', runId: runId);
+      final finishAfterSuite =
+          await _launchChannel.invokeMethod<bool>('launchFinishAfterSuite') ==
+              true;
       final report = await externalModuleChannel
           .invokeMapMethod<String, Object?>('externalModuleProbe');
       final value = report?['value'] as int? ?? 0;
       final entry = report?['entry'] as int? ?? 0;
       final counters = report?['counters'] as int? ?? 0;
+      final lifecycleEntry = report?['lifecycle'] as int? ?? 0;
       final retireEntry = report?['retire'] as int? ?? 0;
       final mappingEntry = report?['mapping'] as int? ?? 0;
       final exceptionEntry = report?['exception'] as int? ?? 0;
@@ -1065,19 +1388,20 @@ Future<void> main() async {
             'value': externalDeferredValue,
             'post_refresh_hook': externalDeferredHookValue,
             'mapping_retained': true,
+            'physical_unload_supported': false,
             'error': externalDeferredError ?? '',
           });
       final countsBeforeRetire =
           counters != 0 ? ExternalModuleNative.counters(counters) : 0;
+      final mappingControl = bootstrap == 1 && mappingEntry != 0
+          ? ExternalModuleNative.mapping(mappingEntry)
+          : 0;
       final retired = bootstrap == 1 && retireEntry != 0
           ? ExternalModuleNative.retire(retireEntry)
           : 0;
       final unhookedResult = retired == 1 ? instrumentedAdd(2, 3) : 0;
       final idleCounts =
           counters != 0 ? ExternalModuleNative.counters(counters) : 0;
-      final mappingControl = retired == 1 && mappingEntry != 0
-          ? ExternalModuleNative.mapping(mappingEntry)
-          : 0;
       final rebound = retired == 1 ? ExternalModuleNative.bootstrap(entry) : 0;
       final reboundResult = rebound == 1 ? instrumentedAdd(2, 3) : 0;
       final reboundCounts =
@@ -1192,12 +1516,70 @@ Future<void> main() async {
             'error': gcError ?? '',
           });
 
+      if (rebound == 1 && lifecycleEntry != 0) {
+        await _runMultiIsolateGroupProof(externalEntry: lifecycleEntry);
+      }
+      var externalTeardownPrepared = false;
+      String? externalTeardownError;
+      if (rebound == 1 && lifecycleEntry != 0) {
+        try {
+          final epochs = <int>{
+            ExternalModuleNative.lifecycle(lifecycleEntry, 0, 1)
+          };
+          var childHooks = true;
+          for (var slot = 0; slot < 2; ++slot) {
+            await _launchChannel.invokeMethod<Object?>('multiOwnerStart',
+                {'slot': slot}).timeout(const Duration(seconds: 30));
+            final result = await _launchChannel
+                .invokeMapMethod<Object?, Object?>('multiOwnerCommand', {
+              'slot': slot,
+              'label': 8 + slot,
+              'command': 'externalLifecycleActivate',
+              'entry': lifecycleEntry,
+            }).timeout(const Duration(seconds: 30));
+            epochs.add(result?['epoch'] as int? ?? 0);
+            childHooks = childHooks &&
+                result?['callbacks'] == 1 &&
+                result?['value'] == (slot == 0 ? 18 : 28) &&
+                result?['root_hook_rejected'] == true;
+          }
+          ExternalModuleNative.lifecycle(lifecycleEntry, 0, 1);
+          externalTeardownPrepared = childHooks &&
+              epochs.length == 3 &&
+              !epochs.contains(0) &&
+              ExternalModuleNative.lifecycle(lifecycleEntry, 3, 0) == 3;
+        } catch (error) {
+          externalTeardownError = '$error';
+          ExternalModuleNative.lifecycle(lifecycleEntry, 0, 1);
+        }
+      }
+      // Keep both child Engines alive through production runtime destruction.
       // Retire the rebound runtime first, then close the independent
       // Vector/LSPosed loader callback. Native API v2 has no unregister, so
       // libdartplant.so remains NODELETE even after the logical drain.
       final finalRetired = rebound == 1 && retireEntry != 0
           ? ExternalModuleNative.retire(retireEntry)
           : 0;
+      final groupsDrained = lifecycleEntry == 0
+          ? 0
+          : ExternalModuleNative.lifecycle(lifecycleEntry, 5, 0);
+      final safeToDestroy = finalRetired == 1 && groupsDrained == 3;
+      if (safeToDestroy) {
+        for (var slot = 1; slot >= 0; --slot) {
+          await _launchChannel
+              .invokeMethod<void>('multiOwnerDestroy', {'slot': slot});
+        }
+      }
+      final enginesRemaining =
+          await _launchChannel.invokeMethod<int>('multiOwnerCount');
+      _ciScenario('external_host_teardown',
+          externalTeardownPrepared && safeToDestroy && enginesRemaining == 0, {
+        'prepared': externalTeardownPrepared,
+        'groups_drained': groupsDrained,
+        'engines_remaining': enginesRemaining,
+        'cleanup_status': finalRetired == 1 ? 0 : -1,
+        if (externalTeardownError != null) 'error': externalTeardownError,
+      });
       final loaderDrained = finalRetired == 1 && loaderDrainEntry != 0
           ? ExternalModuleNative.retire(loaderDrainEntry)
           : 0;
@@ -1252,15 +1634,24 @@ Future<void> main() async {
                 _ciScenarioResults['external_p6_abi'] == true &&
                 _ciScenarioResults['external_deferred_lifecycle'] == true &&
                 _ciScenarioResults['external_gc_pressure'] == true &&
+                _ciScenarioResults['external_multi_isolate_group'] == true &&
+                _ciScenarioResults['external_host_teardown'] == true &&
                 _ciScenarioResults['external_callback_drain'] == true
             ? 'pass'
             : 'fail',
         'mode': 'external_module_subset',
         'dobby_parity_complete': false,
       });
+      _fixtureRunEvent('end');
+      if (finishAfterSuite && safeToDestroy && loaderDrained == 1) {
+        await debugPrintDone;
+        await _launchChannel.invokeMethod<bool>('finishOwnedFixture');
+      }
     });
     return;
   }
+  _fixtureTraceToken = DateTime.now().microsecondsSinceEpoch.toString();
+  _fixtureRunEvent('begin');
   _ciEvent('runtime', <String, Object?>{
     'flutter': _ciFlutterVersion,
     'dart': _ciDartVersion,
@@ -1285,27 +1676,40 @@ Future<void> main() async {
   // bootstrap under the same workload instead of an artificial await-only
   // event loop.
   WidgetsBinding.instance.addPostFrameCallback((_) async {
+    _fixturePhase('first_frame_callback');
     // Start native bootstrap only after this FlutterEngine has rendered its
     // first frame. Android may create and discard an earlier root engine in the
     // same process during startup; installing a process-wide AOT patch from
     // that short-lived IsolateGroup would bind every logical listener to a
     // stale owner receipt before the durable UI engine begins the test.
+    _fixturePhase('initialization_request_enter');
     final initializeStartStatus = DartPlantNative.startInitialize();
+    _fixturePhase('initialization_request_return',
+        ok: initializeStartStatus == 0);
     final initializeStatus = initializeStartStatus == 0
         ? await DartPlantNative.waitForInitialization()
         : initializeStartStatus;
+    _fixturePhase('initialization_result_observed', ok: initializeStatus == 0);
     var requestedTest = 'all';
+    var finishAfterSuite = false;
     if (Platform.isAndroid) {
+      _fixturePhase('launch_metadata_request_enter');
       final explicitTest =
           await _launchChannel.invokeMethod<String>('launchTest');
       final legacyProbe =
           await _launchChannel.invokeMethod<String>('launchProbe');
+      final runId = await _launchChannel.invokeMethod<String>('launchRunId');
+      _fixtureRunEvent('bind', runId: runId);
+      finishAfterSuite =
+          await _launchChannel.invokeMethod<bool>('launchFinishAfterSuite') ??
+              false;
       if (explicitTest != null && explicitTest.isNotEmpty) {
         requestedTest = explicitTest;
       } else if (legacyProbe == 'type_arguments') {
         requestedTest = 'generic_gc';
       }
       debugPrint('DartPlant app launch probe: $requestedTest');
+      _fixturePhase('launch_metadata_request_return');
     }
     final validRequestedTest =
         requestedTest == 'all' || _ciRuntimeTests.contains(requestedTest);
@@ -1319,6 +1723,7 @@ Future<void> main() async {
         'test': requestedTest,
         'reason': 'unknown dartplant_test',
       });
+      _fixtureRunEvent('end');
       return;
     }
     bool wants(String name) => requestedTest == 'all' || requestedTest == name;
@@ -1375,6 +1780,8 @@ Future<void> main() async {
       'stage1': simpleFacadeStage1,
       'stage2': simpleFacadeStage2,
     });
+
+    if (wants('hook_plan')) _runHookPlanProof();
 
     final p6BaselineInt64 = verifiedAbiInt64(100000000, 7);
     final p6BaselineStack = verifiedAbiEntryStack(1, 2, 3, 4, 5, 6, 7, 8);
@@ -1635,8 +2042,10 @@ Future<void> main() async {
     if (wants('transition')) {
       _ciScenario('transition', transitionPassed);
     }
+    _fixturePhase('artifact_check_enter');
     final artifactRevalidatePassed =
         DartPlantNative.artifactLifecycleProof() == 1;
+    _fixturePhase('artifact_check_return', ok: artifactRevalidatePassed);
     if (wants('artifact_revalidate')) {
       _ciScenario('artifact_revalidate', artifactRevalidatePassed);
     }
@@ -1693,7 +2102,72 @@ Future<void> main() async {
     if (wants('multi_engine')) {
       await _runMultiEngineLifecycleProof();
     }
+    if (wants('multi_isolate_group')) {
+      await _runMultiIsolateGroupProof();
+    }
+    if (wants('loader_lifecycle')) {
+      final receipt = DartPlantNative.loaderLifecycle();
+      _ciScenario('loader_lifecycle', receipt == 255, {'receipt': receipt});
+    }
 
+    var teardownPrepared = false;
+    if (wants('host_teardown')) {
+      try {
+        final epochs = <int>{DartPlantNative.multiOwnerActivate(1)};
+        for (var slot = 0; slot < 2; ++slot) {
+          await _launchChannel.invokeMethod<Object?>('multiOwnerStart',
+              {'slot': slot}).timeout(const Duration(seconds: 30));
+          final value = await _launchChannel.invokeMethod<Object?>(
+              'multiOwnerCommand', {
+            'slot': slot,
+            'label': 8 + slot,
+            'command': 'activate'
+          }).timeout(const Duration(seconds: 30));
+          epochs.add(value is Map && value['epoch'] is int
+              ? value['epoch'] as int
+              : 0);
+        }
+        DartPlantNative.multiOwnerActivate(1);
+        teardownPrepared = epochs.length == 3 &&
+            !epochs.contains(0) &&
+            DartPlantNative.multiGroupReceipt(0) == 3 &&
+            DartPlantNative.rejectForeignShutdown() != 0 &&
+            DartPlantNative.multiGroupReceipt(0) == 3 &&
+            instrumentedAdd(2, 3) == 115;
+      } catch (error) {
+        debugPrint('DartPlant host teardown setup failed: $error');
+      }
+    }
+    // Keep both child Engines alive while production runtime destruction drains
+    // the complete owner tree; destroy the Engines only after native cleanup.
+    final cleanupStatus = DartPlantNative.shutdown();
+    _ciEvent('fixture_cleanup', <String, Object?>{'status': cleanupStatus});
+    var safeToFinish = cleanupStatus == 0;
+    if (wants('host_teardown')) {
+      final groupsDrained = DartPlantNative.shutdownReceipt();
+      safeToFinish = safeToFinish && groupsDrained == 3;
+      // A failed drain must preserve the Engines until the runner ends the process.
+      if (safeToFinish) {
+        for (var slot = 1; slot >= 0; --slot) {
+          await _launchChannel
+              .invokeMethod<void>('multiOwnerDestroy', {'slot': slot});
+        }
+      }
+      final remaining =
+          await _launchChannel.invokeMethod<int>('multiOwnerCount');
+      _ciScenario(
+          'host_teardown',
+          teardownPrepared &&
+              cleanupStatus == 0 &&
+              groupsDrained == 3 &&
+              remaining == 0,
+          {
+            'prepared': teardownPrepared,
+            'groups_drained': groupsDrained,
+            'engines_remaining': remaining,
+            'cleanup_status': cleanupStatus,
+          });
+    }
     final commonNativeProofPassed =
         _ciCommonScenarios.every((name) => _ciScenarioResults[name] == true);
     final selectedNativeProofPassed = commonNativeProofPassed &&
@@ -1701,9 +2175,16 @@ Future<void> main() async {
             ? _ciRuntimeTests.every((name) => _ciScenarioResults[name] == true)
             : _ciScenarioResults[requestedTest] == true);
     _ciEvent('suite', <String, Object?>{
-      'state': selectedNativeProofPassed ? 'pass' : 'fail',
+      'state':
+          selectedNativeProofPassed && cleanupStatus == 0 ? 'pass' : 'fail',
       'test': requestedTest,
     });
+    _fixtureRunEvent('end');
+    if (finishAfterSuite && safeToFinish) {
+      // A test-only ordinary Activity exit, after the run's log was flushed.
+      await debugPrintDone;
+      await _launchChannel.invokeMethod<bool>('finishOwnedFixture');
+    }
   });
 }
 

@@ -10,6 +10,7 @@ import android.os.SystemClock
 import android.util.Log
 import io.flutter.FlutterInjector
 import io.flutter.embedding.engine.FlutterJNI
+import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.deferredcomponents.DeferredComponentManager
 import io.flutter.embedding.engine.systemchannels.DeferredComponentChannel
 import java.io.File
@@ -25,10 +26,29 @@ class FixtureApplication : Application() {
         )
         FlutterInjector.setInstance(
             FlutterInjector.Builder()
-                .setDeferredComponentManager(LocalDeferredComponentManager(this))
                 .build(),
         )
     }
+}
+
+// FlutterEngine.destroy() destroys the injector's singleton manager. Give each
+// engine its own manager instead: an old Activity or B must never clear A/B2's
+// JNI or deliver a loading unit to a different isolate group.
+fun createFixtureEngine(context: Context): FlutterEngine {
+    val jni = FlutterJNI()
+    val engine = FlutterEngine(context, null, jni)
+    val manager = LocalDeferredComponentManager(context.applicationContext)
+    manager.setDeferredComponentChannel(engine.deferredComponentChannel)
+    engine.deferredComponentChannel.setDeferredComponentManager(manager)
+    jni.setDeferredComponentManager(manager)
+    engine.addEngineLifecycleListener(object : FlutterEngine.EngineLifecycleListener {
+        override fun onPreEngineRestart() = Unit
+        override fun onEngineWillDestroy() {
+            engine.deferredComponentChannel.setDeferredComponentManager(null)
+            manager.destroy()
+        }
+    })
+    return engine
 }
 
 private class LocalDeferredComponentManager(private val context: Context) :
@@ -47,7 +67,7 @@ private class LocalDeferredComponentManager(private val context: Context) :
         val thread = Thread.currentThread()
         Log.i(
             TAG,
-            "event=$event t=${SystemClock.elapsedRealtimeNanos()} " +
+            "event=$event manager=${System.identityHashCode(this)} t=${SystemClock.elapsedRealtimeNanos()} " +
                 "thread=${thread.name}/${thread.id} main=${Looper.myLooper() == Looper.getMainLooper()} " +
                 details,
         )
@@ -235,6 +255,7 @@ private class LocalDeferredComponentManager(private val context: Context) :
 
     override fun destroy() {
         trace("destroy")
+        mainHandler.removeCallbacksAndMessages(null)
         channel = null
         flutterJNI = null
     }

@@ -28,7 +28,29 @@ extern "C" uint64_t dartplant_external_bridge_bootstrap_from_registers(uint64_t 
                                                     null_value);
 }
 
+extern "C" uint64_t dartplant_external_bridge_lifecycle_impl(uint64_t callback, uint32_t operation,
+                                                             uint32_t label, uint64_t api_data,
+                                                             uint64_t thr, uint64_t pp,
+                                                             uint64_t heap_bits,
+                                                             uint64_t null_value) {
+    if (callback == 0 || api_data == 0) return 0;
+    using Callback =
+        uint64_t (*)(uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    return reinterpret_cast<Callback>(callback)(operation, label, api_data, thr, pp, heap_bits,
+                                                null_value);
+}
+
 #if defined(__aarch64__)
+extern "C" __attribute__((naked, visibility("default"))) uint64_t
+dartplant_external_bridge_lifecycle(uint64_t, uint32_t, uint32_t, uint64_t) {
+    __asm__ volatile(
+        "mov x4, x26\n"
+        "mov x5, x27\n"
+        "mov x6, x28\n"
+        "mov x7, x22\n"
+        "b dartplant_external_bridge_lifecycle_impl\n");
+}
+
 // The FFI call is made on the live Dart mutator; x22/x26/x27/x28 are the
 // source-verified Flutter ARM64 VM register contract, NOT a Java-thread
 // process sample. Pass them straight through without inspecting moving heap.
@@ -42,8 +64,13 @@ dartplant_external_bridge_bootstrap(uint64_t) {
         "b dartplant_external_bridge_bootstrap_from_registers\n");
 }
 #else
-extern "C"
-    __attribute__((visibility("default"))) uint64_t dartplant_external_bridge_bootstrap(uint64_t) {
+extern "C" __attribute__((visibility("default"))) uint64_t
+dartplant_external_bridge_lifecycle(uint64_t, uint32_t, uint32_t, uint64_t) {
+    return 0;
+}
+
+extern "C" __attribute__((visibility("default"))) uint64_t
+dartplant_external_bridge_bootstrap(uint64_t) {
     return 0;
 }
 #endif

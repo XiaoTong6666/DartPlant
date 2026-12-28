@@ -129,7 +129,23 @@ int32_t dartplant_simple_consumer_install() {
         .user_data = nullptr,
         .vm_adapter = nullptr,
     };
-    status = dartplant_hook_method(method, &primary_options, &g_primary);
+    // This artifact supplies a verified double layout for the default entry.
+    // Exercise typed rewrites through a plan alongside a single-entry observer.
+    DartPlantHookPlan* plan = nullptr;
+    status = dartplant_build_hook_plan(method, 1u << DARTPLANT_ENTRY_DEFAULT, &plan);
+    if (status == DARTPLANT_OK) {
+        status = dartplant_install_hook_plan(plan, &primary_options,
+                                             DARTPLANT_HOOK_REQUIRE_ALL_PROVEN, &g_primary);
+    }
+    dartplant_release_hook_plan(plan);
+    DartPlantHookCoverageReceipt receipt{};
+    receipt.struct_size = sizeof(receipt);
+    if (status == DARTPLANT_OK &&
+        (dartplant_hook_handle_get_coverage(g_primary, &receipt) != DARTPLANT_OK ||
+         !receipt.requested_coverage_complete || receipt.all_entries_covered ||
+         receipt.installed_entry_mask != (1u << DARTPLANT_ENTRY_DEFAULT))) {
+        status = DARTPLANT_HOOK_FAILED;
+    }
     if (status == DARTPLANT_OK) {
         const DartPlantHookOptions observer_options = {
             .struct_size = sizeof(DartPlantHookOptions),

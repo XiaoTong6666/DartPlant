@@ -19,6 +19,14 @@ final class ExternalModuleNative {
         'dartplant_external_bridge_bootstrap',
       )
       .asFunction<int Function(int)>();
+  static final _lifecycle = _library
+      .lookup<NativeFunction<Uint64 Function(Uint64, Uint32, Uint32, Uint64)>>(
+        'dartplant_external_bridge_lifecycle',
+      )
+      .asFunction<int Function(int, int, int, int)>();
+
+  static int lifecycle(int entry, int operation, int label) => _lifecycle(
+      entry, operation, label, NativeApi.initializeApiDLData.address);
 
   static int bootstrap(int callback) {
     _register(callback);

@@ -34,11 +34,18 @@ add_subdirectory(
 # do not emit per-invocation TypeArguments root logs.
 target_compile_definitions(dartplant_core PRIVATE DARTPLANT_TYPE_ARGUMENTS_PROOF_LOGGING=1)
 
+# Scan deferred Code GC slots in the production adapter for fixture diagnostics.
+# Ordinary adapter builds omit this bounded but expensive root-directory scan.
+target_compile_definitions(dartplant_adapter_flutter_vm
+    PRIVATE DARTPLANT_FLUTTER_VM_CODE_GC_LOGGING=1)
+
 add_library(
     dartplant_fixture_bridge
     SHARED
     fixture_bridge.cpp
     fixture_host.cpp
+    loader_lifecycle.cpp
+    hook_plan_probe.cpp
     simple_facade_consumer.cpp
     p6_abi_probe.cpp
     dart_api_adapter.h
@@ -81,3 +88,7 @@ target_link_options(
 add_library(dartplant_external_bridge SHARED external_bridge.cpp)
 target_compile_options(dartplant_external_bridge PRIVATE -Wall -Wextra -Werror)
 target_link_options(dartplant_external_bridge PRIVATE -Wl,-z,max-page-size=16384)
+
+add_library(dartplant_lifecycle_fixture SHARED
+    "${DARTPLANT_ROOT}/tests/fixtures/lifecycle_mapping_fixture.cc")
+target_link_options(dartplant_lifecycle_fixture PRIVATE -Wl,-z,max-page-size=16384)

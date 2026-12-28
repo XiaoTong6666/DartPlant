@@ -13,13 +13,14 @@ import java.lang.reflect.Method;
 public final class DartPlantModule extends XposedModule {
     private static final String TAG = "DartPlantModule";
     private static final String TARGET = "dev.dartplant.dartplant_fixture";
-    private static final int CALLBACK_ABI_VERSION = 2;
+    private static final int CALLBACK_ABI_VERSION = 3;
     private HookHandle javaProbeHook;
     private boolean loaded;
 
     private static native long nativeStatus();
     private static native long nativeBootstrapEntry();
     private static native long nativeCountsEntry();
+    private static native long nativeLifecycleEntry();
     private static native long nativeRetireEntry();
     private static native long nativeMappingEntry();
     private static native long nativeExceptionEntry();
@@ -87,7 +88,7 @@ public final class DartPlantModule extends XposedModule {
             target.getDeclaredMethod("registerCallbacks", long.class, long.class, long.class,
                             long.class, long.class, long.class, long.class, long.class, long.class,
                             long.class, long.class, long.class, long.class, long.class, long.class,
-                            long.class)
+                            long.class, long.class)
                     .invoke(null, nativeBootstrapEntry(), nativeCountsEntry(),
                             nativeRetireEntry(), nativeMappingEntry(), nativeExceptionEntry(),
                             nativeObjectRootEntry(), nativeLoaderDrainEntry(),
@@ -95,7 +96,7 @@ public final class DartPlantModule extends XposedModule {
                             nativeP6InstallEntry(), nativeP6ProbeEntry(),
                             nativeClosureInstallEntry(), nativeClosureProbeEntry(),
                             nativeOrdinaryInstallEntry(), nativeOrdinaryMarkSharedEntry(),
-                            nativeOrdinaryProbeEntry());
+                            nativeOrdinaryProbeEntry(), nativeLifecycleEntry());
             Log.i(TAG, "DARTPLANT_HOST {event=package_ready, hook=installed, "
                     + "bootstrap=registered, callback_abi=" + callbackAbi + "}");
         } catch (Throwable t) {

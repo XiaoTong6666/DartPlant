@@ -100,22 +100,27 @@ bool _hookPlanCalls(HookPlanSubject<int> subject, int rounds,
   var ok = true;
   for (var round = 0; round < rounds; ++round) {
     ok = (subject.compute(4) == 19) && ok;
-    if (trace && round == 0)
+    if (trace && round == 0) {
       ok = DartPlantNative.hookPlanProbe(7, 1) == 1 && ok;
+    }
     ok = (hookPlanDynamic(subject, 5) == 22) && ok;
     ok = (hookPlanDynamic(control, 5) == 1005) && ok;
-    if (trace && round == 0)
+    if (trace && round == 0) {
       ok = DartPlantNative.hookPlanProbe(7, 2) == 1 && ok;
+    }
     ok = (hookPlanChecked(subject, 7) == 28) && ok;
     ok = (hookPlanChecked(control, 7.5) == 1007) && ok;
-    if (trace && round == 0)
+    if (trace && round == 0) {
       ok = DartPlantNative.hookPlanProbe(7, 3) == 1 && ok;
+    }
     ok = (tearOff(6) == 25) && ok;
-    if (trace && round == 0)
+    if (trace && round == 0) {
       ok = DartPlantNative.hookPlanProbe(7, 4) == 1 && ok;
+    }
     ok = (subject.compute(-3) == 10) && ok;
-    if (trace && round == 0)
+    if (trace && round == 0) {
       ok = DartPlantNative.hookPlanProbe(7, 8) == 1 && ok;
+    }
     ok = (hookPlanAlias(round) == round + 53) && ok;
   }
   return ok;

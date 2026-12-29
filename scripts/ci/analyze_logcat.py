@@ -519,26 +519,22 @@ def _check_code_identity_semantics(log_text: str) -> Check:
     # the original A physical hook and listener remain valid. Code-identity
     # semantics for the root producer must therefore be gated on evidence from
     # before the first multi-owner activation, not on the last probe globally.
-    multi_owner_marker = '"event":"multi_owner_activate"'
-    marker_offset = log_text.find(multi_owner_marker)
-    identity_scope = log_text if marker_offset < 0 else log_text[:marker_offset]
-    producer_lines = [
-        line
-        for line in identity_scope.splitlines()
-        if "producer code-identity policy verified mode=" in line
-    ]
-    probe_lines = [
-        line for line in identity_scope.splitlines() if "instrumentedAdd probe mode=" in line
-    ]
-    if not producer_lines or not probe_lines:
-        return Check(
-            "Code identity semantics",
-            False,
-            "missing producer code-identity policy or instrumentedAdd probe evidence",
-        )
+    def fields(line: str) -> set[str]:
+        # Match whole key=value tokens and reject duplicate keys.
+        tokens = {}
+        for token in line.split():
+            key, sep, _ = token.partition("=")
+            if sep:
+                tokens[key] = token if key not in tokens else ""
+        return set(tokens.values())
 
-    producer = producer_lines[-1]
-    probe = probe_lines[-1]
+    scope = log_text.partition('"event":"multi_owner_activate"')[0]
+    scope = scope.partition('"event":"fixture_cleanup"')[0]
+    _, found, section = scope.rpartition("producer code-identity policy verified ")
+    if not found:
+        return Check("Code identity semantics", False, "missing producer code-identity policy")
+    producer_line, _, following = section.partition("\n")
+    producer = fields(producer_line)
     common_probe = (
         "enter=5",
         "leave=5",
@@ -578,7 +574,18 @@ def _check_code_identity_semantics(log_text: str) -> Check:
         return Check(
             "Code identity semantics",
             False,
-            f"unknown producer mode: {producer.strip()}",
+            f"unknown producer mode: {producer_line.strip()}",
+        )
+
+    for line in reversed(following.splitlines()):
+        if "instrumentedAdd probe " in line and f"mode={mode}" in line.split():
+            probe = fields(line)
+            break
+    else:
+        return Check(
+            "Code identity semantics",
+            False,
+            f"mode={mode} missing matching instrumentedAdd probe",
         )
 
     missing_producer = [marker for marker in producer_markers if marker not in producer]
@@ -793,7 +800,7 @@ def _write_json(path: Path, analysis: Analysis) -> None:
 def _markdown(analysis: Analysis) -> str:
     receipt = analysis.fixture_coverage
     tier_label = (
-        "native ARM64" if analysis.runtime_tier == "native" else "API 35 translated ARM smoke"
+        "native ARM64" if analysis.runtime_tier == "native" else "translated ARM smoke"
     )
     lines = [
         f"## DartPlant {tier_label} — Flutter {analysis.flutter} / Dart {analysis.dart}",

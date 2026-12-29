@@ -36,6 +36,17 @@ def _metadata() -> dict[str, object]:
     }
 
 
+def _shared_identity_lines() -> tuple[str, str]:
+    return (
+        "producer code-identity policy verified mode=dedup-shared "
+        "instrumented_aliases=2 add_int_aliases=2",
+        "instrumentedAdd probe mode=dedup-shared enter=5 leave=5 "
+        "second_listener_enter=5 live_ok=5 live_failed=0 lookup_ok=1 model_ok=1 "
+        "policy_ok=1 ambiguous_identity=1 second_listener_identity=1 "
+        "result=115 expected=115",
+    )
+
+
 def _passing_lines() -> list[str]:
     required_mask = capability_mask(cold_required=True)
     available_mask = required_mask | 0x10000
@@ -141,16 +152,7 @@ def _passing_lines() -> list[str]:
     )
     for markers in analyze_logcat.LEGACY_PROOFS.values():
         lines.extend(markers)
-    lines.extend(
-        [
-            "producer code-identity policy verified mode=dedup-shared "
-            "instrumented_aliases=2 add_int_aliases=2",
-            "instrumentedAdd probe mode=dedup-shared enter=5 leave=5 "
-            "second_listener_enter=5 live_ok=5 live_failed=0 lookup_ok=1 model_ok=1 "
-            "policy_ok=1 ambiguous_identity=1 second_listener_identity=1 "
-            "result=115 expected=115",
-        ]
-    )
+    lines.extend(_shared_identity_lines())
     return lines
 
 
@@ -636,6 +638,52 @@ class AnalyzeLogcatTest(unittest.TestCase):
             + "\n"
         )
         self.assertTrue(check.passed, check.detail)
+
+    def test_code_identity_uses_probe_matching_producer_mode(self) -> None:
+        producer, probe = _shared_identity_lines()
+        other = (
+            "instrumentedAdd probe mode=no-dedup-unique enter=0 leave=0 "
+            "second_listener_enter=0 live_ok=0 live_failed=0 lookup_ok=0 model_ok=0 "
+            "policy_ok=0 ambiguous_identity=0 second_listener_identity=0 result=0 expected=115"
+        )
+        check = analyze_logcat._check_code_identity_semantics("\n".join([producer, probe, other]))
+        self.assertTrue(check.passed, check.detail)
+
+    def test_code_identity_requires_probe_after_last_producer(self) -> None:
+        producer, probe = _shared_identity_lines()
+        other = probe.replace("dedup-shared", "no-dedup-unique")
+        for lines in (
+            [probe, producer],
+            [producer, other],
+            [producer, probe, producer, other],
+            [producer, _event(event="multi_owner_activate"), probe],
+            [producer, _event(event="fixture_cleanup", status=0), probe],
+        ):
+            with self.subTest(lines=lines):
+                check = analyze_logcat._check_code_identity_semantics("\n".join(lines))
+                self.assertFalse(check.passed, check.detail)
+
+    def test_code_identity_checks_last_same_mode_probe(self) -> None:
+        producer, probe = _shared_identity_lines()
+        failed = probe.replace("model_ok=1", "model_ok=0")
+        check = analyze_logcat._check_code_identity_semantics("\n".join([producer, probe, failed]))
+        self.assertFalse(check.passed, check.detail)
+        self.assertIn("model_ok=1", check.detail)
+
+    def test_code_identity_matches_whole_fields(self) -> None:
+        producer, probe = _shared_identity_lines()
+        for original, invalid in (
+            ("probe mode=dedup-shared", "probe mode=dedup-shared-v2"),
+            ("instrumented_aliases=2", "instrumented_aliases=20"),
+            (" enter=5", " enter=0"),  # second_listener_enter=5 still appears.
+            (" enter=5", " enter=50"),
+            ("result=115", "result=1150"),
+            ("policy_ok=1", "policy_ok=0 policy_ok=1"),
+        ):
+            with self.subTest(invalid=invalid):
+                log = f"{producer}\n{probe}".replace(original, invalid, 1)
+                check = analyze_logcat._check_code_identity_semantics(log)
+                self.assertFalse(check.passed, check.detail)
 
     def test_prelaunch_runner_error_without_pid_fails_without_crashing(self) -> None:
         metadata = copy.deepcopy(_metadata())

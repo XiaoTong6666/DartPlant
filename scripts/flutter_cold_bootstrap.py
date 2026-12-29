@@ -12,6 +12,7 @@ import base64
 from dataclasses import dataclass
 from pathlib import Path
 
+from ci.analyze_logcat import _check_code_identity_semantics
 from ci.capability_registry import mask as capability_mask
 from ci.capability_registry import required_event_capabilities
 from util import ROOT_DIR, adb_cmd, find_arm64_device, run
@@ -1292,47 +1293,10 @@ def _validate_round(
         )
     if "runtime live-vm lookup addInt ok" not in logs or "model_ok=1" not in logs:
         raise RuntimeError(f"cold start {round_index}: live model regression failed\n{logs}")
-    producer_lines = [
-        line for line in logs.splitlines() if "producer code-identity policy verified mode=" in line
-    ]
-    probe_lines = [
-        line for line in logs.splitlines() if "instrumentedAdd probe mode=" in line
-    ]
-    producer_line = producer_lines[-1] if producer_lines else ""
-    probe_line = probe_lines[-1] if probe_lines else ""
-    if "mode=no-dedup-unique" in producer_line:
-        required_identity_markers = (
-            "instrumented_aliases=1",
-            "add_int_aliases=1",
-        )
-        required_probe_markers = (
-            "mode=no-dedup-unique",
-            "policy_ok=1",
-            "ambiguous_identity=0",
-            "second_listener_identity=0",
-            "model_ok=1",
-        )
-    elif "mode=dedup-shared" in producer_line:
-        required_identity_markers = (
-            "instrumented_aliases=2",
-            "add_int_aliases=2",
-        )
-        required_probe_markers = (
-            "mode=dedup-shared",
-            "policy_ok=1",
-            "ambiguous_identity=1",
-            "second_listener_identity=1",
-            "model_ok=1",
-        )
-    else:
+    identity = _check_code_identity_semantics(logs)
+    if not identity.passed:
         raise RuntimeError(
-            f"cold start {round_index}: producer code-identity mode was not proven\n{logs}"
-        )
-    if any(marker not in producer_line for marker in required_identity_markers) or any(
-        marker not in probe_line for marker in required_probe_markers
-    ):
-        raise RuntimeError(
-            f"cold start {round_index}: code-identity callback semantics failed\n{logs}"
+            f"cold start {round_index}: code-identity callback semantics failed: {identity.detail}\n{logs}"
         )
     if "Fatal signal" in logs or "FATAL EXCEPTION" in logs:
         raise RuntimeError(f"cold start {round_index}: process reported a fatal failure\n{logs}")

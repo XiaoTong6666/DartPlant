@@ -194,6 +194,8 @@ def _clean_install(serial: str, apks: list[Path], *, timeout: float) -> str:
 def _launch_command(
     serial: str, test: str, run_id: str | None = None, finish_after_suite: bool = False
 ) -> list[str]:
+    # Force-stop a restored activity so singleTop cannot reuse its old run ID
+    # and finish-after-suite flag when receiving the new test intent.
     # Keep runtime fixtures in fullscreen. Some vendor Android builds may
     # restore a freshly installed activity into freeform/multi-window and then
     # relaunch it once the final window configuration arrives. That starts a
@@ -204,6 +206,7 @@ def _launch_command(
         "shell",
         "am",
         "start",
+        "-S",
         "-W",
         "--windowingMode",
         "1",
@@ -235,7 +238,7 @@ def main() -> int:
     parser.add_argument("--metadata", type=Path, required=True)
     parser.add_argument("--serial")
     parser.add_argument("--timeout", type=float, default=90.0)
-    parser.add_argument("--test", default="all", choices=("all", *RUNTIME_SCENARIOS))
+    parser.add_argument("--test", default="all", choices=("all", "method_all", *RUNTIME_SCENARIOS))
     parser.add_argument("--fixture-run-id", help="Require a matching run window in a compatible fixture")
     parser.add_argument("--finish-after-suite", action="store_true",
                         help="Require an observed normal Activity/Engine exit after the suite")

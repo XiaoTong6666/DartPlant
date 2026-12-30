@@ -203,6 +203,7 @@ class RunnerTransportTest(unittest.TestCase):
                 "shell",
                 "am",
                 "start",
+                "-S",
                 "-W",
                 "--windowingMode",
                 "1",

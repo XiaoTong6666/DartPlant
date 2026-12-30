@@ -113,6 +113,104 @@ def select_fixture_run_window(log_text: str, expected_run_id: str) -> FixtureRun
                 return closed_window("foreign_phase_marker")
     return closed_window("window_scoped")
 
+# Language oracles for future method/Agent/JIT work, with no native Hook claim.
+METHOD_SCENARIOS = {
+    "method_identity": ("same_result_distinct_targets", "different_input_distinguishes",
+                        "library_private_names", "top_static_instance", "top_level_library",
+                        "receiver_call_counts"),
+    "method_dispatch": ("virtual_interface_dynamic", "super_mixin_chain", "extension_static_receiver",
+                        "extension_dynamic_rejected", "missing_method_shape", "missing_getter_shape"),
+    "method_members": ("constructors_factory_redirect", "factory_rejection", "accessor_side_effects",
+                       "operators", "callable_object", "const_identity"),
+    "method_arguments": ("omitted_vs_null", "named_evaluation_order", "named_order_normalized",
+                         "missing_required_rejected", "unknown_name_rejected", "arity_type_rejected",
+                         "rejected_body_not_entered", "no_args_void"),
+    "method_generics": ("class_method_type_parameters", "covariant_write_rejected",
+                        "generic_bound_rejected", "instantiated_tearoff", "collection_covariance",
+                        "nullable_instantiation"),
+    "method_closures": ("captured_state_shared", "same_body_distinct_context", "tearoff_receiver_identity",
+                       "tearoff_observes_mutation", "top_static_tearoffs", "closure_argument_rejected"),
+    "method_values": ("null_bool_distinct", "large_signed_integer", "nan_and_signed_zero",
+                      "object_identity", "record_shape", "record_reference"),
+    "method_exceptions": ("rethrow_identity", "recursive_finally_order", "stacktrace_present",
+                          "independent_next_call", "normal_call_after_unwind"),
+    "method_callbacks": ("nested_callback_context", "sync_before_async_event", "captured_callback_lifetime",
+                         "callback_error_identity", "callback_next_call"),
+    "method_async": ("suspension_before_completion", "interleaved_continuations", "error_before_await",
+                     "error_after_await", "zone_context_preserved"),
+    "method_generators": ("sync_lazy", "sync_repeatable", "async_cancel_finally", "async_error_after_values",
+                          "async_error_finally"),
+    "method_isolates": ("static_state_isolated", "message_copy", "unsendable_rejected", "fresh_isolate_state"),
+    "method_warmup": ("cold_hot_results", "receiver_switch_counts", "retained_closure_after_allocations",
+                      "saved_tearoff_identity"),
+    "method_late": ("uninitialized_reads_rejected", "mutable_reassignment",
+                    "final_reassignment_rejected", "initializer_deferred",
+                    "failed_initializer_retried", "failed_final_initializer_retried",
+                    "initialized_final_preserved"),
+    "method_null_safety": ("null_call_skips_arguments", "fallback_evaluation_order",
+                            "null_cascade_skips_all", "cascade_receiver_once",
+                            "null_assignment_getter_setter_order", "null_index_skips_argument",
+                            "null_assertion_precedes_argument"),
+    "method_patterns": ("enhanced_enum_members", "unknown_enum_name_rejected",
+                         "extension_type_representation", "extension_type_dynamic_rejected",
+                         "record_parallel_assignment", "record_destructure_type_check",
+                         "list_rest_pattern", "map_shape_before_guard", "object_pattern_getters"),
+    "method_function_types": ("parameter_contravariance", "return_covariance",
+                               "incompatible_function_types_rejected",
+                               "required_named_function_subtyping",
+                               "future_or_value_and_future", "future_or_wrong_type_rejected",
+                               "never_return_preserves_exception", "never_rejects_values"),
+    "method_streams": ("pause_buffers_until_resume", "cancel_waits_for_cleanup",
+                       "cancel_discards_pending_events", "broadcast_subscription_pause_isolated",
+                       "broadcast_no_replay_and_cancel_isolated", "zone_uncaught_error_identity",
+                       "zone_error_stack_and_context"),
+    "method_typed_data": ("sublist_view_aliases_original", "byte_data_endianness",
+                          "sublist_copy_independent", "view_bounds_and_alignment_rejected",
+                          "integer_wrap_and_clamp", "transfer_copies_source_then_moves",
+                          "sender_materialization_rejected", "receiver_materializes_once"),
+    "method_ffi": ("static_callback_round_trip", "static_callback_exceptional_return",
+                   "closure_callback_captures_state", "closure_callback_exceptional_return",
+                   "callback_recovers_after_exception", "listener_is_asynchronous",
+                   "listener_payload_delivered"),
+    "method_weak": ("weak_live_target_identity", "unsupported_weak_targets_rejected",
+                    "unsupported_finalizer_target_rejected", "unsupported_detach_key_rejected",
+                    "reachable_owner_not_finalized", "explicit_close_releases_once"),
+    "method_core_corners": ("big_int_radix_and_bit_operations",
+                             "symbol_canonical_and_private_identity",
+                             "expando_identity_and_removal",
+                             "expando_special_keys_rejected",
+                             "utf16_code_units_and_runes",
+                             "regexp_named_groups_and_parse_errors",
+                             "reified_type_objects_are_distinct"),
+    "method_collections": ("fixed_and_growable_list_contracts",
+                            "unmodifiable_list_view_tracks_source",
+                            "iterable_is_lazy_and_repeatable",
+                            "linked_map_duplicate_preserves_position",
+                            "hash_set_deduplicates_equal_values",
+                            "splay_tree_map_orders_by_comparator",
+                            "iterator_detects_structural_mutation",
+                            "mutable_hash_key_breaks_lookup_contract",
+                            "unmodifiable_map_and_set_reject_writes"),
+    "method_async_corners": ("sync_completer_tail_order",
+                             "async_completer_defers_callbacks",
+                             "future_sync_flattens_and_captures",
+                             "future_wait_eager_error_and_cleanup",
+                             "stream_multi_sync_and_cancel",
+                             "stream_transformer_filters_and_closes"),
+    "method_isolate_control": ("pause_capability_controls_delivery",
+                                "on_exit_listener_receives_response",
+                                "error_listener_receives_pair",
+                                "kill_is_idempotent"),
+    "method_ffi_memory": ("struct_create_uses_dart_memory",
+                           "pointer_cast_and_element_arithmetic",
+                           "typed_data_struct_byte_view",
+                           "native_finalizer_attach_detach"),
+    "method_conversion": ("json_round_trip_preserves_shapes",
+                           "utf8_malformed_policy_is_explicit",
+                           "base64_urlsafe_encoding",
+                           "uri_decodes_query_and_path"),
+}
+
 RUNTIME_SCENARIOS = (
     "normal",
     "hook_plan",
@@ -129,6 +227,7 @@ RUNTIME_SCENARIOS = (
     "loader_lifecycle",
     "host_teardown",
     "changed_slotless_reject",
+    *METHOD_SCENARIOS,
 )
 COMMON_RUNTIME_SCENARIOS = (
     "initialization",
@@ -145,6 +244,21 @@ COMMON_RUNTIME_SCENARIOS = (
     "ordinary_aot",
     "late_shared",
 )
+
+
+def is_method_test(test: str) -> bool:
+    return test == "method_all" or test in METHOD_SCENARIOS
+
+
+def required_scenarios(test: str) -> tuple[str, ...]:
+    if is_method_test(test):
+        return tuple(METHOD_SCENARIOS) if test == "method_all" else (test,)
+    requested = RUNTIME_SCENARIOS if test == "all" else (test,)
+    return COMMON_RUNTIME_SCENARIOS + tuple(
+        name for name in requested if name not in COMMON_RUNTIME_SCENARIOS
+    )
+
+
 APK_NATIVE_ENTRIES = (
     "lib/arm64-v8a/libapp.so",
     "lib/arm64-v8a/libapp.so-2.part.so",

@@ -22,6 +22,8 @@ from util import (
     doctor_snapshot,
     test_device,
     test_host,
+    ROOT_DIR,
+    run,
 )
 
 
@@ -60,6 +62,10 @@ def cmd_test(args: argparse.Namespace) -> None:
         return
 
     ctx = create_context(args.build_type, ndk_override=args.ndk)
+    if args.target == "methods":
+        run([args.dart, str(ROOT_DIR / "tests/flutter_fixture/tool/run_method_counterexamples.dart"),
+             args.scenario], cwd=ROOT_DIR)
+        return
     if args.target in {"host", "all"}:
         test_host(ctx, force=args.force)
     if args.target in {"device", "all"}:
@@ -106,7 +112,9 @@ def main() -> None:
     build_parser.set_defaults(func=cmd_build)
 
     test_parser = subparsers.add_parser("test")
-    test_parser.add_argument("target", choices=["host", "device", "flutter-cold", "all"])
+    test_parser.add_argument("target", choices=["host", "device", "flutter-cold", "methods", "all"])
+    test_parser.add_argument("--dart", default="dart")
+    test_parser.add_argument("--scenario", default="method_all")
     test_parser.add_argument("-t", "--build-type", choices=BUILD_TYPE_TO_CMAKE, default="debug")
     test_parser.add_argument("-s", "--device")
     test_parser.add_argument("--force", action="store_true")

@@ -8,6 +8,8 @@ import 'dart:isolate';
 
 import 'dartplant_native.dart';
 import 'external_module_native.dart';
+import 'hook_plan_decoy.dart' as decoy;
+import 'method_counterexamples.dart';
 import 'deferred_probe.dart' deferred as deferred_probe;
 import 'package:flutter/services.dart';
 
@@ -26,22 +28,24 @@ const _ciTargetAbi = String.fromEnvironment(
   'DARTPLANT_CI_TARGET_ABI',
   defaultValue: 'unknown',
 );
-const _ciRuntimeTests = <String>{
-  'normal',
-  'hook_plan',
-  'arguments_descriptor',
-  'closure',
-  'generic_closure',
-  'generic_gc',
-  'exception',
-  'transition',
-  'artifact_revalidate',
-  'deferred_lifecycle',
-  'multi_engine',
-  'multi_isolate_group',
-  'loader_lifecycle',
-  'host_teardown',
-  'changed_slotless_reject',
+const _externalModule = bool.fromEnvironment('DARTPLANT_EXTERNAL_MODULE');
+const _ciRuntimeTests = <String, String>{
+  ...methodCounterexampleLabels,
+  'hook_plan': 'HookPlan 反例 · 同名、派发、内联与回滚',
+  'normal': 'instrumentedAdd · ABI 与共享代码',
+  'arguments_descriptor': '参数描述符',
+  'closure': '闭包接收者',
+  'generic_closure': '泛型闭包',
+  'generic_gc': 'TypeArguments GC proof',
+  'exception': '异常展开与回调内卸钩',
+  'transition': 'Dart 与原生调用切换',
+  'artifact_revalidate': '编译产物重新验证',
+  'deferred_lifecycle': '延迟加载与重新绑定',
+  'changed_slotless_reject': '拒绝无槽位的变更记录',
+  'multi_engine': '多引擎切换与重建',
+  'multi_isolate_group': '多 Isolate Group 隔离',
+  'loader_lifecycle': '加载器与宿主绑定',
+  'host_teardown': '宿主关闭与整树清理',
 };
 const _ciCommonScenarios = <String>{
   'initialization',
@@ -59,6 +63,8 @@ const _ciCommonScenarios = <String>{
   'late_shared',
 };
 final _ciScenarioResults = <String, bool>{};
+final _scenarioDetails = <String, Map<String, Object?>>{};
+final _suiteResult = ValueNotifier<({bool passed, bool canRun})?>(null);
 
 class HookPlanBase<T extends num> {
   @pragma('vm:never-inline')
@@ -86,6 +92,18 @@ class HookPlanSubject<T extends num> extends HookPlanBase<T> {
 int hookPlanAlias(int value) => value + 53;
 
 @pragma('vm:never-inline')
+int hookPlanDirect(int value) => hookPlanAlias(value) + 1;
+
+// Retain a callable entry even when the optimizer folds this wrapper into
+// its caller. The never-inline leaf independently witnesses each execution.
+@pragma('vm:entry-point')
+@pragma('vm:prefer-inline')
+int hookPlanInline(int value) => hookPlanAlias(value) + 2;
+
+@pragma('vm:never-inline')
+int hookPlanOptimized(int value) => hookPlanInline(value) + 3;
+
+@pragma('vm:never-inline')
 int hookPlanDynamic(dynamic receiver, int value) =>
     receiver.compute(value) as int;
 
@@ -96,32 +114,39 @@ int hookPlanChecked(HookPlanBase<num> receiver, num value) =>
 bool _hookPlanCalls(HookPlanSubject<int> subject, int rounds,
     {bool trace = false}) {
   final control = HookPlanBase<num>();
+  final twin = decoy.HookPlanSubject();
   final tearOff = subject.compute;
   var ok = true;
   for (var round = 0; round < rounds; ++round) {
+    // Sample each edge separately. A missed target and a spurious callback
+    // on the next receiver would otherwise cancel out in the total.
+    bool checkpoint(int count) =>
+        !trace ||
+        round >= 2 ||
+        DartPlantNative.hookPlanProbe(7, round * 8 + count) == 1;
+
     ok = (subject.compute(4) == 19) && ok;
-    if (trace && round == 0) {
-      ok = DartPlantNative.hookPlanProbe(7, 1) == 1 && ok;
-    }
+    ok = checkpoint(1) && ok;
+    ok = (hookPlanDynamic(twin, 5) == 22) && ok;
+    ok = checkpoint(1) && ok;
     ok = (hookPlanDynamic(subject, 5) == 22) && ok;
+    ok = checkpoint(2) && ok;
     ok = (hookPlanDynamic(control, 5) == 1005) && ok;
-    if (trace && round == 0) {
-      ok = DartPlantNative.hookPlanProbe(7, 2) == 1 && ok;
-    }
+    ok = checkpoint(2) && ok;
     ok = (hookPlanChecked(subject, 7) == 28) && ok;
+    ok = checkpoint(3) && ok;
     ok = (hookPlanChecked(control, 7.5) == 1007) && ok;
-    if (trace && round == 0) {
-      ok = DartPlantNative.hookPlanProbe(7, 3) == 1 && ok;
-    }
+    ok = checkpoint(3) && ok;
     ok = (tearOff(6) == 25) && ok;
-    if (trace && round == 0) {
-      ok = DartPlantNative.hookPlanProbe(7, 4) == 1 && ok;
-    }
+    ok = checkpoint(4) && ok;
+    ok = (decoy.hookPlanDirect(round) == round - 52) && ok;
+    ok = checkpoint(4) && ok;
     ok = (subject.compute(-3) == 10) && ok;
-    if (trace && round == 0) {
-      ok = DartPlantNative.hookPlanProbe(7, 8) == 1 && ok;
-    }
-    ok = (hookPlanAlias(round) == round + 53) && ok;
+    ok = (round.isEven
+            ? hookPlanDirect(round) == round + 54
+            : hookPlanOptimized(round) == round + 58) &&
+        ok;
+    ok = checkpoint(8) && ok;
   }
   return ok;
 }
@@ -136,11 +161,20 @@ void _runHookPlanProof() {
   }
   final baseline = checked && _hookPlanCalls(subject, 2);
   final prepare = DartPlantNative.hookPlanProbe(0);
+  final exactLibrary = prepare == 1 && DartPlantNative.hookPlanProbe(11) == 1;
   final rollback = prepare == 1 ? DartPlantNative.hookPlanProbe(1) : 0;
   final afterRollback = _hookPlanCalls(subject, 2);
-  final install = rollback == 1 ? DartPlantNative.hookPlanProbe(2) : 0;
+  final retained = rollback == 1 ? DartPlantNative.hookPlanProbe(8) : 0;
+  final passthrough = retained == 1 &&
+      _hookPlanCalls(subject, 2) &&
+      instrumentedAdd(2, 3) == 115;
+  final retry = retained == 1 ? DartPlantNative.hookPlanProbe(9) : 0;
+  final install = retry == 1 ? DartPlantNative.hookPlanProbe(2) : 0;
+  final entryOnly = install == 1 && DartPlantNative.hookPlanProbe(10) == 1;
   final calls = _hookPlanCalls(subject, 32, trace: true);
   final counts = DartPlantNative.hookPlanProbe(3, 256);
+  final leafCalls = DartPlantNative.hookPlanProbe(12);
+  final inlineEntries = DartPlantNative.hookPlanProbe(13);
   final removePrimary = DartPlantNative.hookPlanProbe(4);
   final observerCalls = _hookPlanCalls(subject, 8);
   final removeObserver = DartPlantNative.hookPlanProbe(5, 320);
@@ -150,9 +184,13 @@ void _runHookPlanProof() {
       'hook_plan',
       baseline &&
           prepare == 1 &&
+          exactLibrary &&
           rollback == 1 &&
           afterRollback &&
+          passthrough &&
+          retry == 1 &&
           install == 1 &&
+          entryOnly &&
           calls &&
           counts == 1 &&
           removePrimary == 1 &&
@@ -163,9 +201,16 @@ void _runHookPlanProof() {
       <String, Object?>{
         'baseline': baseline,
         'prepare': prepare,
+        'library_identity': exactLibrary,
         'rollback': rollback,
         'after_rollback': afterRollback,
+        'inactive_recovery_handle': retained,
+        'rollback_passthrough': passthrough,
+        'rollback_retry': retry,
         'install': install,
+        'entry_only_coverage': entryOnly,
+        'leaf_calls': leafCalls,
+        'inline_entry_calls': inlineEntries,
         'original_results': calls,
         'exact_callback_counts': counts,
         'remove_primary': removePrimary,
@@ -206,11 +251,39 @@ void _fixturePhase(String phase, {bool? ok}) {
 void _ciScenario(String name, bool passed,
     [Map<String, Object?> fields = const {}]) {
   _ciScenarioResults[name] = passed;
+  _scenarioDetails[name] = fields;
   _ciEvent('scenario', <String, Object?>{
     'name': name,
     'state': passed ? 'pass' : 'fail',
     ...fields,
   });
+}
+
+void _finishSuite(Map<String, Object?> fields, {required bool canRun}) {
+  _ciEvent('suite', fields);
+  _fixtureRunEvent('end');
+  _suiteResult.value = (passed: fields['state'] == 'pass', canRun: canRun);
+}
+
+Future<void> _runMethodCounterexamples(String requested) async {
+  final names = requested == 'all' || requested == 'method_all'
+      ? methodCounterexampleLabels.keys
+      : [requested];
+  for (final name in names) {
+    var checks = <String, bool>{};
+    String? error;
+    try {
+      checks = await runMethodCounterexample(name);
+    } catch (caught) {
+      error = caught.toString();
+    }
+    _ciScenario(name,
+        error == null && checks.isNotEmpty && checks.values.every((ok) => ok), {
+      'scope': 'dart_semantics',
+      'checks': checks,
+      if (error != null) 'error': error,
+    });
+  }
 }
 
 void movingGcPressure(SendPort port) {
@@ -1051,7 +1124,22 @@ int verifiedAbiImmediateCatchProbe() {
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  if (const bool.fromEnvironment('DARTPLANT_EXTERNAL_MODULE')) {
+  final explicitTest = Platform.isAndroid
+      ? await _launchChannel.invokeMethod<String>('launchTest')
+      : null;
+  final legacyProbe = Platform.isAndroid
+      ? await _launchChannel.invokeMethod<String>('launchProbe')
+      : null;
+  final requestedTest = explicitTest != null && explicitTest.isNotEmpty
+      ? explicitTest
+      : legacyProbe == 'type_arguments'
+          ? 'generic_gc'
+          : null;
+  if (requestedTest == null) {
+    runApp(const DartPlantFixtureApp());
+    return;
+  }
+  if (_externalModule) {
     _fixtureTraceToken = DateTime.now().microsecondsSinceEpoch.toString();
     _fixtureRunEvent('begin');
     _ciEvent('runtime', {
@@ -1063,7 +1151,7 @@ Future<void> main() async {
           const bool.fromEnvironment('dart.vm.product') ? 'release' : 'profile',
     });
     _bootstrapRetainedGenericClosure = retainedGenericClosure;
-    runApp(const DartPlantFixtureApp());
+    runApp(const DartPlantFixtureApp(test: 'external_module_subset'));
     WidgetsBinding.instance.addPostFrameCallback((_) async {
       final runId = await _launchChannel.invokeMethod<String>('launchRunId');
       _fixtureRunEvent('bind', runId: runId);
@@ -1624,7 +1712,7 @@ Future<void> main() async {
             'rebound_enter': reboundCounts >> 32,
             'rebound_leave': reboundCounts & 0xffffffff,
           });
-      _ciEvent('suite', {
+      _finishSuite({
         'state': _ciScenarioResults['external_module'] == true &&
                 _ciScenarioResults['external_owner_lifecycle'] == true &&
                 _ciScenarioResults['external_null_semantics'] == true &&
@@ -1646,8 +1734,7 @@ Future<void> main() async {
             : 'fail',
         'mode': 'external_module_subset',
         'dobby_parity_complete': false,
-      });
-      _fixtureRunEvent('end');
+      }, canRun: safeToDestroy && loaderDrained == 1 && !finishAfterSuite);
       if (finishAfterSuite && safeToDestroy && loaderDrained == 1) {
         await debugPrintDone;
         await _launchChannel.invokeMethod<bool>('finishOwnedFixture');
@@ -1673,7 +1760,7 @@ Future<void> main() async {
     'DartPlant app retained generic closure bootstrap: ${_bootstrapRetainedGenericClosure != null ? 1 : 0}',
   );
 
-  runApp(const DartPlantFixtureApp());
+  runApp(DartPlantFixtureApp(test: requestedTest));
 
   // Do not stall the UI isolate before runApp while the live-VM sampler is
   // looking for a Dart mutator context. A real Flutter application
@@ -1682,6 +1769,50 @@ Future<void> main() async {
   // event loop.
   WidgetsBinding.instance.addPostFrameCallback((_) async {
     _fixturePhase('first_frame_callback');
+    _fixturePhase('launch_metadata_request_enter');
+    final runId = await _launchChannel.invokeMethod<String>('launchRunId');
+    _fixtureRunEvent('bind', runId: runId);
+    final finishAfterSuite =
+        await _launchChannel.invokeMethod<bool>('launchFinishAfterSuite') ??
+            false;
+    debugPrint('DartPlant app launch probe: $requestedTest');
+    _fixturePhase('launch_metadata_request_return');
+    final methodOnly = requestedTest == 'method_all' ||
+        methodCounterexampleLabels.containsKey(requestedTest);
+    final validRequestedTest = requestedTest == 'all' ||
+        methodOnly ||
+        _ciRuntimeTests.containsKey(requestedTest);
+    _ciEvent('test_begin', <String, Object?>{
+      'name': requestedTest,
+      'state': validRequestedTest ? 'accepted' : 'rejected',
+    });
+    if (!validRequestedTest) {
+      _finishSuite({
+        'state': 'fail',
+        'test': requestedTest,
+        'reason': 'unknown dartplant_test',
+      }, canRun: true);
+      return;
+    }
+    bool wants(String name) => requestedTest == 'all' || requestedTest == name;
+
+    if (methodOnly || requestedTest == 'all') {
+      await _runMethodCounterexamples(requestedTest);
+      if (methodOnly) {
+        _finishSuite({
+          'state':
+              _ciScenarioResults.values.every((ok) => ok) ? 'pass' : 'fail',
+          'test': requestedTest,
+          'scope': 'dart_semantics',
+        }, canRun: !finishAfterSuite);
+        if (finishAfterSuite) {
+          await debugPrintDone;
+          await _launchChannel.invokeMethod<bool>('finishOwnedFixture');
+        }
+        return;
+      }
+    }
+
     // Start native bootstrap only after this FlutterEngine has rendered its
     // first frame. Android may create and discard an earlier root engine in the
     // same process during startup; installing a process-wide AOT patch from
@@ -1695,44 +1826,6 @@ Future<void> main() async {
         ? await DartPlantNative.waitForInitialization()
         : initializeStartStatus;
     _fixturePhase('initialization_result_observed', ok: initializeStatus == 0);
-    var requestedTest = 'all';
-    var finishAfterSuite = false;
-    if (Platform.isAndroid) {
-      _fixturePhase('launch_metadata_request_enter');
-      final explicitTest =
-          await _launchChannel.invokeMethod<String>('launchTest');
-      final legacyProbe =
-          await _launchChannel.invokeMethod<String>('launchProbe');
-      final runId = await _launchChannel.invokeMethod<String>('launchRunId');
-      _fixtureRunEvent('bind', runId: runId);
-      finishAfterSuite =
-          await _launchChannel.invokeMethod<bool>('launchFinishAfterSuite') ??
-              false;
-      if (explicitTest != null && explicitTest.isNotEmpty) {
-        requestedTest = explicitTest;
-      } else if (legacyProbe == 'type_arguments') {
-        requestedTest = 'generic_gc';
-      }
-      debugPrint('DartPlant app launch probe: $requestedTest');
-      _fixturePhase('launch_metadata_request_return');
-    }
-    final validRequestedTest =
-        requestedTest == 'all' || _ciRuntimeTests.contains(requestedTest);
-    _ciEvent('test_begin', <String, Object?>{
-      'name': requestedTest,
-      'state': validRequestedTest ? 'accepted' : 'rejected',
-    });
-    if (!validRequestedTest) {
-      _ciEvent('suite', <String, Object?>{
-        'state': 'fail',
-        'test': requestedTest,
-        'reason': 'unknown dartplant_test',
-      });
-      _fixtureRunEvent('end');
-      return;
-    }
-    bool wants(String name) => requestedTest == 'all' || requestedTest == name;
-
     debugPrint('DartPlant initialize status: $initializeStatus');
     _ciScenario('initialization', initializeStatus == 0, <String, Object?>{
       'status': initializeStatus,
@@ -2177,14 +2270,14 @@ Future<void> main() async {
         _ciCommonScenarios.every((name) => _ciScenarioResults[name] == true);
     final selectedNativeProofPassed = commonNativeProofPassed &&
         (requestedTest == 'all'
-            ? _ciRuntimeTests.every((name) => _ciScenarioResults[name] == true)
+            ? _ciRuntimeTests.keys
+                .every((name) => _ciScenarioResults[name] == true)
             : _ciScenarioResults[requestedTest] == true);
-    _ciEvent('suite', <String, Object?>{
+    _finishSuite({
       'state':
           selectedNativeProofPassed && cleanupStatus == 0 ? 'pass' : 'fail',
       'test': requestedTest,
-    });
-    _fixtureRunEvent('end');
+    }, canRun: safeToFinish && !finishAfterSuite);
     if (finishAfterSuite && safeToFinish) {
       // A test-only ordinary Activity exit, after the run's log was flushed.
       await debugPrintDone;
@@ -2223,7 +2316,8 @@ final class DartPlantFixture {
 }
 
 final class DartPlantFixtureApp extends StatelessWidget {
-  const DartPlantFixtureApp({super.key});
+  const DartPlantFixtureApp({super.key, this.test});
+  final String? test;
 
   @override
   Widget build(BuildContext context) {
@@ -2234,13 +2328,14 @@ final class DartPlantFixtureApp extends StatelessWidget {
         colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xff006c4c)),
         useMaterial3: true,
       ),
-      home: const FixtureScreen(),
+      home: FixtureScreen(test: test),
     );
   }
 }
 
 final class FixtureScreen extends StatefulWidget {
-  const FixtureScreen({super.key});
+  const FixtureScreen({super.key, this.test});
+  final String? test;
 
   @override
   State<FixtureScreen> createState() => _FixtureScreenState();
@@ -2254,21 +2349,24 @@ final class _FixtureScreenState extends State<FixtureScreen> {
   double _doubleLeft = 1.25;
   double _doubleRight = 2.5;
 
-  void _show(String result) => setState(() => _result = result);
+  String? _starting;
 
-  void _runInstrumentedAdd() {
-    DartPlantNative.resetInstrumentedAddProbe();
-    const calls = 5;
-    var value = 0;
-    for (var index = 0; index < calls; ++index) {
-      value = instrumentedAdd(2, 3);
-    }
-    final native = DartPlantNative.instrumentedAddProbe();
-    _show('instrumented:$value calls=$calls native=$native');
+  void _show(String result) {
+    if (mounted) setState(() => _result = result);
   }
 
-  void _runTypeArgumentsButtonProbe() {
-    _show(_runTypeArgumentsProof('ui'));
+  Future<void> _launch(String test) async {
+    if (_starting != null) return;
+    setState(() => _starting = test);
+    try {
+      await _launchChannel.invokeMethod<bool>('runFixture', test);
+    } on Exception catch (error) {
+      if (!mounted) return;
+      setState(() => _starting = null);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('启动失败 · $error')),
+      );
+    }
   }
 
   Future<void> _runObjectProbe() async {
@@ -2290,65 +2388,135 @@ final class _FixtureScreenState extends State<FixtureScreen> {
     _show('object:$second');
   }
 
+  Widget _results(String test, bool passed, bool canRun) {
+    final colors = Theme.of(context).colorScheme;
+    final count = _ciScenarioResults.values.where((ok) => ok).length;
+    final total = _ciScenarioResults.length;
+    return Card(
+      color: passed ? colors.primaryContainer : colors.errorContainer,
+      child: ExpansionTile(
+        leading:
+            Icon(passed ? Icons.check_circle_outline : Icons.error_outline),
+        title: Text("${passed ? '通过' : '失败'} · $test"),
+        subtitle: Text('$count / $total 项检查通过，点击查看详情'),
+        children: [
+          if (!canRun) const ListTile(title: Text('本轮结束后请重新启动应用')),
+          for (final entry in _ciScenarioResults.entries)
+            ListTile(
+              leading: Icon(entry.value ? Icons.check : Icons.close,
+                  color: entry.value ? colors.primary : colors.error),
+              title: Text(entry.key),
+              subtitle: _scenarioDetails[entry.key]!.isEmpty
+                  ? null
+                  : SelectableText(_scenarioDetails[entry.key]!
+                      .entries
+                      .map((field) => field.value is Map<String, bool>
+                          ? (field.value as Map<String, bool>)
+                              .entries
+                              .map((check) => '${check.key} = ${check.value}')
+                              .join('\n')
+                          : '${field.key} = ${field.value}')
+                      .join('\n')),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _values() {
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      SelectableText(_result, key: const ValueKey('fixture-result')),
+      Wrap(spacing: 8, children: [
+        FilledButton.tonal(
+          key: const ValueKey('fixture-int'),
+          onPressed: () {
+            final value = fixture.addInt(_left, _right);
+            _left += 2;
+            _show('int:$value');
+          },
+          child: const Text('int'),
+        ),
+        FilledButton.tonal(
+          key: const ValueKey('fixture-bool'),
+          onPressed: () {
+            final value = fixture.negateBool(_flag);
+            _flag = !_flag;
+            _show('bool:$value');
+          },
+          child: const Text('bool'),
+        ),
+        FilledButton.tonal(
+          key: const ValueKey('fixture-object'),
+          onPressed: _runObjectProbe,
+          child: const Text('Object?'),
+        ),
+        FilledButton.tonal(
+          key: const ValueKey('fixture-double'),
+          onPressed: () {
+            final value = fixture.addDouble(_doubleLeft, _doubleRight);
+            _doubleLeft += 0.25;
+            _doubleRight += 0.5;
+            _show('double:$value');
+          },
+          child: const Text('double'),
+        ),
+      ]),
+    ]);
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(title: const Text('DartPlant AOT Fixture')),
-      body: Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            SelectableText(
-              _result,
-              key: const ValueKey('fixture-result'),
-              style: Theme.of(context).textTheme.headlineSmall,
-            ),
-            const SizedBox(height: 24),
-            FilledButton(
-              key: const ValueKey('fixture-instrumented-add'),
-              onPressed: _runInstrumentedAdd,
-              child: const Text('instrumentedAdd'),
-            ),
-            FilledButton(
-              key: const ValueKey('fixture-type-arguments'),
-              onPressed: _runTypeArgumentsButtonProbe,
-              child: const Text('TypeArguments GC proof'),
-            ),
-            FilledButton(
-              key: const ValueKey('fixture-int'),
-              onPressed: () {
-                final value = fixture.addInt(_left, _right);
-                _left += 2;
-                _show('int:$value');
-              },
-              child: const Text('int'),
-            ),
-            FilledButton(
-              key: const ValueKey('fixture-bool'),
-              onPressed: () {
-                final value = fixture.negateBool(_flag);
-                _flag = !_flag;
-                _show('bool:$value');
-              },
-              child: const Text('bool'),
-            ),
-            FilledButton(
-              key: const ValueKey('fixture-object'),
-              onPressed: _runObjectProbe,
-              child: const Text('Object?'),
-            ),
-            FilledButton(
-              key: const ValueKey('fixture-double'),
-              onPressed: () {
-                final value = fixture.addDouble(_doubleLeft, _doubleRight);
-                _doubleLeft += 0.25;
-                _doubleRight += 0.5;
-                _show('double:$value');
-              },
-              child: const Text('double'),
-            ),
-          ],
+      body: SafeArea(
+        child: ValueListenableBuilder(
+          valueListenable: _suiteResult,
+          builder: (context, result, _) {
+            final running = _starting ?? (result == null ? widget.test : null);
+            final canRun = running == null && (result?.canRun ?? true);
+            return ListView(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+              children: [
+                Text('Flutter $_ciFlutterVersion  ·  Dart $_ciDartVersion',
+                    style: Theme.of(context).textTheme.labelLarge),
+                const SizedBox(height: 12),
+                if (running != null) ...[
+                  Text('运行中 · $running'),
+                  const SizedBox(height: 8),
+                  const LinearProgressIndicator(),
+                ] else if (result != null && widget.test != null)
+                  _results(widget.test!, result.passed, result.canRun),
+                const SizedBox(height: 8),
+                FilledButton.icon(
+                  key: const ValueKey('fixture-all'),
+                  onPressed: canRun ? () => _launch('all') : null,
+                  icon: const Icon(Icons.play_arrow_rounded),
+                  label: const Text(_externalModule ? '运行外部模块测试' : '运行全部场景'),
+                ),
+                if (!_externalModule) ...[
+                  FilledButton.tonal(
+                    key: const ValueKey('fixture-method_all'),
+                    onPressed: canRun ? () => _launch('method_all') : null,
+                    child: const Text('运行全部方法反例 · Dart 语义'),
+                  ),
+                  const SizedBox(height: 16),
+                  if (canRun) _values(),
+                  const Divider(height: 28),
+                  Text('单项测试', style: Theme.of(context).textTheme.titleMedium),
+                  for (final scenario in _ciRuntimeTests.entries)
+                    ListTile(
+                      key: ValueKey('fixture-${scenario.key}'),
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(scenario.value),
+                      subtitle: Text(scenario.key),
+                      trailing: const Icon(Icons.play_circle_outline),
+                      enabled: canRun,
+                      onTap: canRun ? () => _launch(scenario.key) : null,
+                    ),
+                ],
+              ],
+            );
+          },
         ),
       ),
     );

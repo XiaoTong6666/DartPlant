@@ -26,6 +26,7 @@ class MainActivity : FlutterActivity() {
     private var fixtureFinishIssued = false
     private var launchProbe: String? = null
     private var launchTest: String? = null
+    private var nextTest: String? = null
     private class SecondaryOwner(
         val engine: FlutterEngine,
         val channel: MethodChannel,
@@ -36,6 +37,11 @@ class MainActivity : FlutterActivity() {
     private var secondaryIncarnation = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // A manual run needs a fresh isolate (including deferred load state)
+        // and must not inherit the previous command's run id or finish flag.
+        savedInstanceState?.getString(EXTRA_TEST)?.let {
+            intent = Intent(this, MainActivity::class.java).putExtra(EXTRA_TEST, it)
+        }
         val requestedRunId = intent?.getStringExtra(EXTRA_RUN_ID)
         if (requestedRunId != null && RUN_ID_PATTERN.matches(requestedRunId)) {
             fixtureRunId = requestedRunId
@@ -44,6 +50,11 @@ class MainActivity : FlutterActivity() {
         traceLifecycle("activity_create_enter")
         super.onCreate(savedInstanceState)
         traceLifecycle("activity_create_return")
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        nextTest?.let { outState.putString(EXTRA_TEST, it) }
     }
 
     private fun traceLifecycle(event: String) {
@@ -68,6 +79,16 @@ class MainActivity : FlutterActivity() {
                 traceLifecycle("channel_request_after_cleanup_enter")
             }
             when (call.method) {
+                "runFixture" -> {
+                    val test = call.arguments as? String
+                    if (test.isNullOrBlank() || cleanupStarted || nextTest != null) {
+                        result.error("run-unavailable", "Cannot start a new fixture run", null)
+                    } else {
+                        nextTest = test
+                        result.success(true)
+                        recreate()
+                    }
+                }
                 "launchProbe" -> {
                     traceLifecycle("launch_probe_requested")
                     result.success(launchProbe)

@@ -7,8 +7,12 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <cstdio>
+#include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <string>
 #include <vector>
 
 #include "core/internal.h"
@@ -78,6 +82,27 @@ bool Mapped(uintptr_t address, bool expected) {
     const int status = mincore(reinterpret_cast<void*>(address / page_size * page_size),
                                static_cast<size_t>(page_size), &resident);
     return expected ? status == 0 : status == -1 && errno == ENOMEM;
+}
+
+std::optional<unsigned long> PageInode(uintptr_t address) {
+    std::ifstream maps("/proc/self/maps");
+    std::string line;
+    while (std::getline(maps, line)) {
+        unsigned long begin, end, inode;
+        if (std::sscanf(line.c_str(), "%lx-%lx %*s %*s %*s %lu", &begin, &end, &inode) == 3 &&
+            begin <= address && address < end)
+            return inode;
+    }
+    return std::nullopt;
+}
+
+bool FixturePageReleased(uintptr_t address, std::optional<unsigned long> original_inode) {
+    if (Mapped(address, false)) return true;
+    // On translated Android an anonymous mapping can immediately reuse the
+    // APK data page. Require both a backing change and loss of loader ownership.
+    Dl_info info{};
+    return original_inode.value_or(0) != 0 && PageInode(address) == 0 &&
+           dladdr(reinterpret_cast<void*>(address), &info) == 0;
 }
 
 __attribute__((noinline)) int Replacement(int value) { return value + 100; }
@@ -154,9 +179,10 @@ extern "C" __attribute__((visibility("default"))) uint64_t dartplant_fixture_loa
         first = nullptr;
         if (!Mapped(old_address, true) || *data != 73) return;
         receipt |= 16;
+        const auto old_inode = PageInode(old_address);
         if (dlclose(second) != 0) return;
         second = nullptr;
-        if (!Mapped(old_address, false)) return;
+        if (!FixturePageReleased(old_address, old_inode)) return;
         receipt |= 32;
         first = dlopen(kLibrary, RTLD_NOW | RTLD_LOCAL);
         if (first == nullptr) return;
@@ -164,9 +190,10 @@ extern "C" __attribute__((visibility("default"))) uint64_t dartplant_fixture_loa
         new_address = reinterpret_cast<uintptr_t>(data);
         if (!Mapped(new_address, true) || *data != 17) return;
         receipt |= 64;
+        const auto new_inode = PageInode(new_address);
         if (dlclose(first) != 0) return;
         first = nullptr;
-        if (Mapped(new_address, false)) receipt |= 128;
+        if (FixturePageReleased(new_address, new_inode)) receipt |= 128;
     };
     probe();
     if (hook != nullptr && !safe_to_close) {

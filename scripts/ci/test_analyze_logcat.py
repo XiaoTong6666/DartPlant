@@ -9,7 +9,7 @@ from pathlib import Path
 import analyze_logcat
 from capability_registry import mask as capability_mask
 from capability_registry import required_event_capabilities
-from common import COMMON_RUNTIME_SCENARIOS, RUNTIME_SCENARIOS
+from common import COMMON_RUNTIME_SCENARIOS, METHOD_SCENARIOS, RUNTIME_SCENARIOS
 
 
 def _event(**fields: object) -> str:
@@ -109,8 +109,13 @@ def _passing_lines() -> list[str]:
         )
     for name in COMMON_RUNTIME_SCENARIOS + RUNTIME_SCENARIOS:
         fields: dict[str, object] = {}
-        if name == "hook_plan":
+        if name in METHOD_SCENARIOS:
+            fields = {"scope": "dart_semantics", "checks": dict.fromkeys(METHOD_SCENARIOS[name], True)}
+        elif name == "hook_plan":
             fields = dict(baseline=True, prepare=1, rollback=1, after_rollback=True,
+                          library_identity=True, inactive_recovery_handle=1,
+                          rollback_passthrough=True, rollback_retry=1,
+                          entry_only_coverage=True, leaf_calls=32, inline_entry_calls=0,
                           install=1, original_results=True, exact_callback_counts=1,
                           remove_primary=1, observer_results=True, remove_observer=1,
                           restored=True, no_callbacks_after_unhook=1)
@@ -183,6 +188,43 @@ class AnalyzeLogcatTest(unittest.TestCase):
         self.assertEqual(receipt.verified_scenarios, receipt.required_scenarios)
         self.assertEqual(receipt.semantic_function_coverage, "not_established")
 
+    def test_method_suite_has_its_own_evidence_scope(self) -> None:
+        lines = [_passing_lines()[0]] + [
+            _event(event="scenario", name=name, state="pass", scope="dart_semantics",
+                   checks=dict.fromkeys(keys, True)) for name, keys in METHOD_SCENARIOS.items()
+        ] + [_event(event="suite", test="method_all", state="pass", scope="dart_semantics")]
+        report = self._analyze(lines, expected_test="method_all")
+        self.assertTrue(report.passed)
+        self.assertEqual(report.fixture_coverage.verified_scenarios, len(METHOD_SCENARIOS))
+        self.assertFalse(report.fixture_coverage.full_scenario_set_verified)
+        self.assertEqual(report.fixture_coverage.semantic_function_coverage, "not_established")
+        self.assertFalse(self._analyze(lines).passed)
+        self.assertFalse(self._analyze(lines[:-1], expected_test="method_all").passed)
+        for index in range(1, len(lines) - 1):
+            self.assertFalse(self._analyze(lines[:index] + lines[index + 1:], expected_test="method_all").passed)
+
+    def test_method_case_rejects_incomplete_or_mislabeled_evidence(self) -> None:
+        for name, keys in METHOD_SCENARIOS.items():
+            event = dict(event="scenario", name=name, state="pass", scope="dart_semantics",
+                         checks=dict.fromkeys(keys, True))
+            before = [_passing_lines()[0]]
+            after = [_event(event="suite", test=name, state="pass", scope="dart_semantics")]
+            self.assertTrue(self._analyze(before + [_event(**event)] + after, expected_test=name).passed)
+            invalid = []
+            for key in keys:
+                for replacement in (False, 1, None):
+                    bad = copy.deepcopy(event)
+                    if replacement is None:
+                        del bad["checks"][key]
+                    else:
+                        bad["checks"][key] = replacement
+                    invalid.append(bad)
+            invalid += [{**event, "scope": "native_hook"}, {**event, "error": "timeout"},
+                        {**event, "checks": {}}, {**event, "checks": {**event["checks"], "extra": True}}]
+            for bad in invalid:
+                with self.subTest(name=name, evidence=bad):
+                    self.assertFalse(self._analyze(before + [_event(**bad)] + after, expected_test=name).passed)
+            self.assertFalse(self._analyze(before + [_event(**event)] * 2 + after, expected_test=name).passed)
     def test_scenario_pass_label_requires_receipts(self) -> None:
         for name in ("hook_plan", "multi_isolate_group", "loader_lifecycle", "host_teardown"):
             with self.subTest(name=name):
@@ -198,6 +240,21 @@ class AnalyzeLogcatTest(unittest.TestCase):
                 valid = field + (":true" if field == '"original_results"' else ":1")
                 lines = [line.replace(valid, invalid) if '"name":"hook_plan"' in line else line
                          for line in _passing_lines()]
+                self.assertFalse(self._analyze(lines).passed)
+
+    def test_hook_plan_rejects_missing_or_contradictory_counterexamples(self) -> None:
+        for key, invalid in (("library_identity", False), ("inactive_recovery_handle", 0),
+                             ("rollback_passthrough", False), ("rollback_retry", 0),
+                             ("entry_only_coverage", False), ("leaf_calls", 31),
+                             ("inline_entry_calls", 1), ("inline_entry_calls", False)):
+            with self.subTest(key=key, invalid=invalid):
+                lines = _passing_lines()
+                index = next(i for i, line in enumerate(lines) if '"name":"hook_plan"' in line)
+                event = json.loads(lines[index].split("DARTPLANT_CI ", 1)[1])
+                del event[key]
+                lines[index] = _event(**event)
+                self.assertFalse(self._analyze(lines).passed)
+                lines[index] = _event(**event, **{key: invalid})
                 self.assertFalse(self._analyze(lines).passed)
 
     def test_loader_unhook_must_use_original_binding(self) -> None:

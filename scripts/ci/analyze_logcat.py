@@ -15,19 +15,23 @@ try:
     from .capability_registry import mask as capability_mask
     from .capability_registry import required_event_capabilities
     from .common import (
-        COMMON_RUNTIME_SCENARIOS,
+        METHOD_SCENARIOS,
         RUNTIME_SCENARIOS,
         FixtureRunWindow,
         select_fixture_run_window,
+        is_method_test,
+        required_scenarios,
     )
 except ImportError:
     from capability_registry import mask as capability_mask
     from capability_registry import required_event_capabilities
     from common import (
-        COMMON_RUNTIME_SCENARIOS,
+        METHOD_SCENARIOS,
         RUNTIME_SCENARIOS,
         FixtureRunWindow,
         select_fixture_run_window,
+        is_method_test,
+        required_scenarios,
     )
 
 
@@ -108,10 +112,7 @@ class Analysis:
 
     @property
     def fixture_coverage(self) -> FixtureCoverageReceipt:
-        requested = RUNTIME_SCENARIOS if self.test == "all" else (self.test,)
-        required = COMMON_RUNTIME_SCENARIOS + tuple(
-            name for name in requested if name not in COMMON_RUNTIME_SCENARIOS
-        )
+        required = required_scenarios(self.test)
         scenario_names = {f"Scenario {name}" for name in required}
         passed_names = {
             check.name
@@ -122,7 +123,7 @@ class Analysis:
             check.name == "Suite completion" and check.passed for check in self.checks
         )
         scope_verified = (
-            self.test in ("all", *RUNTIME_SCENARIOS)
+            self.test in ("all", "method_all", *RUNTIME_SCENARIOS)
             and self.runtime_tier in ("native", "translated-smoke")
             and self.passed
             and suite_verified
@@ -405,20 +406,29 @@ def _check_scenarios(
 ) -> list[Check]:
     scenarios = _event_group(events, "scenario")
     checks: list[Check] = []
-    requested = RUNTIME_SCENARIOS if expected_test == "all" else (expected_test,)
-    required = COMMON_RUNTIME_SCENARIOS + tuple(
-        name for name in requested if name not in COMMON_RUNTIME_SCENARIOS
-    )
+    required = required_scenarios(expected_test)
     for name in required:
         named = [event for event in scenarios if event.get("name") == name]
         def scenario_receipt(event: dict[str, object]) -> bool:
+            if name in METHOD_SCENARIOS:
+                proof = event.get("checks")
+                return (len(named) == 1 and event.get("scope") == "dart_semantics"
+                        and "error" not in event and isinstance(proof, dict)
+                        and set(proof) == set(METHOD_SCENARIOS[name])
+                        and all(value is True for value in proof.values()))
             if name == "hook_plan":
-                results = ("baseline", "after_rollback", "original_results",
+                results = ("baseline", "library_identity", "after_rollback",
+                           "rollback_passthrough", "entry_only_coverage", "original_results",
                            "observer_results", "restored")
-                probes = ("prepare", "rollback", "install", "exact_callback_counts",
+                probes = ("prepare", "rollback", "inactive_recovery_handle", "rollback_retry",
+                          "install", "exact_callback_counts",
                           "remove_primary", "remove_observer", "no_callbacks_after_unhook")
+                counts = {"leaf_calls": 32, "inline_entry_calls": 0}
                 return all(event.get(key) is True for key in results) and all(
                     type(event.get(key)) is int and event[key] == 1 for key in probes
+                ) and all(
+                    type(event.get(key)) is int and event[key] == value
+                    for key, value in counts.items()
                 )
             if name == "loader_lifecycle":
                 native = _event_group(events, "loader_lifecycle")
@@ -458,6 +468,7 @@ def _check_scenarios(
             "Suite completion",
             any(
                 event.get("state") == "pass" and event.get("test") == expected_test
+                and (not is_method_test(expected_test) or event.get("scope") == "dart_semantics")
                 for event in suites
             ),
             f"events={len(suites)}",
@@ -712,8 +723,9 @@ def analyze(
         ),
         _check_device(metadata, runtime_tier),
         _check_runtime(events, expected_flutter, expected_dart),
-        _check_core_binding(events),
     ]
+    if not is_method_test(expected_test):
+        checks.append(_check_core_binding(events))
     if fixture_run is not None:
         checks.append(
             Check(
@@ -725,7 +737,7 @@ def analyze(
     if metadata.get("host_exit_required") is True:
         checks.append(Check("Fixture host exit", metadata.get("host_exit_observed") is True,
                             "normal Activity/Engine exit observed for the requested run"))
-    if runtime_tier == "translated-smoke":
+    if runtime_tier == "translated-smoke" or is_method_test(expected_test):
         checks.extend(_check_scenarios(events, expected_test))
         crash_hits = _crash_hits(log_text, metadata)
         checks.append(
@@ -875,7 +887,7 @@ def main() -> int:
     parser.add_argument("--metadata", type=Path, required=True)
     parser.add_argument("--flutter", required=True)
     parser.add_argument("--dart", required=True)
-    parser.add_argument("--test", default="all", choices=("all", *RUNTIME_SCENARIOS))
+    parser.add_argument("--test", default="all", choices=("all", "method_all", *RUNTIME_SCENARIOS))
     parser.add_argument(
         "--runtime-tier", default="native", choices=("native", "translated-smoke")
     )

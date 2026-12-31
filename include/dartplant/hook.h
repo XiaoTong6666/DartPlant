@@ -54,6 +54,27 @@ typedef struct DartPlantHookCoverageReceipt {
     DartPlantEntryCoverage inline_coverage;
 } DartPlantHookCoverageReceipt;
 
+// A cooperating producer reports continuation events using opaque, per-run
+// tickets. No invocation, stack address or managed object survives a suspend.
+typedef enum DartPlantContinuationEvent {
+    DARTPLANT_CONTINUATION_SUSPEND,
+    DARTPLANT_CONTINUATION_RESUME,
+    DARTPLANT_CONTINUATION_COMPLETE,
+    DARTPLANT_CONTINUATION_ERROR,
+    DARTPLANT_CONTINUATION_CANCEL,
+} DartPlantContinuationEvent;
+typedef void (*DartPlantContinuationCallback)(uint64_t ticket, DartPlantContinuationEvent event,
+                                              void* user_data);
+// Configure before install. Each traversal of a lazy generator has its own
+// ticket. Serialize begin/report with unhook on the owning mutator. Unhook
+// invalidates all remaining tickets. The callback must not release its handle.
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_plan_observe_continuations(
+    DartPlantHookPlan* plan, DartPlantContinuationCallback callback, void* user_data);
+DARTPLANT_EXPORT DartPlantStatus
+dartplant_hook_handle_begin_continuation(DartPlantHookHandle* handle, uint64_t* out_ticket);
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_handle_report_continuation(
+    DartPlantHookHandle* handle, uint64_t ticket, DartPlantContinuationEvent event);
+
 typedef void (*DartPlantInvocationCallback)(DartPlantInvocation* invocation, void* user_data);
 typedef void (*DartPlantExceptionCallback)(DartPlantInvocation* invocation, void* user_data);
 
@@ -63,6 +84,10 @@ typedef enum DartPlantHookFlags {
     // for a physical shared-Code subscription. Typed ABI interpretation is
     // still suppressed while the logical identity is ambiguous.
     DARTPLANT_HOOK_ALLOW_SHARED_CODE = 1u << 0,
+    // Read-only on_enter for live suspendable Functions. No leave, exception,
+    // VM adapter, skip or call_original. Resume is not a new invocation.
+    // Requires DARTPLANT_HOST_RETAINS_BACKUP and a resident target image.
+    DARTPLANT_HOOK_OBSERVE_ENTRY = 1u << 1,
 } DartPlantHookFlags;
 
 typedef struct DartPlantHookOptions {

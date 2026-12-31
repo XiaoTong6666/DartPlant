@@ -145,6 +145,10 @@ if(DARTPLANT_BUILD_DOBBY_ADAPTER)
     endif()
     add_library(dartplant_adapter_dobby STATIC adapters/dobby/dobby_host.cpp)
     target_compile_features(dartplant_adapter_dobby PUBLIC cxx_std_20)
+    get_target_property(dartplant_dobby_source dobby SOURCE_DIR)
+    if(dartplant_dobby_source STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dobby")
+        target_compile_definitions(dartplant_adapter_dobby PRIVATE DARTPLANT_BUNDLED_DOBBY=1)
+    endif()
     target_compile_options(dartplant_adapter_dobby PRIVATE -Wall -Wextra -Werror)
     target_include_directories(
         dartplant_adapter_dobby
@@ -183,13 +187,16 @@ if(DARTPLANT_BUILD_SHADOWHOOK_ADAPTER)
     target_link_libraries(dartplant_adapter_shadowhook PUBLIC dartplant_core PRIVATE shadowhook)
 endif()
 
-if(ANDROID)
+if(ANDROID OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$"))
     enable_language(ASM)
     target_sources(
         dartplant_core
         PRIVATE
         src/interceptor/arm64_bridge.S
     )
+endif()
+
+if(ANDROID)
     if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
         message(FATAL_ERROR "DartPlant currently supports Android arm64-v8a only")
     endif()
@@ -436,6 +443,10 @@ if(DARTPLANT_BUILD_TESTS AND NOT ANDROID)
     target_compile_features(dartplant_aot_abi_analyzer_cli PRIVATE cxx_std_20)
     target_compile_options(dartplant_aot_abi_analyzer_cli PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(dartplant_aot_abi_analyzer_cli PRIVATE dartplant_aot_abi_analyzer)
+
+    add_library(dartplant_jit_fixture SHARED tests/fixtures/jit_plan_bridge.cpp)
+    target_include_directories(dartplant_jit_fixture PRIVATE src)
+    target_link_libraries(dartplant_jit_fixture PRIVATE dartplant_core)
 
     add_library(dartplant_fixture SHARED tests/fixtures/hook_fixture.cc)
     target_compile_features(dartplant_fixture PRIVATE cxx_std_20)

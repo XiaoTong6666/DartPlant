@@ -307,6 +307,7 @@ struct DartFunctionHandle {
     // making the movable FunctionPtr/CodePtr themselves durable identities.
     bool live_observation_receipt = false;
     bool closure_call_entry_only = false;
+    bool is_suspendable = false;
     uint32_t thread_jump_to_frame_entry_point_offset = 0;
     std::shared_ptr<DartEntryTarget> code_target;
 

@@ -233,7 +233,10 @@ typedef struct DartPlantLiveVmFunctionInfo {
     // Functions therefore expose only the default entry as closure-call-safe.
     uint8_t entry_kind_mask;
     uint8_t closure_call_entry_only;
-    uint8_t reserved_entry_flags[6];
+    // Function::IsSuspendableFunction(). A suspend stub may return to the
+    // caller without passing through this Code object's return sites.
+    uint8_t is_suspendable;
+    uint8_t reserved_entry_flags[5];
 
     // V3 append-only runtime-image namespace. Zero means the caller used a
     // legacy single-image enumeration path. A non-zero id names the exact

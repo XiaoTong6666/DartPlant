@@ -580,6 +580,21 @@ TEST_CASE(SimpleInitValidatesReconfigurationAndShutdownClearsOnlyCurrentHost) {
     conflicting_host.host_api = &second_api;
     EXPECT_EQ(DARTPLANT_PROFILE_MISMATCH, dartplant_init(&conflicting_host));
 
+    auto changed_api = first_api;
+    conflicting_host.host_api = &changed_api;
+    changed_api.flags = DARTPLANT_HOST_RETAINS_BACKUP;
+    EXPECT_EQ(DARTPLANT_PROFILE_MISMATCH, dartplant_init(&conflicting_host));
+    // An older host exposes the publication callback but no lifetime guarantee.
+    changed_api.struct_size = offsetof(DartPlantHostApi, flags);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_init(&conflicting_host));
+    changed_api.hook_with_publication = [](void*, void*, void*,
+                                           DartPlantHostHookTransaction*) -> int {
+        return DARTPLANT_HOST_HOOK_FAILED_NEVER_PUBLISHED;
+    };
+    EXPECT_EQ(DARTPLANT_PROFILE_MISMATCH, dartplant_init(&conflicting_host));
+    changed_api.struct_size = DARTPLANT_HOST_API_LEGACY_SIZE;
+    EXPECT_EQ(DARTPLANT_OK, dartplant_init(&conflicting_host));
+
     DartPlantCompilerAbiEvidence evidence{};
     evidence.struct_size = sizeof(evidence);
     evidence.snapshot_hash = "init-compatible-artifact";

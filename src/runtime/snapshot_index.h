@@ -71,6 +71,7 @@ struct SnapshotFunction {
     DartPlantCodeIdentityProof code_identity_proof = DARTPLANT_CODE_IDENTITY_UNKNOWN;
     uint32_t function_kind = 0;
     bool closure_call_entry_only = false;
+    bool is_suspendable = false;
     bool owner_is_toplevel_class = false;
     bool code_owner_matches_function = false;
     bool live = false;

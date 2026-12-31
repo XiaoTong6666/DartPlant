@@ -881,8 +881,9 @@ DartPlantStatus dartplant_invocation_set_fp_register(DartPlantInvocation* invoca
         dartplant::SetLastError("FP register write arguments are invalid");
         return DARTPLANT_INVALID_ARGUMENT;
     }
-    if (invocation->phase == DARTPLANT_INVOCATION_EXCEPTION) {
-        dartplant::SetLastError("raw registers cannot be changed during exception callbacks");
+    if (invocation->phase == DARTPLANT_INVOCATION_EXCEPTION ||
+        invocation->phase == DARTPLANT_INVOCATION_OBSERVE_ENTRY) {
+        dartplant::SetLastError("raw registers cannot be changed during read-only callbacks");
         return DARTPLANT_INVALID_INVOCATION_PHASE;
     }
     std::memcpy(invocation->context->v[register_index], &value, sizeof(value));
@@ -895,8 +896,9 @@ DartPlantStatus dartplant_invocation_set_gp_register(DartPlantInvocation* invoca
         dartplant::SetLastError("GP register write arguments are invalid");
         return DARTPLANT_INVALID_ARGUMENT;
     }
-    if (invocation->phase == DARTPLANT_INVOCATION_EXCEPTION) {
-        dartplant::SetLastError("raw registers cannot be changed during exception callbacks");
+    if (invocation->phase == DARTPLANT_INVOCATION_EXCEPTION ||
+        invocation->phase == DARTPLANT_INVOCATION_OBSERVE_ENTRY) {
+        dartplant::SetLastError("raw registers cannot be changed during read-only callbacks");
         return DARTPLANT_INVALID_INVOCATION_PHASE;
     }
     invocation->context->x[register_index] = value;
@@ -1364,6 +1366,11 @@ DartPlantStatus dartplant_invocation_get_result(const DartPlantInvocation* invoc
 
 DartPlantStatus dartplant_invocation_set_result(DartPlantInvocation* invocation,
                                                 const DartPlantValue* value) {
+    if (invocation && invocation->phase != DARTPLANT_INVOCATION_ENTER &&
+        invocation->phase != DARTPLANT_INVOCATION_LEAVE) {
+        dartplant::SetLastError("result cannot be changed in this phase");
+        return DARTPLANT_INVALID_INVOCATION_PHASE;
+    }
     if (!ResultAccessEnabled(invocation) || invocation->context == nullptr || value == nullptr) {
         dartplant::SetLastError("result encoding is not enabled by the profile");
         return DARTPLANT_UNSUPPORTED_ABI;
@@ -1387,9 +1394,6 @@ DartPlantStatus dartplant_invocation_set_result(DartPlantInvocation* invocation,
     if (invocation->phase == DARTPLANT_INVOCATION_ENTER) {
         invocation->skip_original = true;
         invocation->call_original = false;
-    } else if (invocation->phase != DARTPLANT_INVOCATION_LEAVE) {
-        dartplant::SetLastError("result cannot be changed in this phase");
-        return DARTPLANT_INVALID_INVOCATION_PHASE;
     }
     return DARTPLANT_OK;
 }

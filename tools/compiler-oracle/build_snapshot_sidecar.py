@@ -382,6 +382,75 @@ def _extract_machine_code(
     return matches[0]
 
 
+def _compiler_call_evidence(
+    log: str, machine: MachineCodeEvidence, payload_va: int, structural: dict[str, object]
+) -> dict[str, object]:
+    """Offline diagnostics only. Printed names are not runtime owner proofs."""
+    name = re.escape(machine.printed_name)
+
+    def section(pattern: str) -> str | None:
+        blocks = re.findall(pattern, log, re.MULTILINE | re.DOTALL)
+        return blocks[0] if len(blocks) == 1 else None
+
+    positions = section(rf"^Source positions for function '{name}' \{{\n(.*?)^\}}")
+    ranges = []
+    previous_end = 0
+    for line in (positions or "").splitlines():
+        span = re.fullmatch(r"([0-9a-fA-F]+)-([0-9a-fA-F]+): (.*)", line)
+        if not span:
+            positions = None
+            break
+        start = int(span[1], 16) - machine.start_address
+        end = int(span[2], 16) + 1 - machine.start_address
+        frames = re.findall(r"Function '([^']+)':", span[3])
+        if not (previous_end <= start < end <= len(machine.code)) or not frames or start % 4 or end % 4:
+            positions = None
+            break
+        previous_end = end
+        if len(frames) > 1:
+            ranges.append({"start": start, "end_exclusive": end, "frames": frames})
+
+    # The VM prints the return PC. Match it to an independently decoded
+    # call in the final ELF, within this exact caller's Code payload.
+    targets = section(
+        rf"^Entry points for function '{name}' \{{\n[^}}]*^\}}\n"
+        r"Static call target functions \{\n(.*?)^\}"
+    )
+    calls = []
+    for pc, target in re.findall(
+        r"^ +0x([0-9a-fA-F]+): (.+?), \(pc-relative-call\)$", targets or "", re.MULTILINE
+    ):
+        offset = int(pc, 16) - machine.start_address - 4
+        if target.startswith("[Stub]"):
+            continue
+        edges = [
+            edge for edge in structural.get("direct_calls", [])
+            if edge["site"] == payload_va + offset
+        ]
+        if (offset % 4 or not 0 <= offset < len(machine.code) or len(edges) != 1
+                or any(call["offset"] == offset for call in calls)):
+            targets = None
+            break
+        calls.append({"offset": offset, "printed_target": target, "target_va": edges[0]["target"]})
+
+    # A CFG selector alone cannot identify the receiver or the chosen callee.
+    cfg = section(rf"^After AllocateRegisters\n==== {name} \(\w+Function\)\n(.*?)^\*\*\* END CFG")
+    selectors = re.findall(
+        r"<- (DispatchTableCall|InstanceCall)(?::\d+)?\( (?:cid=v\d+ )?([^\s,<]+)<", cfg or ""
+    )
+    return {
+        "scope": "compiler_only",
+        "direct_calls": calls if targets is not None else None,
+        "dispatch_selectors": [{"kind": kind, "selector": selector} for kind, selector in selectors]
+        if cfg is not None else None,
+        "indirect_call_offsets": [
+            site - payload_va for site in structural.get("indirect_call_sites", [])
+            if payload_va <= site < payload_va + len(machine.code)
+        ],
+        "inline_ranges": ranges if positions else None,
+    }
+
+
 def _extract_entry_points(log: str, printed_name: str) -> dict[str, int]:
     collecting = False
     entries: dict[str, int] = {}
@@ -1280,6 +1349,8 @@ def main() -> int:
     else:
         _write_header(args.output_header, record, args.symbol_prefix)
     if args.output_json is not None:
+        if structural is not None:
+            record["compiler_calls"] = _compiler_call_evidence(log, machine, payload_va, structural)
         args.output_json.parent.mkdir(parents=True, exist_ok=True)
         args.output_json.write_text(json.dumps(record, indent=2) + "\n")
     print(

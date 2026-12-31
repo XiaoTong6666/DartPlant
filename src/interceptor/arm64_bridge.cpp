@@ -195,15 +195,16 @@ bool NearSpanFits(uintptr_t start, size_t span, uintptr_t target, uintptr_t reac
 void* ReserveNearStubPages(uintptr_t target_page, uintptr_t target, uintptr_t reach,
                            size_t page_size, uint32_t page_count) {
     const size_t span = page_size * page_count;
-    uint32_t hint_failed = 0;
-    uint32_t hint_out_of_reach = 0;
-    uintptr_t last_hint_mapping = 0;
-    uint32_t fixed_failed = 0;
-    uint32_t fixed_exists = 0;
-    uint32_t fixed_invalid = 0;
-    uint32_t fixed_nomem = 0;
-    uint32_t fixed_other = 0;
-    int last_fixed_errno = 0;
+    // Diagnostic counters are logged only on Android.
+    [[maybe_unused]] uint32_t hint_failed = 0;
+    [[maybe_unused]] uint32_t hint_out_of_reach = 0;
+    [[maybe_unused]] uintptr_t last_hint_mapping = 0;
+    [[maybe_unused]] uint32_t fixed_failed = 0;
+    [[maybe_unused]] uint32_t fixed_exists = 0;
+    [[maybe_unused]] uint32_t fixed_invalid = 0;
+    [[maybe_unused]] uint32_t fixed_nomem = 0;
+    [[maybe_unused]] uint32_t fixed_other = 0;
+    [[maybe_unused]] int last_fixed_errno = 0;
     const auto accept = [&](void* mapped) -> void* {
         if (mapped == MAP_FAILED) return nullptr;
         if (NearSpanFits(reinterpret_cast<uintptr_t>(mapped), span, target, reach)) return mapped;

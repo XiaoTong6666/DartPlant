@@ -132,12 +132,23 @@ static_assert(offsetof(HostPublicationGate, callback_entry) == 8);
 static_assert(offsetof(HostPublicationGate, backup) == 16);
 static_assert(offsetof(HostPublicationGate, target) == 24);
 
+inline DartPlantHostHookWithPublicationCallback HostPublicationHook(const DartPlantHostApi& api) {
+    return api.struct_size >= offsetof(DartPlantHostApi, flags) ? api.hook_with_publication
+                                                                : nullptr;
+}
+
+inline bool HostRetainsBackup(const DartPlantHostApi& api) {
+    return api.struct_size >= offsetof(DartPlantHostApi, flags) + sizeof(api.flags) &&
+           (api.flags & DARTPLANT_HOST_RETAINS_BACKUP) != 0;
+}
+
 struct HostApiBinding {
     void* user_data = nullptr;
     DartPlantHostHookCallback hook = nullptr;
     DartPlantHostUnhookCallback unhook = nullptr;
     DartPlantHostHookWithPublicationCallback hook_with_publication = nullptr;
     HostPublicationPolicy publication_policy = HostPublicationPolicy::kConservative;
+    bool retains_backup = false;
 };
 
 struct PublishedHostHook {
@@ -180,7 +191,10 @@ enum class HookRecordState {
     kRetired,
 };
 
+struct BoundCallSite;
 struct DartPlantListenerRecord {
+    // Set before release-publication of the plan admission bit.
+    uintptr_t required_return_pc = 0;
     uint64_t id = 0;
     int32_t priority = 0;
     uint64_t registration_order = 0;
@@ -257,17 +271,15 @@ DartPlantStatus InstallHook(const std::shared_ptr<DartEntryTarget>& code_target,
                             void** backup, DartPlantHook** out_hook);
 DartPlantStatus InstallHook(uintptr_t target, void* replacement, void** backup,
                             DartPlantHook** out_hook);
-DartPlantStatus InstallCallbackHook(const DartPlantMethod* method,
-                                    const DartPlantRuntimeProfile& profile,
-                                    const DartPlantHookOptions& options, int32_t priority,
-                                    DartPlantHook** out_hook, DartPlantListener** out_listener,
-                                    uint64_t validated_null_value = 0,
-                                    std::shared_ptr<std::atomic_uint64_t> runtime_generation = {},
-                                    uint64_t expected_runtime_generation = 0,
-                                    uint64_t validated_bool_true_value = 0,
-                                    uint64_t validated_bool_false_value = 0,
-                                    std::shared_ptr<const abi::DartCallLayout> call_layout = {},
-                                    std::shared_ptr<std::atomic_bool> admission = {});
+DartPlantStatus InstallCallbackHook(
+    const DartPlantMethod* method, const DartPlantRuntimeProfile& profile,
+    const DartPlantHookOptions& options, int32_t priority, DartPlantHook** out_hook,
+    DartPlantListener** out_listener, uint64_t validated_null_value = 0,
+    std::shared_ptr<std::atomic_uint64_t> runtime_generation = {},
+    uint64_t expected_runtime_generation = 0, uint64_t validated_bool_true_value = 0,
+    uint64_t validated_bool_false_value = 0,
+    std::shared_ptr<const abi::DartCallLayout> call_layout = {},
+    std::shared_ptr<std::atomic_bool> admission = {}, const HostApiBinding* plan_binding = nullptr);
 DartPlantStatus AddCallbackListener(
     DartPlantHook* hook, const DartPlantMethod* requested_method,
     const DartPlantHookOptions& options, int32_t priority, DartPlantListener** out_listener,
@@ -304,6 +316,15 @@ void ReleaseHook(DartPlantHook* hook);
 void InvocationExited(DartPlantHook* hook);
 
 bool HostBindingSupportsPublishedHooks(const HostApiBinding* binding);
+DartPlantStatus CheckPlanTarget(uintptr_t target, const HostApiBinding* binding, bool* existing);
+// Run every non-mutating VM/ABI check required by InstallCallbackHook. HookPlan
+// uses this while preparing all targets so a later target cannot fail after an
+// earlier executable patch has already been published.
+DartPlantStatus ValidateCallbackHookPreparation(const DartPlantMethod* method,
+                                                const DartPlantRuntimeProfile& profile,
+                                                const DartPlantHookOptions& options,
+                                                std::shared_ptr<const abi::DartCallLayout>& layout);
+bool ArmCallbackHook(DartPlantHook* hook);
 DartPlantStatus PreparePublishedHostHook(PublishedHostHook* published,
                                          const HostApiBinding* binding, uintptr_t target,
                                          void* callback_entry, bool track_generated_entrants,
@@ -414,6 +435,11 @@ struct DartPlantListener {
 };
 
 struct DartPlantHookHandle {
+    std::shared_ptr<const dartplant::BoundCallSite> site;
+    DartPlantContinuationCallback continuation = nullptr;
+    void* continuation_data = nullptr;
+    std::unordered_map<uint64_t, bool> suspended;
+    std::atomic_uint32_t continuation_callbacks{0};
     std::vector<DartPlantListener*> listeners;
     std::vector<uint32_t> entry_masks;
     std::shared_ptr<std::atomic_bool> admission;

@@ -7,11 +7,26 @@
 #include <array>
 
 #include "core/internal.h"
+#include "dartplant/runtime.h"
+
+namespace dartplant {
+struct BoundCallSite {
+    DartPlantCallSiteKind kind;
+    DartRuntimeOwnerIdentity owner;
+    uintptr_t start;
+    uint32_t size;
+    std::string fingerprint;
+    uintptr_t return_pc;
+};
+}  // namespace dartplant
 
 struct DartPlantHookPlan {
     std::shared_ptr<DartPlantMethod> method;
     std::array<std::shared_ptr<DartPlantMethod>, DARTPLANT_ENTRY_KIND_COUNT> entries;
     DartPlantHookCoverageReceipt coverage{};
+    std::shared_ptr<const dartplant::BoundCallSite> site;
+    DartPlantContinuationCallback continuation = nullptr;
+    void* continuation_data = nullptr;
 };
 
 #endif  // DARTPLANT_INTERCEPTOR_HOOK_PLAN_H_

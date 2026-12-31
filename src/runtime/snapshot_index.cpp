@@ -197,6 +197,7 @@ bool AppendLiveSnapshotFunctionRecord(const DartPlantLiveVmFunctionInfo& functio
             .entry_alias_count = function.entry_alias_counts[raw_kind],
             .function_kind = function.function_kind,
             .closure_call_entry_only = function.closure_call_entry_only != 0,
+            .is_suspendable = function.is_suspendable != 0,
             .owner_is_toplevel_class = function.owner_is_toplevel_class != 0,
             .code_owner_matches_function = function.code_owner_matches_function != 0,
             .live = true,

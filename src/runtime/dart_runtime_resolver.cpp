@@ -720,6 +720,7 @@ DartPlantStatus ResolveLiveIndexedRuntimeMethod(
     function->runtime_profile_version = profile == nullptr ? 0 : profile->live_vm.profile_version;
     function->live_observation_receipt = true;
     function->closure_call_entry_only = record->closure_call_entry_only;
+    function->is_suspendable = record->is_suspendable;
     function->thread_jump_to_frame_entry_point_offset =
         profile == nullptr ? 0 : profile->thread_jump_to_frame_entry_point_offset;
     function->code_target = code_target;

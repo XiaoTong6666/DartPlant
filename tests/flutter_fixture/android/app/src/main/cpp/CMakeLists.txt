@@ -52,6 +52,10 @@ add_library(
 )
 
 target_compile_features(dartplant_fixture_bridge PRIVATE cxx_std_20)
+get_target_property(dartplant_dobby_source dobby SOURCE_DIR)
+if(dartplant_dobby_source STREQUAL "${DARTPLANT_ROOT}/third_party/dobby")
+    target_compile_definitions(dartplant_fixture_bridge PRIVATE DARTPLANT_BUNDLED_DOBBY=1)
+endif()
 target_compile_options(
     dartplant_fixture_bridge
     PRIVATE

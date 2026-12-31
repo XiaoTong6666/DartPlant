@@ -11,6 +11,8 @@ from build_snapshot_sidecar import (
     AbiEvidence,
     ElfIdentity,
     LoadSegment,
+    MachineCodeEvidence,
+    _compiler_call_evidence,
     _derive_closure_abi_from_cfg,
     _extract_abi,
     _extract_entry_points,
@@ -95,6 +97,45 @@ class ProfileBuilder:
 
 
 class MachineCodeCrossCheckTests(unittest.TestCase):
+    def test_call_evidence_requires_the_exact_caller_and_final_elf(self) -> None:
+        machine = MachineCodeEvidence(bytes(16), 0x1000, "fixture_::_caller", "RegularFunction")
+        log = """After AllocateRegisters
+==== fixture_::_caller (RegularFunction)
+  8: v4 <- DispatchTableCall( cid=v6 Base.compute<0>, v2, v3)
+ 10: v5 <- InstanceCall:10( dyn:run<0>, v2)
+*** END CFG
+Source positions for function 'fixture_::_caller' {
+1004-100b: Function 'caller': static.@4Function 'inner': static.@3
+}
+Entry points for function 'fixture_::_caller' {
+}
+Static call target functions {
+  0x100c: fixture_::_leaf, (pc-relative-call)
+}
+"""
+        structural = {
+            "direct_calls": [{"site": 0x4008, "target": 0x8000}],
+            "indirect_call_sites": [0x4000, 0x4004],
+        }
+        def report(text: str) -> dict[str, object]:
+            return _compiler_call_evidence(text, machine, 0x4000, structural)
+
+        evidence = report(log.replace("fixture", "decoy") + log)
+        self.assertEqual("compiler_only", evidence["scope"])
+        self.assertEqual([{"offset": 8, "printed_target": "fixture_::_leaf", "target_va": 0x8000}],
+                         evidence["direct_calls"])
+        self.assertEqual([0, 4], evidence["indirect_call_offsets"])
+        self.assertEqual([{"kind": "DispatchTableCall", "selector": "Base.compute"},
+                          {"kind": "InstanceCall", "selector": "dyn:run"}],
+                         evidence["dispatch_selectors"])
+        self.assertEqual([{"start": 4, "end_exclusive": 12, "frames": ["caller", "inner"]}],
+                         evidence["inline_ranges"])
+        self.assertIsNone(report(log.replace("0x100c", "0x1008"))["direct_calls"])
+        self.assertIsNone(report(log.replace("100b", "1013"))["inline_ranges"])
+        for key in ("inline_ranges", "direct_calls", "dispatch_selectors"):
+            self.assertIsNone(report(log + log)[key])
+            self.assertIsNone(report("")[key])
+
     def test_compiler_entry_family_preserves_aliasing_and_function_kind(self) -> None:
         log = """Code for optimized function 'package:fixture/main.dart_::_target' (RegularFunction) {
 0x1000    d503201f               nop

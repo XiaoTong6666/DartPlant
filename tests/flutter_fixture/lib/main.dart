@@ -31,7 +31,7 @@ const _ciTargetAbi = String.fromEnvironment(
 const _externalModule = bool.fromEnvironment('DARTPLANT_EXTERNAL_MODULE');
 const _ciRuntimeTests = <String, String>{
   ...methodCounterexampleLabels,
-  'hook_plan': 'HookPlan 反例 · 同名、派发、内联与回滚',
+  'hook_plan': 'HookPlan · 方法、异步边界、FFI、派发与回滚',
   'normal': 'instrumentedAdd · ABI 与共享代码',
   'arguments_descriptor': '参数描述符',
   'closure': '闭包接收者',
@@ -151,7 +151,187 @@ bool _hookPlanCalls(HookPlanSubject<int> subject, int rounds,
   return ok;
 }
 
-void _runHookPlanProof() {
+@pragma('vm:never-inline')
+bool _positiveCalls(HookPlanSubject<int> subject, {required bool hooked}) {
+  var order = 0;
+  int mark(int step, int value) {
+    order = order * 10 + step;
+    return value;
+  }
+
+  late final left = mark(1, 5);
+  final values = <int?>[null, 12];
+  final number = verifiedAbiInt64(
+    values.first ?? left,
+    mark(2, values.last ?? mark(9, 0)),
+  );
+  final generic = invokeRetainedGenericClosure<int>(
+    _bootstrapRetainedGenericClosure ?? retainedGenericClosure,
+    left + 2,
+  );
+  const first = FixtureObject(1);
+  const second = FixtureObject(2);
+  final pair = verifiedAbiPair(first, second);
+  final caught = verifiedAbiImmediateCatchProbe();
+  final normal = verifiedAbiThrowingStack(1, 2, 3, 4, 5, 6, 7, 8);
+  final recursive = subject.compute(-2);
+  debugPrint('HookPlan hooked=$hooked order=$order int64=$number '
+      'generic=$generic pair=$pair catch=$caught normal=$normal recursive=$recursive');
+  return order == 12 &&
+      number == (hooked ? 70000000112 : 50000000012) &&
+      generic.single == 7 &&
+      identical(pair.$1, hooked ? second : first) &&
+      identical(pair.$2, hooked ? first : second) &&
+      caught == 2 &&
+      normal == 108.0 &&
+      recursive == 9;
+}
+
+@pragma('vm:entry-point')
+class HookPlanMember {
+  @pragma('vm:entry-point')
+  @pragma('vm:never-inline')
+  HookPlanMember.seed(int seed) : _value = seed * 3 + 1;
+  int _value;
+
+  @pragma('vm:entry-point')
+  @pragma('vm:never-inline')
+  int get amount => _value + 5;
+
+  @pragma('vm:entry-point')
+  @pragma('vm:never-inline')
+  set amount(int next) => _value = next * 2;
+
+  @pragma('vm:entry-point')
+  @pragma('vm:never-inline')
+  int operator +(int delta) => _value + delta * 7;
+}
+
+@pragma('vm:entry-point')
+@pragma('vm:never-inline')
+// Keep this entry distinct from instrumentedAdd under AOT code deduplication.
+int hookPlanValue(int seed, int delta) => seed + delta * 17 - 51;
+
+// The VM entry observer hands the fixture a numeric ticket. Only this
+// ticket crosses await/yield, never a native invocation or a Dart object.
+enum _Phase { suspend, resume, complete, error, cancel }
+
+void _phase(int ticket, _Phase phase) {
+  if (ticket != 0 &&
+      DartPlantNative.hookPlanProbe(31 + phase.index, ticket) != 1) {
+    throw StateError('HookPlan rejected $phase');
+  }
+}
+
+@pragma('vm:entry-point')
+@pragma('vm:never-inline')
+Future<int> hookPlanAsync(int seed) async {
+  final ticket = DartPlantNative.hookPlanProbe(28);
+  _phase(ticket, _Phase.suspend);
+  try {
+    await Future<void>.value();
+    _phase(ticket, _Phase.resume);
+    if (seed < 0) throw ArgumentError.value(seed);
+    final result = hookPlanValue(seed, 13);
+    _phase(ticket, _Phase.complete);
+    return result;
+  } catch (_) {
+    _phase(ticket, _Phase.error);
+    rethrow;
+  }
+}
+
+@pragma('vm:entry-point')
+@pragma('vm:never-inline')
+Iterable<int> hookPlanSyncStar(int seed) sync* {
+  // A new execution begins on each traversal of the same Iterable.
+  final ticket = DartPlantNative.hookPlanProbe(29);
+  _phase(ticket, _Phase.suspend);
+  yield seed;
+  _phase(ticket, _Phase.resume);
+  final next = hookPlanValue(seed, 2);
+  _phase(ticket, _Phase.suspend);
+  yield next;
+  _phase(ticket, _Phase.resume);
+  _phase(ticket, _Phase.complete);
+}
+
+@pragma('vm:entry-point')
+@pragma('vm:never-inline')
+Stream<int> hookPlanAsyncStar(int seed) async* {
+  final ticket = DartPlantNative.hookPlanProbe(30);
+  var completed = false;
+  try {
+    _phase(ticket, _Phase.suspend);
+    yield seed;
+    _phase(ticket, _Phase.resume);
+    _phase(ticket, _Phase.suspend);
+    await Future<void>.value();
+    _phase(ticket, _Phase.resume);
+    final next = hookPlanValue(seed, 5);
+    _phase(ticket, _Phase.suspend);
+    yield next;
+    _phase(ticket, _Phase.resume);
+    completed = true;
+  } finally {
+    _phase(ticket, completed ? _Phase.complete : _Phase.cancel);
+  }
+}
+
+@pragma('vm:entry-point')
+@pragma('vm:never-inline')
+int hookPlanFfi(int seed) => seed * 11 + 1;
+
+Future<bool> _memberCalls({bool trace = false}) async {
+  // Observe the method once on entry. Resumption and repeated iteration
+  // must only affect the counts of the synchronous work inside the body.
+  bool checkpoint(int n) => !trace || DartPlantNative.hookPlanProbe(19, n) == 1;
+  final member = HookPlanMember.seed(4);
+  var ok = checkpoint(1);
+  final initial = member.amount;
+  ok = checkpoint(2) && initial == 18 && ok;
+  member.amount = 9;
+  ok = checkpoint(3) && ok;
+  final sum = member + 2;
+  ok = checkpoint(4) && sum == 32 && ok;
+  final pending = hookPlanAsync(sum);
+  try {
+    await hookPlanAsync(-1);
+    return false;
+  } on ArgumentError catch (error) {
+    ok = error.invalidValue == -1 && ok;
+  }
+  final result = await pending;
+  ok = checkpoint(5) && result == 202 && ok;
+  final values = hookPlanSyncStar(result);
+  ok = values.join(',') == '202,185' &&
+      values.last == 185 &&
+      checkpoint(6) &&
+      ok;
+  final stream = await hookPlanAsyncStar(result).toList();
+  ok = await hookPlanAsyncStar(result).first == result && ok;
+  ok = stream.join(',') == '202,236' && checkpoint(7) && ok;
+  final callback = Pointer.fromFunction<Int64 Function(Int64)>(hookPlanFfi, -1);
+  final ffi = callback.asFunction<int Function(int)>()(4);
+  return checkpoint(8) && ffi == 45 && ok;
+}
+
+bool _entryPairCalls({bool trace = false}) {
+  final receiver = EntryPair<int>(7);
+  bool checkpoint(int n) => !trace || DartPlantNative.hookPlanProbe(24, n) == 1;
+  for (var i = 0; i < 16; i++) {
+    if (callWide(receiver, i) != i * 37 + 7 || !checkpoint(2 * i + 1)) {
+      return false;
+    }
+    if (receiver.callSelf(i + 1) != (i + 1) * 37 + 7 ||
+        !checkpoint(2 * i + 2)) {
+      return false;
+    }
+  }
+  return receiver.calls == 32;
+}
+
+Future<void> _runHookPlanProof() async {
   final subject = HookPlanSubject<int>(7);
   var checked = false;
   try {
@@ -175,11 +355,65 @@ void _runHookPlanProof() {
   final counts = DartPlantNative.hookPlanProbe(3, 256);
   final leafCalls = DartPlantNative.hookPlanProbe(12);
   final inlineEntries = DartPlantNative.hookPlanProbe(13);
+  final siteCounts = <String, int>{
+    'direct_calls': DartPlantNative.hookPlanProbe(36),
+    'inline_leaf_calls': DartPlantNative.hookPlanProbe(37),
+    'table_dispatch': DartPlantNative.hookPlanProbe(38),
+    'dynamic_dispatch': DartPlantNative.hookPlanProbe(39),
+  };
   final removePrimary = DartPlantNative.hookPlanProbe(4);
   final observerCalls = _hookPlanCalls(subject, 8);
   final removeObserver = DartPlantNative.hookPlanProbe(5, 320);
   final restored = _hookPlanCalls(subject, 8);
   final finalCounts = DartPlantNative.hookPlanProbe(6, 320);
+  final positiveWarmup = _positiveCalls(subject, hooked: false);
+  final positivePrepare =
+      positiveWarmup ? DartPlantNative.hookPlanProbe(14) : 0;
+  var positiveResults = false;
+  var positiveCallbacks = 0;
+  var positiveUnhook = 0;
+  if (positivePrepare == 1) {
+    try {
+      positiveResults = _positiveCalls(subject, hooked: true);
+      positiveCallbacks = DartPlantNative.hookPlanProbe(15);
+    } finally {
+      positiveUnhook = DartPlantNative.hookPlanProbe(16);
+    }
+  }
+  final positiveNoCallbacks = positiveUnhook == 1 &&
+      _positiveCalls(subject, hooked: false) &&
+      DartPlantNative.hookPlanProbe(17) == 1;
+  final memberBaseline = await _memberCalls();
+  final memberInstall =
+      memberBaseline && DartPlantNative.hookPlanProbe(18) == 1;
+  var suspendObserved = false;
+  var lifecycle = false;
+  var memberCalls = false;
+  var memberUnhook = false;
+  if (memberInstall) {
+    try {
+      memberCalls = await _memberCalls(trace: true);
+      suspendObserved = DartPlantNative.hookPlanProbe(22) == 3;
+      lifecycle = DartPlantNative.hookPlanProbe(27) == 1;
+    } finally {
+      memberUnhook = DartPlantNative.hookPlanProbe(20) == 1;
+    }
+  }
+  final memberRestored = memberUnhook &&
+      await _memberCalls() &&
+      DartPlantNative.hookPlanProbe(21) == 1;
+  final targets = _entryPairCalls() ? DartPlantNative.hookPlanProbe(23) : 0;
+  var pairCalls = false;
+  var pairUnhook = false;
+  if (targets != 0) {
+    try {
+      pairCalls = _entryPairCalls(trace: true);
+    } finally {
+      pairUnhook = DartPlantNative.hookPlanProbe(25) == 1;
+    }
+  }
+  final pairRestored =
+      pairUnhook && _entryPairCalls() && DartPlantNative.hookPlanProbe(26) == 1;
   _ciScenario(
       'hook_plan',
       baseline &&
@@ -192,12 +426,28 @@ void _runHookPlanProof() {
           install == 1 &&
           entryOnly &&
           calls &&
+          siteCounts['direct_calls'] == 16 &&
+          siteCounts['inline_leaf_calls'] == 16 &&
+          siteCounts['table_dispatch'] == 32 &&
+          siteCounts['dynamic_dispatch'] == 32 &&
+          lifecycle &&
           counts == 1 &&
           removePrimary == 1 &&
           observerCalls &&
           removeObserver == 1 &&
           restored &&
-          finalCounts == 1,
+          finalCounts == 1 &&
+          positiveWarmup &&
+          positivePrepare == 1 &&
+          positiveResults &&
+          positiveCallbacks == 1 &&
+          positiveUnhook == 1 &&
+          positiveNoCallbacks &&
+          suspendObserved &&
+          memberCalls &&
+          memberRestored &&
+          pairCalls &&
+          pairRestored,
       <String, Object?>{
         'baseline': baseline,
         'prepare': prepare,
@@ -211,6 +461,8 @@ void _runHookPlanProof() {
         'entry_only_coverage': entryOnly,
         'leaf_calls': leafCalls,
         'inline_entry_calls': inlineEntries,
+        ...siteCounts,
+        'cooperative_lifecycle': lifecycle,
         'original_results': calls,
         'exact_callback_counts': counts,
         'remove_primary': removePrimary,
@@ -218,6 +470,20 @@ void _runHookPlanProof() {
         'remove_observer': removeObserver,
         'restored': restored,
         'no_callbacks_after_unhook': finalCounts,
+        'positive_prepare': positivePrepare,
+        'positive_results': positiveResults,
+        'positive_callbacks': positiveCallbacks,
+        'positive_unhook': positiveUnhook,
+        'positive_no_callbacks_after_unhook': positiveNoCallbacks,
+        'member_baseline': memberBaseline,
+        'member_install': memberInstall,
+        'suspendable_observed': suspendObserved,
+        'member_calls': memberCalls,
+        'member_unhook': memberUnhook,
+        'member_restored': memberRestored,
+        'entry_pair_targets': targets,
+        'entry_pair_calls': pairCalls,
+        'entry_pair_restored': pairRestored,
       });
 }
 
@@ -1040,7 +1306,7 @@ double verifiedAbiDouble(double left, double right) {
 // optimized PRODUCT calling convention.
 @pragma('vm:never-inline')
 int verifiedAbiInt64(int left, int right) {
-  return (left * 10000000000) + right;
+  return left * 10000000000 + right;
 }
 
 @pragma('vm:never-inline')
@@ -1879,7 +2145,7 @@ Future<void> main() async {
       'stage2': simpleFacadeStage2,
     });
 
-    if (wants('hook_plan')) _runHookPlanProof();
+    if (wants('hook_plan')) await _runHookPlanProof();
 
     final p6BaselineInt64 = verifiedAbiInt64(100000000, 7);
     final p6BaselineStack = verifiedAbiEntryStack(1, 2, 3, 4, 5, 6, 7, 8);

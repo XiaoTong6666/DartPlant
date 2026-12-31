@@ -374,6 +374,8 @@ def _build_fixture(
     shutil.rmtree(FIXTURE_DIR / "android" / "app" / "build", ignore_errors=True)
     shutil.rmtree(FIXTURE_DIR / "android" / "deferred_probe" / "build", ignore_errors=True)
     GENERATED_DIR.mkdir(parents=True, exist_ok=True)
+    site_header = GENERATED_DIR / "hook_plan_sites.h"
+    site_header.write_text("#pragma once\n")
     SIDECAR_HEADER.write_text(
         "// Generated placeholder; replaced after the first AOT build.\n"
         "#pragma once\n"
@@ -733,6 +735,16 @@ def _build_fixture(
         ],
         cwd=ROOT_DIR,
         env=os.environ.copy(),
+    )
+
+    run(
+        [
+            sys.executable,
+            str(ROOT_DIR / "tools" / "compiler-oracle" / "hook_plan_sites.py"),
+            str(gen_snapshot), str(dill), str(libapp), str(aot_analyzer), str(site_header),
+        ],
+        cwd=ROOT_DIR,
+        env=build_env,
     )
 
     # The generated headers change only the native fixture bridge. Gradle's

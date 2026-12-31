@@ -62,6 +62,10 @@ typedef int (*DartPlantHostHookCallback)(void* user_data, void* target, void* re
                                          void** backup);
 typedef int (*DartPlantHostUnhookCallback)(void* user_data, void* target);
 
+// An entry observer returns before the original runs. The host must keep
+// the backup callable even after unhook, while the target image is resident.
+enum { DARTPLANT_HOST_RETAINS_BACKUP = 1u << 0 };
+
 struct DartPlantHostApi {
     uint32_t struct_size;
     uint32_t version;
@@ -72,6 +76,12 @@ struct DartPlantHostApi {
     // adapter must call transaction->backup_ready() after producing the
     // original trampoline and before publishing target.
     DartPlantHostHookWithPublicationCallback hook_with_publication;
+    // Optional tail. Older hosts without this field advertise no flags.
+#ifdef __cplusplus
+    uint32_t flags = 0;
+#else
+    uint32_t flags;
+#endif
 };
 
 #define DARTPLANT_HOST_API_LEGACY_SIZE offsetof(DartPlantHostApi, hook_with_publication)

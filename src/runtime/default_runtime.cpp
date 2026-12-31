@@ -653,7 +653,9 @@ DartPlantStatus dartplant_init(const DartPlantInitInfo* info) {
         const bool host_matches =
             info->host_api == nullptr ||
             (binding != nullptr && info->host_api->user_data == binding->user_data &&
-             info->host_api->hook == binding->hook && info->host_api->unhook == binding->unhook);
+             info->host_api->hook == binding->hook && info->host_api->unhook == binding->unhook &&
+             dartplant::HostPublicationHook(*info->host_api) == binding->hook_with_publication &&
+             dartplant::HostRetainsBackup(*info->host_api) == binding->retains_backup);
         if (!host_matches || state.app_module_name != requested_profile.app_module_name ||
             state.runtime_module_name != requested_profile.runtime_module_name) {
             dartplant::SetLastError(
@@ -816,10 +818,11 @@ uint8_t dartplant_hook_handle_is_active(const DartPlantHookHandle* handle) {
 }
 
 uint8_t dartplant_hook_handle_is_idle(const DartPlantHookHandle* handle) {
-    return handle == nullptr || std::all_of(handle->listeners.begin(), handle->listeners.end(),
-                                            [](const auto* listener) {
-                                                return dartplant_listener_is_idle(listener) != 0;
-                                            });
+    return handle == nullptr ||
+           (handle->continuation_callbacks.load(std::memory_order_acquire) == 0 &&
+            std::all_of(
+                handle->listeners.begin(), handle->listeners.end(),
+                [](const auto* listener) { return dartplant_listener_is_idle(listener) != 0; }));
 }
 
 DartPlantStatus dartplant_hook_handle_set_exception_callback(DartPlantHookHandle* handle,
@@ -828,6 +831,9 @@ DartPlantStatus dartplant_hook_handle_set_exception_callback(DartPlantHookHandle
     if (handle == nullptr || handle->listeners.empty() || handle->removed) {
         return DARTPLANT_INVALID_ARGUMENT;
     }
+    if (callback &&
+        handle->listeners.front()->record->options.flags == DARTPLANT_HOOK_OBSERVE_ENTRY)
+        return DARTPLANT_UNSUPPORTED_ABI;
     for (auto* listener : handle->listeners) {
         listener->record->exception_user_data.store(user_data, std::memory_order_release);
         listener->record->on_exception.store(callback, std::memory_order_release);

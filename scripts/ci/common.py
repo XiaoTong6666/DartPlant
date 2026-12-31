@@ -141,6 +141,8 @@ METHOD_SCENARIOS = {
     "method_generators": ("sync_lazy", "sync_repeatable", "async_cancel_finally", "async_error_after_values",
                           "async_error_finally"),
     "method_isolates": ("static_state_isolated", "message_copy", "unsendable_rejected", "fresh_isolate_state"),
+    "method_unchecked": ("bad_argument_rejected_before_body", "wide_receiver",
+                         "this_receiver", "body_count"),
     "method_warmup": ("cold_hot_results", "receiver_switch_counts", "retained_closure_after_allocations",
                       "saved_tearoff_identity"),
     "method_late": ("uninitialized_reads_rejected", "mutable_reassignment",

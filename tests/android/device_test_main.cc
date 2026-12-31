@@ -622,6 +622,7 @@ int ExerciseNativeHookPlan(const DartPlantRuntimeProfile& profile, const DartPla
         int unhooks = 0;
         int identities[2]{};
         bool pending_bypassed = false;
+        bool fail_rollback = false;
     } probe;
     g_enter_calls = g_leave_calls = 0;
     DartPlantHostApi failing = host;
@@ -636,7 +637,8 @@ int ExerciseNativeHookPlan(const DartPlantRuntimeProfile& profile, const DartPla
         return LegacyDobbyHostHook(nullptr, target, replacement, backup);
     };
     failing.unhook = [](void* data, void* target) {
-        ++static_cast<Probe*>(data)->unhooks;
+        auto& p = *static_cast<Probe*>(data);
+        if (++p.unhooks == 1 && p.fail_rollback) return -1;
         return LegacyDobbyHostUnhook(nullptr, target);
     };
     const DartPlantHookOptions options{
@@ -664,13 +666,31 @@ int ExerciseNativeHookPlan(const DartPlantRuntimeProfile& profile, const DartPla
     if (install() != DARTPLANT_HOOK_FAILED || handle || !probe.pending_bypassed ||
         probe.installs != 2 || probe.unhooks != 1 || !restored())
         return Fail("native plan rollback and pending entry bypass");
-    dartplant::InstallHostApi(&host, dartplant::HostPublicationPolicy::kLocalGate);
+    // Fail target two again, this time retaining target one until retry.
+    probe = {};
+    probe.fail_rollback = true;
     DartPlantHookCoverageReceipt receipt{};
     receipt.struct_size = sizeof(receipt);
+    if (install() != DARTPLANT_HOOK_FAILED || !handle || !probe.pending_bypassed ||
+        probe.installs != 2 || probe.unhooks != 1 || dartplant_hook_handle_is_active(handle) ||
+        dartplant_hook_handle_get_coverage(handle, &receipt) != DARTPLANT_OK ||
+        receipt.installed_entry_mask || receipt.requested_coverage_complete ||
+        DartPlantDevicePlanDefault(2, 3) != 5 || DartPlantDevicePlanUnchecked(3, 4) != 7 ||
+        g_enter_calls || g_leave_calls || dartplant_unhook_handle(handle) != DARTPLANT_OK ||
+        probe.unhooks != 2 || !dartplant_hook_handle_is_idle(handle) || !restored())
+        return Fail("native plan failed rollback, inactive passthrough and retry");
+    dartplant_release_hook_handle(handle);
+    handle = nullptr;
+    std::puts(
+        "[PASS] ARM64 synthetic HookPlan failed second install, inactive rollback handle and retry");
+    dartplant::InstallHostApi(&host, dartplant::HostPublicationPolicy::kLocalGate);
     if (install() != DARTPLANT_OK ||
         dartplant_hook_handle_get_coverage(handle, &receipt) != DARTPLANT_OK ||
+        receipt.physical_target_count != 2 ||
+        receipt.target_indices[0] == receipt.target_indices[1] ||
         receipt.installed_entry_mask != 3 || !receipt.requested_coverage_complete ||
         receipt.all_entries_covered || DartPlantDevicePlanDefault(2, 3) != 115 ||
+        probe.identities[0] != 1 || probe.identities[1] != 0 ||
         DartPlantDevicePlanUnchecked(3, 4) != 117 || probe.identities[0] != 1 ||
         probe.identities[1] != 1 || dartplant_unhook_handle(handle) != DARTPLANT_OK ||
         !dartplant_hook_handle_is_idle(handle) || !restored() || g_enter_calls != 2 ||

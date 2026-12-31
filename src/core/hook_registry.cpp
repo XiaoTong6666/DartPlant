@@ -97,9 +97,11 @@ bool IsSupportedLocation(const DartPlantAbiLocation& location) {
 }
 
 bool ValidCallbackOptions(const DartPlantHookOptions& options) {
+    if (options.struct_size < sizeof(DartPlantHookOptions)) return false;
+    if (options.flags == DARTPLANT_HOOK_OBSERVE_ENTRY)
+        return options.on_enter && !options.on_leave && !options.vm_adapter;
     constexpr uint32_t kSupportedFlags = DARTPLANT_HOOK_ALLOW_SHARED_CODE;
-    return options.struct_size >= sizeof(DartPlantHookOptions) &&
-           (options.flags & ~kSupportedFlags) == 0 &&
+    return (options.flags & ~kSupportedFlags) == 0 &&
            (options.on_enter != nullptr || options.on_leave != nullptr);
 }
 
@@ -696,6 +698,115 @@ bool RemoveMatchingListenersLocked(DartPlantHook* hook, Predicate&& predicate) {
 
 }  // namespace
 
+DartPlantStatus CheckPlanTarget(uintptr_t target, const HostApiBinding* binding, bool* existing) {
+    std::lock_guard lock(State().mutex);
+    const auto* hook = FindHookLocked(target);
+    *existing = hook != nullptr;
+    if (!hook) return DARTPLANT_OK;
+    if (hook->host_binding != binding) {
+        SetLastError("hook plan target is owned by a different host binding");
+        return DARTPLANT_PROFILE_MISMATCH;
+    }
+    if (!hook->has_method) {
+        SetLastError("hook plan target already has a raw hook");
+        return DARTPLANT_ALREADY_HOOKED;
+    }
+    return DARTPLANT_OK;
+}
+
+static DartPlantStatus PrepareCallbackBinding(
+    const DartPlantMethod* method, const DartPlantRuntimeProfile& profile,
+    const DartPlantHookOptions& options, uintptr_t target,
+    std::shared_ptr<const abi::DartCallLayout>& call_layout, VmMethodBinding& binding) {
+    // Normal callbacks pin through RET or exception unwind. A suspend stub
+    // can bypass both, so it needs explicit read-only entry observation.
+    const bool observe = options.flags == DARTPLANT_HOOK_OBSERVE_ENTRY;
+    if (observe != method->function->is_suspendable ||
+        (observe && method->function->source != DartFunctionSource::kLiveVm)) {
+        SetLastError("entry observation requires a live suspendable Function and vice versa");
+        return DARTPLANT_UNSUPPORTED_ABI;
+    }
+    // A verified per-Function DartCallLayout supersedes the legacy/manual
+    // argument_locations[] escape hatch. Keep both paths independent so the
+    // normal runtime API can use an otherwise conservative RuntimeProfile.
+    // The trampoline itself is a raw instrumentation primitive and does not
+    // require typed argument knowledge. Validate the legacy mapping only when
+    // the caller explicitly opts into it; otherwise raw register/context APIs
+    // remain available while typed argument/result APIs fail closed.
+    if (call_layout == nullptr && HasLegacyCallbackMapping(profile) && !ValidateProfile(profile)) {
+        return DARTPLANT_UNSUPPORTED_ABI;
+    }
+    if ((profile.flags & ~kSupportedCallbackProfileFlags) != 0) {
+        SetLastError("callback profile contains unsupported flags");
+        return DARTPLANT_UNSUPPORTED_ABI;
+    }
+    if (call_layout != nullptr && call_layout->dart_sp_register >= 31) {
+        SetLastError("verified DartCallLayout has an invalid Dart SP register");
+        return DARTPLANT_PROFILE_MISMATCH;
+    }
+    if (method->function->code_target->IsShared() && !AllowsSharedCode(options)) {
+        SetLastError(
+            "method callback target is shared by multiple Dart Functions; explicit shared-code opt-in is required");
+        return DARTPLANT_SHARED_CODE_ENTRY;
+    }
+    if (method->function->code_target->IsShared() && !HasSharedCodeEvidence(*method)) {
+        SetLastError("shared-code callback has no complete logical alias evidence");
+        return DARTPLANT_SHARED_CODE_ENTRY;
+    }
+    if (options.vm_adapter != nullptr &&
+        method->function->source != DartFunctionSource::kSynthetic) {
+        // A real Dart callback may expose the VM adapter only when every tagged
+        // live location is known and the host provides both the generated-root
+        // lease and the actual Thread generated<->native safepoint transition.
+        // Dart_EnterScope alone is not a transition and must never be treated
+        // as one.
+        if (call_layout == nullptr ||
+            !VmAdapterSupportsGeneratedCallbackBridge(options.vm_adapter)) {
+            SetLastError(
+                "VM-adapter callbacks on Dart code require a verified DartCallLayout and a GC-safe generated/native bridge");
+            return DARTPLANT_UNSUPPORTED_ABI;
+        }
+        const DartPlantStatus proof_status = ProveLiveFunctionBinding(
+            *method, options.vm_adapter, call_layout, target, AllowsSharedCode(options), &binding);
+        if (proof_status != DARTPLANT_OK) return proof_status;
+        const DartPlantStatus layout_status =
+            BindCallLayoutProfile(*method, options.vm_adapter, binding, &call_layout);
+        if (layout_status != DARTPLANT_OK) return layout_status;
+    } else if (call_layout != nullptr) {
+        const DartPlantStatus layout_status =
+            BindCallLayoutProfile(*method, nullptr, {}, &call_layout);
+        if (layout_status != DARTPLANT_OK) return layout_status;
+    }
+    if (method->function->source != DartFunctionSource::kSynthetic &&
+        ((options.vm_adapter != nullptr && binding.exception_bridge.resolved_target == 0) ||
+         (options.vm_adapter == nullptr &&
+          method->function->thread_jump_to_frame_entry_point_offset == 0))) {
+        SetLastError("Dart callback hook requires a generation-bound JumpToFrame capability");
+        return DARTPLANT_VM_BRIDGE_UNAVAILABLE;
+    }
+    if (method->function->code_target->IsShared() && call_layout != nullptr) {
+        // A physical shared Code entry cannot prove which logical Function
+        // reached it. Shared-code callbacks remain available through the raw
+        // profile path, but typed interpretation is deliberately suppressed.
+        call_layout.reset();
+    }
+
+    return DARTPLANT_OK;
+}
+
+DartPlantStatus ValidateCallbackHookPreparation(
+    const DartPlantMethod* method, const DartPlantRuntimeProfile& profile,
+    const DartPlantHookOptions& options, std::shared_ptr<const abi::DartCallLayout>& layout) {
+    const auto target = MethodTarget(method);
+    if (!target || !method->function || !method->function->code_target ||
+        !ValidCallbackOptions(options))
+        return DARTPLANT_INVALID_ARGUMENT;
+    if (options.vm_adapter != nullptr && !VmAdapterAdmissionOpen(options.vm_adapter))
+        return DARTPLANT_VM_ADAPTER_BUSY;
+    VmMethodBinding binding{};
+    return PrepareCallbackBinding(method, profile, options, target, layout, binding);
+}
+
 RuntimeState& State() {
     static RuntimeState state;
     return state;
@@ -713,8 +824,8 @@ void InstallHostApi(const DartPlantHostApi* api, HostPublicationPolicy policy) {
     binding->user_data = api->user_data;
     binding->hook = api->hook;
     binding->unhook = api->unhook;
-    binding->hook_with_publication =
-        api->struct_size >= sizeof(DartPlantHostApi) ? api->hook_with_publication : nullptr;
+    binding->hook_with_publication = HostPublicationHook(*api);
+    binding->retains_backup = HostRetainsBackup(*api);
     if (policy == HostPublicationPolicy::kConservative &&
         binding->hook_with_publication != nullptr) {
         policy = HostPublicationPolicy::kStrict;
@@ -1175,7 +1286,7 @@ DartPlantStatus InstallCallbackHook(
     std::shared_ptr<std::atomic_uint64_t> runtime_generation, uint64_t expected_runtime_generation,
     uint64_t validated_bool_true_value, uint64_t validated_bool_false_value,
     std::shared_ptr<const abi::DartCallLayout> call_layout,
-    std::shared_ptr<std::atomic_bool> admission) {
+    std::shared_ptr<std::atomic_bool> admission, const HostApiBinding* plan_binding) {
     const uintptr_t target = MethodTarget(method);
     if (target == 0 || method == nullptr || method->function == nullptr ||
         method->function->code_target == nullptr ||
@@ -1183,74 +1294,17 @@ DartPlantStatus InstallCallbackHook(
         SetLastError("callback hook arguments are invalid");
         return DARTPLANT_INVALID_ARGUMENT;
     }
-    // A verified per-Function DartCallLayout supersedes the legacy/manual
-    // argument_locations[] escape hatch. Keep both paths independent so the
-    // normal runtime API can use an otherwise conservative RuntimeProfile.
-    // The trampoline itself is a raw instrumentation primitive and does not
-    // require typed argument knowledge. Validate the legacy mapping only when
-    // the caller explicitly opts into it; otherwise raw register/context APIs
-    // remain available while typed argument/result APIs fail closed.
-    if (call_layout == nullptr && HasLegacyCallbackMapping(profile) && !ValidateProfile(profile)) {
-        return DARTPLANT_UNSUPPORTED_ABI;
-    }
-    if ((profile.flags & ~kSupportedCallbackProfileFlags) != 0) {
-        SetLastError("callback profile contains unsupported flags");
-        return DARTPLANT_UNSUPPORTED_ABI;
-    }
-    if (call_layout != nullptr && call_layout->dart_sp_register >= 31) {
-        SetLastError("verified DartCallLayout has an invalid Dart SP register");
-        return DARTPLANT_PROFILE_MISMATCH;
-    }
-    if (method->function->code_target->IsShared() && !AllowsSharedCode(options)) {
-        SetLastError(
-            "method callback target is shared by multiple Dart Functions; explicit shared-code opt-in is required");
-        return DARTPLANT_SHARED_CODE_ENTRY;
-    }
-    if (method->function->code_target->IsShared() && !HasSharedCodeEvidence(*method)) {
-        SetLastError("shared-code callback has no complete logical alias evidence");
-        return DARTPLANT_SHARED_CODE_ENTRY;
-    }
     VmMethodBinding binding{};
-    if (options.vm_adapter != nullptr &&
-        method->function->source != DartFunctionSource::kSynthetic) {
-        // A real Dart callback may expose the VM adapter only when every tagged
-        // live location is known and the host provides both the generated-root
-        // lease and the actual Thread generated<->native safepoint transition.
-        // Dart_EnterScope alone is not a transition and must never be treated
-        // as one.
-        if (call_layout == nullptr ||
-            !VmAdapterSupportsGeneratedCallbackBridge(options.vm_adapter)) {
-            SetLastError(
-                "VM-adapter callbacks on Dart code require a verified DartCallLayout and a GC-safe generated/native bridge");
-            return DARTPLANT_UNSUPPORTED_ABI;
-        }
-        const DartPlantStatus proof_status = ProveLiveFunctionBinding(
-            *method, options.vm_adapter, call_layout, target, AllowsSharedCode(options), &binding);
-        if (proof_status != DARTPLANT_OK) return proof_status;
-        const DartPlantStatus layout_status =
-            BindCallLayoutProfile(*method, options.vm_adapter, binding, &call_layout);
-        if (layout_status != DARTPLANT_OK) return layout_status;
-    } else if (call_layout != nullptr) {
-        const DartPlantStatus layout_status =
-            BindCallLayoutProfile(*method, nullptr, {}, &call_layout);
-        if (layout_status != DARTPLANT_OK) return layout_status;
-    }
-    if (method->function->source != DartFunctionSource::kSynthetic &&
-        ((options.vm_adapter != nullptr && binding.exception_bridge.resolved_target == 0) ||
-         (options.vm_adapter == nullptr &&
-          method->function->thread_jump_to_frame_entry_point_offset == 0))) {
-        SetLastError("Dart callback hook requires a generation-bound JumpToFrame capability");
-        return DARTPLANT_VM_BRIDGE_UNAVAILABLE;
-    }
-    if (method->function->code_target->IsShared() && call_layout != nullptr) {
-        // A physical shared Code entry cannot prove which logical Function
-        // reached it. Shared-code callbacks remain available through the raw
-        // profile path, but typed interpretation is deliberately suppressed.
-        call_layout.reset();
-    }
+    const auto prepared =
+        PrepareCallbackBinding(method, profile, options, target, call_layout, binding);
+    if (prepared != DARTPLANT_OK) return prepared;
 
     std::lock_guard lock(State().mutex);
     const auto* host_binding = State().host.binding.load(std::memory_order_acquire);
+    if (plan_binding && host_binding != plan_binding) {
+        SetLastError("hook plan host binding changed before installation");
+        return DARTPLANT_PROFILE_MISMATCH;
+    }
     if (host_binding == nullptr || host_binding->hook == nullptr ||
         host_binding->unhook == nullptr) {
         SetLastError("host hook API is not initialized");
@@ -1261,6 +1315,10 @@ DartPlantStatus InstallCallbackHook(
         return DARTPLANT_VM_ADAPTER_BUSY;
     }
     const bool real_dart = method->function->source != DartFunctionSource::kSynthetic;
+    if (options.flags == DARTPLANT_HOOK_OBSERVE_ENTRY && !host_binding->retains_backup) {
+        SetLastError("entry observation requires a retained original trampoline");
+        return DARTPLANT_UNSUPPORTED_ABI;
+    }
     if (real_dart && !HostBindingSupportsPublishedHooks(host_binding)) {
         SetLastError(
             "real Dart callback hooks require strict publication or an audited local publication gate host");
@@ -1363,7 +1421,7 @@ DartPlantStatus InstallCallbackHook(
         return DARTPLANT_HOOK_FAILED;
     }
 
-    if (method->function->source != DartFunctionSource::kSynthetic) {
+    if (real_dart && options.flags != DARTPLANT_HOOK_OBSERVE_ENTRY) {
         const DartPlantStatus return_status = InstallArm64ReturnInterception(hook.get());
         if (return_status != DARTPLANT_OK) {
             DestroyArm64CallbackStub(hook->replacement_entry, hook->replacement_entry_size);
@@ -1518,7 +1576,7 @@ DartPlantStatus InstallCallbackHook(
     // share the same process-wide AOT entry patch.
     hook->vm_adapter_retained = false;
     hook->active.store(true, std::memory_order_release);
-    if (real_dart) ArmPublishedHostHook(hook->published_entry_hook.get());
+    if (real_dart && !plan_binding) ArmPublishedHostHook(hook->published_entry_hook.get());
     if (out_hook != nullptr) *out_hook = hook.get();
     if (out_listener != nullptr) {
         ++hook->listener_handles;
@@ -1526,6 +1584,20 @@ DartPlantStatus InstallCallbackHook(
     }
     Hooks().push_back(std::move(hook));
     return DARTPLANT_OK;
+}
+
+bool ArmCallbackHook(DartPlantHook* hook) {
+    if (hook == nullptr) return false;
+    std::lock_guard lock(hook->mutex);
+    if (hook->state != HookRecordState::kInstalled) {
+        return false;
+    }
+    // Synthetic/raw hooks have no publication gate; their backend entry is
+    // already callable once the HookRecord is installed.
+    if (hook->published_entry_hook == nullptr) return true;
+    if (!hook->entry_ready.load(std::memory_order_acquire)) return false;
+    ArmPublishedHostHook(hook->published_entry_hook.get());
+    return true;
 }
 
 DartPlantStatus AddCallbackListener(DartPlantHook* hook, const DartPlantMethod* requested_method,
@@ -1542,6 +1614,13 @@ DartPlantStatus AddCallbackListener(DartPlantHook* hook, const DartPlantMethod* 
         !ValidCallbackOptions(options)) {
         SetLastError("listener arguments are invalid");
         return DARTPLANT_INVALID_ARGUMENT;
+    }
+    const bool observe = options.flags == DARTPLANT_HOOK_OBSERVE_ENTRY;
+    if (observe != (hook->options.flags == DARTPLANT_HOOK_OBSERVE_ENTRY) ||
+        observe != (requested_method->function && requested_method->function->is_suspendable) ||
+        (observe && requested_method->function->source != DartFunctionSource::kLiveVm)) {
+        SetLastError("listener and physical entry have incompatible return contracts");
+        return DARTPLANT_UNSUPPORTED_ABI;
     }
     const uintptr_t requested_target = MethodTarget(requested_method);
     if (requested_target != 0 && requested_target != HookTarget(hook)) {

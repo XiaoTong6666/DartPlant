@@ -1049,10 +1049,10 @@ const LiveVmInstructionImage* ResolveRuntimeInstructionImage(
 // retained Functions while preserving the exact same proof boundary.
 bool CollectProvenLiveFunction(const ProcessMemoryReader& reader,
                                const DartPlantLiveVmProfile& profile, uint64_t heap_base,
-                               uint64_t tagged_function, uint32_t kind, uint64_t tagged_class,
-                               uint64_t library, bool is_top_level, uint32_t owner_class_id,
-                               uint32_t owner_function_index, const char* library_uri,
-                               const char* class_name,
+                               uint64_t tagged_function, uint32_t kind, uint32_t kind_tag,
+                               uint64_t tagged_class, uint64_t library, bool is_top_level,
+                               uint32_t owner_class_id, uint32_t owner_function_index,
+                               const char* library_uri, const char* class_name,
                                const DartPlantFlutterSnapshotInfo& root_snapshot,
                                std::span<const LiveVmInstructionImage> images,
                                std::vector<CollectedLiveFunction>* functions,
@@ -1070,6 +1070,9 @@ bool CollectProvenLiveFunction(const ProcessMemoryReader& reader,
     collected.info.library = library;
     collected.info.owner_is_toplevel_class = is_top_level ? 1 : 0;
     collected.info.function_kind = kind;
+    // Dart 3.4.4, 3.5.0 and 3.12.1 Function::ModifierBits follows the
+    // 5-bit KindBits and 9-bit RecognizedBits in the same observed kind_tag.
+    collected.info.is_suspendable = ((kind_tag >> 14) & 3u) != 0;
     collected.info.owner_class_id = owner_class_id;
     collected.info.owner_function_index = owner_function_index;
     std::snprintf(collected.info.library_uri, sizeof(collected.info.library_uri), "%s",
@@ -1295,7 +1298,7 @@ bool CollectFunctionsInClass(
                 }
                 const char* function_stage = "unknown";
                 if (!CollectProvenLiveFunction(
-                        reader, profile, heap_base, function, kind, tagged_class, library,
+                        reader, profile, heap_base, function, kind, kind_tag, tagged_class, library,
                         is_top_level, owner_class_id, static_cast<uint32_t>(index), library_uri,
                         class_name, root_snapshot, images, functions, &function_stage)) {
                     ++*skipped_function_count;
@@ -1439,9 +1442,10 @@ bool CollectDeferredFunction(
     }
 
     const size_t before = functions->size();
-    if (!CollectProvenLiveFunction(reader, profile, heap_base, function, kind, owner_class, library,
-                                   is_top_level, owner_class_id, owner_function_index, library_uri,
-                                   class_name, root_snapshot, images, functions, out_stage)) {
+    if (!CollectProvenLiveFunction(reader, profile, heap_base, function, kind, kind_tag,
+                                   owner_class, library, is_top_level, owner_class_id,
+                                   owner_function_index, library_uri, class_name, root_snapshot,
+                                   images, functions, out_stage)) {
         return false;
     }
     if (functions->size() != before + 1 ||

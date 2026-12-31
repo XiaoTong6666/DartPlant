@@ -51,6 +51,7 @@ typedef enum DartPlantInvocationPhase {
     DARTPLANT_INVOCATION_ENTER = 0,
     DARTPLANT_INVOCATION_LEAVE,
     DARTPLANT_INVOCATION_EXCEPTION,
+    DARTPLANT_INVOCATION_OBSERVE_ENTRY,
 } DartPlantInvocationPhase;
 
 typedef struct DartPlantMethodIdentityInfo {

@@ -161,6 +161,10 @@ const DartPlantHostApi kDobbyHostApi = {
     .unhook = Unhook,
 #if defined(DOBBY_HOOK_TRANSACTION_API_VERSION)
     .hook_with_publication = HookWithPublication,
+#if defined(DARTPLANT_BUNDLED_DOBBY)
+    // The bundled backend retains published code arenas across DobbyDestroy.
+    .flags = DARTPLANT_HOST_RETAINS_BACKUP,
+#endif
 #else
     .hook_with_publication = nullptr,
 #endif

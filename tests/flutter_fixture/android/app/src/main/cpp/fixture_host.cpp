@@ -25,6 +25,9 @@ const DartPlantHostApi kLegacyHostApi = {
     .hook = LegacyHook,
     .unhook = LegacyUnhook,
     .hook_with_publication = nullptr,
+#if defined(DARTPLANT_BUNDLED_DOBBY)
+    .flags = DARTPLANT_HOST_RETAINS_BACKUP,
+#endif
 };
 
 }  // namespace

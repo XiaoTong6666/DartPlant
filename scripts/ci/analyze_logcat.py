@@ -417,14 +417,27 @@ def _check_scenarios(
                         and set(proof) == set(METHOD_SCENARIOS[name])
                         and all(value is True for value in proof.values()))
             if name == "hook_plan":
+                if len(named) != 1 or "error" in event:
+                    return False
                 results = ("baseline", "library_identity", "after_rollback",
                            "rollback_passthrough", "entry_only_coverage", "original_results",
                            "observer_results", "restored")
                 probes = ("prepare", "rollback", "inactive_recovery_handle", "rollback_retry",
                           "install", "exact_callback_counts",
-                          "remove_primary", "remove_observer", "no_callbacks_after_unhook")
-                counts = {"leaf_calls": 32, "inline_entry_calls": 0}
+                          "remove_primary", "remove_observer", "no_callbacks_after_unhook",
+                          "positive_prepare", "positive_callbacks", "positive_unhook")
+                positive_results = ("positive_results", "positive_no_callbacks_after_unhook",
+                                    "member_baseline", "member_install", "member_calls",
+                                    "member_unhook", "member_restored", "suspendable_observed", "cooperative_lifecycle",
+                                    "entry_pair_calls", "entry_pair_restored")
+                targets = event.get("entry_pair_targets")
+                if type(targets) is not int or targets not in (1, 2):
+                    return False
+                counts = {"leaf_calls": 32, "inline_entry_calls": 0, "direct_calls": 16,
+                          "inline_leaf_calls": 16, "table_dispatch": 32, "dynamic_dispatch": 32}
                 return all(event.get(key) is True for key in results) and all(
+                    event.get(key) is True for key in positive_results
+                ) and all(
                     type(event.get(key)) is int and event[key] == 1 for key in probes
                 ) and all(
                     type(event.get(key)) is int and event[key] == value

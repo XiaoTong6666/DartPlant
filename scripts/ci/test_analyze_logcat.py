@@ -116,9 +116,17 @@ def _passing_lines() -> list[str]:
                           library_identity=True, inactive_recovery_handle=1,
                           rollback_passthrough=True, rollback_retry=1,
                           entry_only_coverage=True, leaf_calls=32, inline_entry_calls=0,
+                          direct_calls=16, inline_leaf_calls=16, table_dispatch=32, dynamic_dispatch=32,
+                          cooperative_lifecycle=True,
                           install=1, original_results=True, exact_callback_counts=1,
                           remove_primary=1, observer_results=True, remove_observer=1,
-                          restored=True, no_callbacks_after_unhook=1)
+                          restored=True, no_callbacks_after_unhook=1,
+                          positive_prepare=1, positive_results=True,
+                          positive_callbacks=1, positive_unhook=1,
+                          positive_no_callbacks_after_unhook=True, member_baseline=True,
+                          member_install=True, member_calls=True, member_unhook=True,
+                          member_restored=True, suspendable_observed=True,
+                          entry_pair_targets=1, entry_pair_calls=True, entry_pair_restored=True)
         elif name == "loader_lifecycle":
             fields = {"receipt": 255}
             lines.append(_event(event="loader_lifecycle", state="pass", receipt=255,
@@ -246,7 +254,17 @@ class AnalyzeLogcatTest(unittest.TestCase):
         for key, invalid in (("library_identity", False), ("inactive_recovery_handle", 0),
                              ("rollback_passthrough", False), ("rollback_retry", 0),
                              ("entry_only_coverage", False), ("leaf_calls", 31),
-                             ("inline_entry_calls", 1), ("inline_entry_calls", False)):
+                             ("inline_entry_calls", 1), ("inline_entry_calls", False),
+                             ("positive_results", False), ("positive_callbacks", 0),
+                             ("positive_no_callbacks_after_unhook", False),
+                             ("member_baseline", False), ("member_install", False),
+                             ("member_calls", 1), ("member_unhook", False),
+                             ("member_restored", False), ("suspendable_observed", False),
+                             ("cooperative_lifecycle", 1), ("inline_leaf_calls", 0),
+                             ("direct_calls", 32), ("dynamic_dispatch", 31), ("table_dispatch", 33),
+                             ("entry_pair_targets", True), ("entry_pair_targets", 0),
+                             ("entry_pair_targets", 3), ("entry_pair_calls", False),
+                             ("entry_pair_restored", False)):
             with self.subTest(key=key, invalid=invalid):
                 lines = _passing_lines()
                 index = next(i for i, line in enumerate(lines) if '"name":"hook_plan"' in line)
@@ -256,6 +274,14 @@ class AnalyzeLogcatTest(unittest.TestCase):
                 self.assertFalse(self._analyze(lines).passed)
                 lines[index] = _event(**event, **{key: invalid})
                 self.assertFalse(self._analyze(lines).passed)
+
+    def test_hook_plan_rejects_duplicate_or_error_receipts(self) -> None:
+        lines = _passing_lines()
+        index = next(i for i, line in enumerate(lines) if '"name":"hook_plan"' in line)
+        self.assertFalse(self._analyze(lines[:index] + [lines[index]] + lines[index:]).passed)
+        event = json.loads(lines[index].split("DARTPLANT_CI ", 1)[1])
+        lines[index] = _event(**event, error="observer failed")
+        self.assertFalse(self._analyze(lines).passed)
 
     def test_loader_unhook_must_use_original_binding(self) -> None:
         lines = [line.replace('"binding_b_unhooks":0', '"binding_b_unhooks":1')

@@ -82,7 +82,9 @@ void FilterListenersForCurrentIsolateGroup(DartPlantInvocation* invocation,
         const DartPlantMethod* method = listener == nullptr || listener->requested_method == nullptr
                                             ? nullptr
                                             : listener->requested_method.get();
-        if (MethodOwnerMatchesCurrentIsolateGroup(method, context)) {
+        if (listener && MethodOwnerMatchesCurrentIsolateGroup(method, context) &&
+            (listener->required_return_pc == 0 ||
+             (listener->required_return_pc == context.x[30] && !invocation->identity_ambiguous))) {
             *out++ = listener;
             continue;
         }
@@ -884,11 +886,15 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
         hook->method_storage != nullptr && hook->method_storage->function != nullptr &&
         hook->method_storage->function->source != dartplant::DartFunctionSource::kSynthetic;
     const bool gated_real_dart = real_dart && hook->published_entry_hook != nullptr;
+    // Before a TLS frame exists, passthrough must preserve the caller LR.
+    // The synthetic native continuation in pc would otherwise pop a missing
+    // (or unrelated outer) frame after a failed rollback. Dart already uses 0.
     if (!hook->active.load(std::memory_order_acquire) && !gated_real_dart) {
         // Reset may have restored the physical entry while a CPU was already
         // fetching the old branch. Published callback stubs retain this hook
         // object, so a stale fetch can safely take the original path.
         result.context = context;
+        context->pc = 0;
         result.original = hook->backend_installed.load(std::memory_order_acquire)
                               ? hook->backup.load(std::memory_order_acquire)
                           : hook->code_target != nullptr && hook->code_target->entry != 0
@@ -905,6 +911,7 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
         if (!gated_real_dart) dartplant::ReleasePublishedHostHookEntrant(hook);
         dartplant::SetLastError("DartPlant per-thread callback storage is unavailable");
         result.context = context;
+        context->pc = 0;
         result.original = hook->backup.load(std::memory_order_acquire);
         return result;
     }
@@ -912,6 +919,7 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
         if (!gated_real_dart) dartplant::ReleasePublishedHostHookEntrant(hook);
         dartplant::SetLastError("DartPlant invocation depth limit exceeded");
         result.context = context;
+        context->pc = 0;
         result.original = hook->backup.load(std::memory_order_acquire);
         return result;
     }
@@ -986,7 +994,7 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
         // mapping. Keep the physical hook/return bookkeeping process-wide, but
         // admit each logical listener only for the IsolateGroup receipt carried
         // by that listener's requested method.
-        dartplant::SetLastError("callback hook owner does not match the current Dart IsolateGroup");
+        dartplant::SetLastError("no listener for this caller and Dart IsolateGroup");
     }
     FilterRepeatedPlanEntries(stack, &frame);
     const auto execution_listener = BindInvocationToCurrentOwner(&frame.invocation);
@@ -996,6 +1004,24 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
     const bool generated_bridge = real_dart && has_callbacks &&
                                   frame.invocation.vm_adapter != nullptr &&
                                   !late_shared_fail_closed;
+
+    if (real_dart && hook->options.flags == DARTPLANT_HOOK_OBSERVE_ENTRY) {
+        // No frame can follow a Dart suspend stub. Complete the observation
+        // here, with the original caller LR and the host-retained backup.
+        result.context = context;
+        result.original = hook->backup.load(std::memory_order_acquire);
+        if (gated_real_dart) dartplant::ReleasePublishedHostHookEntrant(hook);
+        frame.invocation.phase = DARTPLANT_INVOCATION_OBSERVE_ENTRY;
+        for (const auto& listener : frame.invocation.entered_listeners) {
+            SelectListenerIdentity(&frame.invocation, listener);
+            if (frame.invocation.identity_ambiguous) break;
+            InvokeCallback(listener->options.on_enter, &frame.invocation,
+                           listener->options.user_data);
+        }
+        ReleaseSnapshot(&frame.invocation);
+        --stack->depth;
+        return result;
+    }
 
     if (generated_bridge) {
         const bool bindings_ok = BuildGeneratedRootBindings(&frame);

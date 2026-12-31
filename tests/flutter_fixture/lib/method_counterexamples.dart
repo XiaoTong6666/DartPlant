@@ -26,6 +26,7 @@ const methodCounterexampleLabels = <String, String>{
   'method_async': '异步方法 · 挂起、交错与错误',
   'method_generators': '生成器 · 惰性执行、取消与异常',
   'method_isolates': 'Isolate · 静态状态、消息与退出',
+  'method_unchecked': '泛型入口 · 宽类型检查与 this 调用',
   'method_warmup': '热调用 · 接收者变化与闭包存活',
   'method_late': 'late 字段 · 初始化、重试与重复赋值',
   'method_null_safety': '空安全 · 短路、副作用与求值顺序',
@@ -69,6 +70,8 @@ Future<Map<String, bool>> runMethodCounterexample(String name) async {
       return _generators();
     case 'method_isolates':
       return _isolates();
+    case 'method_unchecked':
+      return uncheckedEntryCalls(20000);
     case 'method_warmup':
       return _warmup();
     case 'method_late':
@@ -759,5 +762,50 @@ Future<Map<String, bool>> _warmup() async {
     'retained_closure_after_allocations':
         retained(2) == 42 && retained(3) == 45 && pressure.last[0] == 255,
     'saved_tearoff_identity': saved == subject.evaluate,
+  };
+}
+
+// Like the SDK's entrypoints/static_this.dart, exercise an implicit generic
+// parameter check and a statically safe call through this. The compiler decides
+// whether these have distinct machine entries.
+@pragma('vm:entry-point')
+class EntryPair<T> {
+  EntryPair(this.bias);
+  final int bias;
+  int calls = 0;
+
+  @pragma('vm:entry-point')
+  @pragma('vm:never-inline')
+  int take(T value) {
+    calls++;
+    return (value is int ? value * 37 : 101) + bias;
+  }
+
+  @pragma('vm:never-inline')
+  int callSelf(T value) => take(value);
+}
+
+@pragma('vm:never-inline')
+int callWide(EntryPair<Object> receiver, Object value) => receiver.take(value);
+
+Map<String, bool> uncheckedEntryCalls(int rounds) {
+  final receiver = EntryPair<int>(7);
+  var rejected = false;
+  try {
+    callWide(receiver, 'wrong');
+  } on TypeError {
+    rejected = receiver.calls == 0;
+  }
+  var checked = true;
+  var self = true;
+  for (var i = 0; i < rounds; i++) {
+    checked = callWide(receiver, i) == i * 37 + 7 && checked;
+    self = receiver.callSelf(i + 1) == (i + 1) * 37 + 7 && self;
+  }
+  return {
+    'bad_argument_rejected_before_body': rejected,
+    'wide_receiver': checked,
+    'this_receiver': self,
+    'body_count': receiver.calls == rounds * 2,
   };
 }

@@ -262,6 +262,35 @@ DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_build_hook_plan(DartPlantRunt
                                                                    const DartPlantMethod* method,
                                                                    uint32_t requested_entry_mask,
                                                                    DartPlantHookPlan** out_plan);
+// Exact compiler evidence for a caller in the same resident image. The
+// subscription filters a callee entry by its actual caller. INLINE_LEAF
+// observes the surviving call only, never a removed wrapper boundary.
+typedef enum DartPlantCallSiteKind {
+    DARTPLANT_SITE_DIRECT,
+    DARTPLANT_SITE_INLINE_LEAF,
+    DARTPLANT_SITE_DISPATCH,
+    DARTPLANT_SITE_DYNAMIC,
+} DartPlantCallSiteKind;
+typedef struct DartPlantCallSite {
+    uint32_t struct_size;
+    DartPlantCallSiteKind kind;
+    const char* build_id;
+    const char* snapshot_hash;
+    const char* caller;
+    uint64_t caller_va;
+    uint32_t caller_size;
+    const char* fingerprint;
+    uint32_t offset;
+    uint64_t target_va;  // Direct calls only. Dispatch uses the resolved plan target.
+} DartPlantCallSite;
+// Derive an independent site-scoped plan. The parent plan stays unchanged.
+DARTPLANT_EXPORT DartPlantStatus
+dartplant_runtime_build_site_hook_plan(DartPlantRuntime* runtime, const DartPlantHookPlan* parent,
+                                       const DartPlantCallSite* site, DartPlantHookPlan** out_plan);
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_handle_get_site_coverage(
+    const DartPlantHookHandle* handle, DartPlantCallSiteKind* kind,
+    DartPlantEntryCoverage* coverage);
+
 DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_install_hook_plan(
     DartPlantRuntime* runtime, const DartPlantHookPlan* plan, const DartPlantHookOptions* options,
     DartPlantHookCoveragePolicy policy, DartPlantHookHandle** out_handle);

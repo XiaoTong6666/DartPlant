@@ -19,6 +19,7 @@
 #include "dartplant/runtime_profile.h"
 #include "dartplant/vm_adapter.h"
 #include "interceptor/hook_plan.h"
+#include "interceptor/jit_plan.h"
 #include "runtime/default_runtime.h"
 #include "runtime/runtime_image_transition.h"
 #include "runtime/runtime_internal.h"
@@ -6667,6 +6668,75 @@ TEST_CASE(InvocationDispatchRunsEnterLeaveAndOriginalPolicy) {
     dartplant_release_listener(listener);
 }
 
+TEST_CASE(EntryObserverNeverConsumesReturnFrameOrMutatesOriginal) {
+    DartPlantHook hook{};
+    hook.active = true;
+    hook.has_method = true;
+    hook.state = dartplant::HookRecordState::kInstalled;
+    hook.backup = reinterpret_cast<void*>(Replacement);
+    hook.method_storage = std::make_unique<DartPlantMethod>();
+    auto function = std::make_shared<dartplant::DartFunctionHandle>();
+    function->source = dartplant::DartFunctionSource::kLiveVm;
+    function->is_suspendable = true;
+    hook.method_storage->runtime_generation = std::make_shared<std::atomic_uint64_t>(1);
+    hook.method_storage->expected_runtime_generation = 1;
+    hook.method_storage->function = function;
+    hook.profile.flags = DARTPLANT_PROFILE_RAW_GP_RESULT;
+    hook.profile.result_location = {DARTPLANT_ABI_GP_REGISTER, 0, {0, 0}};
+    unsigned calls = 0;
+    hook.options = {sizeof(DartPlantHookOptions),
+                    DARTPLANT_HOOK_OBSERVE_ENTRY,
+                    [](DartPlantInvocation* invocation, void* data) {
+                        EXPECT_EQ(DARTPLANT_INVOCATION_OBSERVE_ENTRY,
+                                  dartplant_invocation_phase(invocation));
+                        EXPECT_EQ(1U, dartplant_invocation_depth(invocation));
+                        const DartPlantValue value{DARTPLANT_VALUE_RAW_WORD, 0, 17};
+                        EXPECT_EQ(DARTPLANT_INVALID_INVOCATION_PHASE,
+                                  dartplant_invocation_set_result(invocation, &value));
+                        EXPECT_EQ(DARTPLANT_INVALID_INVOCATION_PHASE,
+                                  dartplant_invocation_set_gp_register(invocation, 0, 17));
+                        EXPECT_EQ(DARTPLANT_INVALID_INVOCATION_PHASE,
+                                  dartplant_invocation_set_fp_register(invocation, 0, 17));
+                        EXPECT_EQ(DARTPLANT_INVALID_INVOCATION_PHASE,
+                                  dartplant_invocation_call_original(invocation));
+                        EXPECT_EQ(DARTPLANT_INVALID_INVOCATION_PHASE,
+                                  dartplant_invocation_skip_original(invocation));
+                        ++*static_cast<unsigned*>(data);
+                    },
+                    nullptr,
+                    &calls,
+                    nullptr};
+    DartPlantListener* listener = nullptr;
+    EXPECT_EQ(DARTPLANT_OK, dartplant::AddCallbackListener(&hook, hook.method_storage.get(),
+                                                           hook.options, 0, &listener));
+    DartPlantArm64Context context{};
+    context.x[0] = 42;
+    context.x[30] = 0x5678;
+    for (unsigned i = 0; i < 256; ++i) {
+        const auto result = dartplant_arm64_dispatch_enter(&context, &hook);
+        EXPECT_EQ(&context, result.context);
+        EXPECT_EQ(reinterpret_cast<void*>(Replacement), result.original);
+        EXPECT_EQ(42ULL, context.x[0]);
+        EXPECT_EQ(0x5678ULL, context.x[30]);
+        EXPECT_EQ(0ULL, hook.in_flight);
+        EXPECT_TRUE(dartplant_listener_is_idle(listener));
+    }
+    EXPECT_EQ(256U, calls);
+    hook.method_storage->runtime_generation->store(2);
+    EXPECT_EQ(&context, dartplant_arm64_dispatch_enter(&context, &hook).context);
+    EXPECT_EQ(256U, calls);
+    EXPECT_EQ(0ULL, hook.in_flight);
+    EXPECT_TRUE(dartplant_listener_is_idle(listener));
+    auto options = hook.options;
+    options.flags = 0;
+    DartPlantListener* other = nullptr;
+    EXPECT_EQ(DARTPLANT_UNSUPPORTED_ABI,
+              dartplant::AddCallbackListener(&hook, hook.method_storage.get(), options, 0, &other));
+    EXPECT_EQ(nullptr, other);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_remove_listener(listener));
+    dartplant_release_listener(listener);
+}
+
 TEST_CASE(InactivePublishedEntryFailsThroughWithoutStartingBridge) {
     DartPlantHook hook{};
     hook.active.store(false, std::memory_order_release);
@@ -6674,9 +6744,13 @@ TEST_CASE(InactivePublishedEntryFailsThroughWithoutStartingBridge) {
     hook.backup.store(reinterpret_cast<void*>(Replacement), std::memory_order_release);
     DartPlantArm64Context context{};
     context.x[0] = 0x1234;
+    context.pc = 0x1230;
+    context.x[30] = 0x5678;
 
     const auto result = dartplant_arm64_dispatch_enter(&context, &hook);
-    EXPECT_TRUE(result.context != nullptr);
+    EXPECT_EQ(&context, result.context);
+    EXPECT_EQ(0ULL, context.pc);
+    EXPECT_EQ(0x5678ULL, context.x[30]);
     EXPECT_TRUE(result.original == reinterpret_cast<void*>(Replacement));
     const auto leave = dartplant_arm64_dispatch_leave_from_tls(0x55, 0, 0);
     EXPECT_TRUE(leave.context == nullptr);
@@ -8452,7 +8526,7 @@ struct PlanFixture {
         return receipt;
     }
 
-    void ExistingTargets() {
+    void ExistingTargets(uint32_t count = DARTPLANT_ENTRY_KIND_COUNT) {
         // Host tests exercise plan/listener transactions using registered
         // synthetic hooks. Actual executable AOT entry patches run on device.
         hooks.resize(plan->coverage.physical_target_count);
@@ -8461,7 +8535,7 @@ struct PlanFixture {
             if ((plan->coverage.proven_entry_mask & (1u << kind)) == 0) continue;
             entry->function->source = dartplant::DartFunctionSource::kSynthetic;
             const auto index = plan->coverage.target_indices[kind];
-            if (hooks[index] != nullptr) continue;
+            if (index >= count || hooks[index] != nullptr) continue;
             void* backup = nullptr;
             EXPECT_EQ(DARTPLANT_OK, dartplant::InstallHook(entry->function->code_target,
                                                            reinterpret_cast<void*>(Replacement),
@@ -8499,7 +8573,8 @@ TEST_CASE(HookPlanDeduplicatesAliasedEntriesAndRetainsRequestedIdentities) {
     EXPECT_EQ(15U, receipt.proven_entry_mask);
     EXPECT_EQ(1U, receipt.physical_target_count);
     EXPECT_EQ(0U, receipt.installed_entry_mask);
-    EXPECT_FALSE(receipt.all_entries_covered);
+    EXPECT_TRUE(receipt.requested_coverage_complete);
+    EXPECT_TRUE(receipt.all_entries_covered);
     for (uint32_t kind = 0; kind < 4; ++kind) {
         EXPECT_EQ(0U, receipt.target_indices[kind]);
         EXPECT_EQ(kind, static_cast<uint32_t>(fixture.plan->entries[kind]->record.entry_kind));
@@ -8549,16 +8624,167 @@ TEST_CASE(HookPlanRejectsDistinctMonomorphicGuardsBeforeAnyPublication) {
     dartplant_release_hook_handle(handle);
 }
 
+TEST_CASE(HookPlanSuspendableFunctionRequiresExplicitEntryObservation) {
+    PlanFixture fixture({0, 8, 0, 8});
+    auto& index = *dartplant::RuntimeIsolateGroup(fixture.runtime).live_snapshot_index;
+    for (auto& entry : index.functions) entry.is_suspendable = true;
+    fixture.method->function->is_suspendable = true;
+    fixture.Build();
+    const auto receipt = fixture.Receipt();
+    EXPECT_EQ(2U, receipt.physical_target_count);
+    EXPECT_EQ(15U, receipt.proven_entry_mask);
+    EXPECT_TRUE(receipt.requested_coverage_complete);
+    for (auto policy : {DARTPLANT_HOOK_REQUIRE_ALL_PROVEN, DARTPLANT_HOOK_ALLOW_PARTIAL_COVERAGE}) {
+        DartPlantHookHandle* handle = nullptr;
+        EXPECT_EQ(DARTPLANT_UNSUPPORTED_ABI,
+                  dartplant_runtime_install_hook_plan(fixture.runtime, fixture.plan,
+                                                      &fixture.options, policy, &handle));
+        EXPECT_EQ(nullptr, handle);
+    }
+}
+
+TEST_CASE(HookPlanContinuationTicketsRejectInvalidTransitionsAndForeignHandles) {
+    PlanFixture fixture({0, 0, 0, 0});
+    fixture.Build();
+    unsigned calls = 0;
+    const auto callback = [](uint64_t, DartPlantContinuationEvent, void* data) {
+        ++*static_cast<unsigned*>(data);
+    };
+    EXPECT_EQ(DARTPLANT_UNSUPPORTED_ABI,
+              dartplant_hook_plan_observe_continuations(fixture.plan, callback, &calls));
+    auto record = std::make_shared<dartplant::DartPlantListenerRecord>();
+    record->requested_method = fixture.plan->method;
+    record->runtime_generation = fixture.runtime->generation;
+    record->expected_runtime_generation = record->runtime_generation->load();
+    DartPlantListener listener{nullptr, record};
+    DartPlantHookHandle first, second;
+    for (auto* h : {&first, &second}) {
+        h->listeners.push_back(&listener);
+        h->continuation = callback;
+        h->continuation_data = &calls;
+    }
+    uint64_t ticket = 0, other = 0;
+    EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_begin_continuation(&first, &ticket));
+    EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_begin_continuation(&second, &other));
+    auto report = [&](DartPlantContinuationEvent e) {
+        return dartplant_hook_handle_report_continuation(&first, ticket, e);
+    };
+    EXPECT_EQ(
+        DARTPLANT_INVALID_INVOCATION_PHASE,
+        dartplant_hook_handle_report_continuation(&second, ticket, DARTPLANT_CONTINUATION_CANCEL));
+    EXPECT_EQ(DARTPLANT_INVALID_INVOCATION_PHASE, report(DARTPLANT_CONTINUATION_RESUME));
+    EXPECT_EQ(DARTPLANT_OK, report(DARTPLANT_CONTINUATION_SUSPEND));
+    EXPECT_EQ(DARTPLANT_INVALID_INVOCATION_PHASE, report(DARTPLANT_CONTINUATION_SUSPEND));
+    EXPECT_EQ(DARTPLANT_INVALID_INVOCATION_PHASE, report(DARTPLANT_CONTINUATION_COMPLETE));
+    EXPECT_EQ(DARTPLANT_OK, report(DARTPLANT_CONTINUATION_RESUME));
+    EXPECT_EQ(DARTPLANT_OK, report(DARTPLANT_CONTINUATION_ERROR));
+    EXPECT_EQ(DARTPLANT_INVALID_INVOCATION_PHASE, report(DARTPLANT_CONTINUATION_COMPLETE));
+    ++*record->runtime_generation;
+    EXPECT_EQ(DARTPLANT_RUNTIME_NOT_READY, dartplant_hook_handle_report_continuation(
+                                               &second, other, DARTPLANT_CONTINUATION_CANCEL));
+    EXPECT_EQ(3U, calls);
+}
+
+TEST_CASE(HookPlanJitRejectsForeignOwnersAndRollsBackReplacement) {
+    dartplant::JitPublication pub{{1, 2, 3, 0, 0}, {"package:fixture", "Pair", "take", ""}, 10, 1};
+    struct State {
+        unsigned entries = 0;
+        unsigned events = 0;
+        bool fail = false;
+    } state;
+    dartplant::JitPlanSubscription sub(
+        pub,
+        {&state,
+         [](void* p, uint64_t, DartPlantEntryKind kind) {
+             auto& s = *static_cast<State*>(p);
+             if (s.fail && kind == DARTPLANT_ENTRY_UNCHECKED) return false;
+             ++s.entries;
+             return true;
+         },
+         [](void* p, uint64_t, DartPlantEntryKind) { --static_cast<State*>(p)->entries; }},
+        [](uint64_t, DartPlantEntryKind, void* p) { ++static_cast<State*>(p)->events; }, &state);
+    EXPECT_EQ(DARTPLANT_OK, sub.Publish(pub));
+    EXPECT_EQ(DARTPLANT_OK, sub.Publish(pub));
+    EXPECT_EQ(2U, state.entries);
+    EXPECT_TRUE(sub.Enter(1, DARTPLANT_ENTRY_DEFAULT));
+    auto next = pub;
+    next.epoch = 2;
+    next.code_id = 11;
+    next.owner.isolate_group_incarnation_epoch = 4;
+    EXPECT_EQ(DARTPLANT_RUNTIME_NOT_READY, sub.Publish(next));
+    next.owner = pub.owner;
+    state.fail = true;
+    EXPECT_EQ(DARTPLANT_HOOK_FAILED, sub.Publish(next));
+    EXPECT_FALSE(sub.Enter(1, DARTPLANT_ENTRY_DEFAULT));
+    EXPECT_FALSE(sub.Enter(2, DARTPLANT_ENTRY_UNCHECKED));
+    EXPECT_EQ(0U, state.entries);
+    EXPECT_EQ(DARTPLANT_PROFILE_MISMATCH, sub.Publish(pub));
+    state.fail = false;
+    next.epoch = 3;
+    EXPECT_EQ(DARTPLANT_OK, sub.Publish(next));
+    EXPECT_TRUE(sub.Enter(3, DARTPLANT_ENTRY_UNCHECKED));
+    sub.Retire();
+    EXPECT_EQ(0U, state.entries);
+    EXPECT_FALSE(sub.Enter(3, DARTPLANT_ENTRY_UNCHECKED));
+    EXPECT_EQ(DARTPLANT_RUNTIME_NOT_READY, sub.Publish(next));
+    EXPECT_EQ(2U, state.events);
+}
+
+TEST_CASE(HookPlanSecondPhysicalInstallFailureRollsBackFirstTarget) {
+    PlanFixture fixture({0, 8, 0, 8});
+    fixture.Build();
+    // Only the first entry exists. The second must enter InstallCallbackHook:
+    // non-ARM hosts cannot create its stub, and ARM hosts reject it at the backend.
+    InstallTestHost(
+        [](void* target, void* replacement, void** backup) {
+            return replacement == reinterpret_cast<void*>(Replacement)
+                       ? FakeHook(target, replacement, backup)
+                       : -1;
+        },
+        FakeFailUnhook);
+    fixture.ExistingTargets(1);
+    auto* first = fixture.hooks[0];
+    EXPECT_EQ(nullptr, fixture.hooks[1]);
+    const auto next_id = first->next_listener_id;
+    g_fake_unhook_calls = 0;
+    DartPlantHookHandle* handle = nullptr;
+    EXPECT_EQ(DARTPLANT_HOOK_FAILED,
+              dartplant_runtime_install_hook_plan(fixture.runtime, fixture.plan, &fixture.options,
+                                                  DARTPLANT_HOOK_REQUIRE_ALL_PROVEN, &handle));
+    EXPECT_EQ(nullptr, handle);
+    EXPECT_EQ(next_id + 1, first->next_listener_id);
+    EXPECT_EQ(1, g_fake_unhook_calls);
+    EXPECT_FALSE(first->backend_installed);
+}
+
+TEST_CASE(HookPlanRejectsHostChangeBeforeAttachingFirstListener) {
+    PlanFixture fixture({0, 8, 0, 8});
+    fixture.Build();
+    fixture.ExistingTargets();
+    const auto next_id = fixture.hooks[0]->next_listener_id;
+    InstallTestHost(FakeHook, FakeUnhook);
+    DartPlantHookHandle* handle = nullptr;
+    EXPECT_EQ(DARTPLANT_PROFILE_MISMATCH,
+              dartplant_runtime_install_hook_plan(fixture.runtime, fixture.plan, &fixture.options,
+                                                  DARTPLANT_HOOK_REQUIRE_ALL_PROVEN, &handle));
+    EXPECT_EQ(nullptr, handle);
+    EXPECT_EQ(next_id, fixture.hooks[0]->next_listener_id);
+    EXPECT_TRUE(fixture.hooks[0]->backend_installed);
+    EXPECT_TRUE(fixture.hooks[1]->backend_installed);
+}
+
 TEST_CASE(HookPlanDistinguishesProvenAbsenceFromIncompleteDirectory) {
     PlanFixture fixture({0, 0, 0, 0}, 1);
     fixture.Build();
     EXPECT_EQ(DARTPLANT_COVERAGE_ABSENT, fixture.Receipt().entries[1]);
+    EXPECT_TRUE(fixture.Receipt().all_entries_covered);
     dartplant_release_hook_plan(fixture.plan);
     fixture.plan = nullptr;
     dartplant::RuntimeIsolateGroup(fixture.runtime)
         .live_snapshot_index->live_function_infos.clear();
     fixture.Build();
     EXPECT_EQ(DARTPLANT_COVERAGE_UNKNOWN, fixture.Receipt().entries[1]);
+    EXPECT_FALSE(fixture.Receipt().requested_coverage_complete);
     DartPlantHookHandle* handle = nullptr;
     EXPECT_EQ(DARTPLANT_METHOD_NOT_FOUND,
               dartplant_runtime_install_hook_plan(fixture.runtime, fixture.plan, &fixture.options,

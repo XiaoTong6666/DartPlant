@@ -333,12 +333,139 @@ bool CheckSite(const SiteProbe& probe, unsigned kind, bool installed) {
            receipt.eliminated_boundary_coverage == DARTPLANT_COVERAGE_UNSUPPORTED;
 }
 
-bool RemoveSites() {
+bool CheckCaller(DartPlantRuntime* runtime, const SiteProbe& probe, unsigned kind, bool report) {
+#if defined(DARTPLANT_FIXTURE_SITES)
+    const auto& proof = kSites[kind];
+    DartPlantCallerIdentity identity{};
+    identity.struct_size = sizeof(identity);
+    const auto status =
+        dartplant_runtime_resolve_observed_caller(runtime, probe.handle, 0, 0, &identity);
+    if (status != DARTPLANT_OK || std::strcmp(identity.function_name, proof.caller) ||
+        std::strcmp(identity.library_uri, "package:dartplant_fixture/main.dart") ||
+        identity.call_offset != proof.offset || identity.observed.hits != probe.calls) {
+        __android_log_print(ANDROID_LOG_ERROR, "DartPlantRelation",
+                            "caller mismatch %u status=%d name=%s offset=%u expected=%u", kind,
+                            status, identity.function_name, identity.call_offset,
+                            unsigned(proof.offset));
+        return false;
+    }
+    if (report)
+        __android_log_print(ANDROID_LOG_INFO, "DartPlantRelation",
+                            "site=%u caller=%s hits=%u depth=%u frames=%s", kind, proof.caller,
+                            probe.calls.load(), kSiteInlineDepths[kind], kSiteInlineFrames[kind]);
+    return true;
+#else
+    (void) runtime;
+    (void) probe;
+    (void) kind;
+    (void) report;
+    return false;
+#endif
+}
+
+// Each checkpoint follows one Dart call. Checking the entire vector catches
+// swapped overrides, including two implementations returning the same value.
+struct DispatchEdge {
+    const char* cls;
+    DartPlantCallSiteKind kind;
+    SiteProbe probe{};
+};
+DispatchEdge edges[] = {{"HookPlanSubject", DARTPLANT_SITE_DYNAMIC},
+                        {"HookPlanBase", DARTPLANT_SITE_DISPATCH},
+                        {"HookPlanBase", DARTPLANT_SITE_DYNAMIC},
+                        {"HookPlanSubject", DARTPLANT_SITE_DISPATCH}};
+
+bool CloseEdges(DartPlantRuntime* runtime, bool verify) {
+    bool ok = true;
+    for (auto& [cls, kind, probe] : edges) {
+        if (verify && (!probe.handle || probe.calls != 1 || !CheckSite(probe, kind, true) ||
+                       !CheckCaller(runtime, probe, kind, false)))
+            ok = false;
+        if (probe.handle && verify &&
+            (dartplant_unhook_handle(probe.handle) != DARTPLANT_OK ||
+             !CheckSite(probe, kind, false)))
+            ok = false;
+        if (!Remove(&probe.handle)) ok = false;
+    }
+    return ok;
+}
+
+bool InstallEdges(DartPlantRuntime* runtime) {
+#if defined(DARTPLANT_FIXTURE_SITES)
+    for (auto& edge : edges)
+        if (edge.probe.handle) return false;
+    if (dartplant_fixture::InstallLocalGateHost() != DARTPLANT_OK) return false;
+    for (auto& [cls, kind, probe] : edges) {
+        probe.calls = 0;
+        DartPlantHookPlan *parent = nullptr, *selected = nullptr;
+        auto status = Build(runtime, cls, "compute", &parent);
+        if (status == DARTPLANT_OK)
+            status =
+                dartplant_runtime_build_site_hook_plan(runtime, parent, &kSites[kind], &selected);
+        const DartPlantHookOptions options = {
+            sizeof(options),
+            0,
+            [](DartPlantInvocation*, void* data) { ++static_cast<SiteProbe*>(data)->calls; },
+            nullptr,
+            &probe,
+            nullptr};
+        if (status == DARTPLANT_OK)
+            status = dartplant_runtime_install_hook_plan(
+                runtime, selected, &options, DARTPLANT_HOOK_ALLOW_PARTIAL_COVERAGE, &probe.handle);
+        dartplant_release_hook_plan(selected);
+        dartplant_release_hook_plan(parent);
+        if (status != DARTPLANT_OK || probe.calls || !CheckSite(probe, kind, true)) {
+            __android_log_print(ANDROID_LOG_ERROR, "DartPlantBehavior", "%s kind=%u status=%d", cls,
+                                unsigned(kind), status);
+            CloseEdges(runtime, false);
+            return false;
+        }
+    }
+    return true;
+#else
+    (void) runtime;
+    return false;
+#endif
+}
+
+bool CheckFutureKind(DartPlantRuntime* runtime, const char* name, bool suspendable) {
+    const DartPlantMethodQuery query = {
+        sizeof(query),          "package:dartplant_fixture/main.dart", "Global", name, "",
+        DARTPLANT_ENTRY_DEFAULT};
+    DartPlantMethod* method = nullptr;
+    auto status = dartplant_runtime_find_method(runtime, &query, &method);
+    bool ok = status == DARTPLANT_OK && method->function &&
+              method->function->source == dartplant::DartFunctionSource::kLiveVm &&
+              method->function->is_suspendable == suspendable;
+    if (!ok)
+        __android_log_print(ANDROID_LOG_ERROR, "DartPlantBehavior", "%s status=%d suspendable=%d",
+                            name, status,
+                            method && method->function && method->function->is_suspendable);
+    dartplant_release_method(method);
+    return ok;
+}
+
+bool CheckBehavior(DartPlantRuntime* runtime, uint32_t op, uint64_t step) {
+    if (op == 60) return InstallEdges(runtime);
+    if (op == 61) return CloseEdges(runtime, true);
+    if (op == 63)
+        return CheckFutureKind(runtime, "hookPlanPlainFuture", false) &&
+               CheckFutureKind(runtime, "hookPlanAwaitFuture", true);
+    if (op == 64 && (step < 1 || step > 7)) return false;
+    for (unsigned i = 0; i < std::size(edges); ++i) {
+        const auto& probe = edges[i].probe;
+        if (bool(probe.handle) != (op == 64) || probe.calls != unsigned(op == 62 || step > i))
+            return false;
+    }
+    return true;
+}
+
+bool RemoveSites(DartPlantRuntime* runtime) {
     bool ok = true;
     for (unsigned i = std::size(sites); i-- > 0;) {
         auto& probe = sites[i];
         if (!probe.handle) continue;
-        const bool active = CheckSite(probe, i, true);
+        const bool active = CheckSite(probe, i, true) && CheckCaller(runtime, probe, i, true);
         const bool stopped =
             dartplant_unhook_handle(probe.handle) == DARTPLANT_OK && CheckSite(probe, i, false);
         if (active && stopped)
@@ -582,6 +709,12 @@ uint64_t RunHookPlanProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_
                           int64_t value) {
     bool ok = false;
     DartPlantStatus status = DARTPLANT_OK;
+    if (operation >= 60 && operation <= 64) {
+        const bool pass = CheckBehavior(runtime, operation, expected);
+        __android_log_print(ANDROID_LOG_INFO, "DartPlantBehavior", "op=%u step=%u pass=%u",
+                            operation, unsigned(expected), unsigned(pass));
+        return pass;
+    }
     if (IsMemberOperation(operation)) {
         if ((operation == 50 || operation == 52) &&
             dartplant_fixture::InstallLocalGateHost() != DARTPLANT_OK)
@@ -695,7 +828,7 @@ uint64_t RunHookPlanProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_
                                                          &inline_handle);
         dartplant_release_hook_plan(inline_plan);
         ok = status == DARTPLANT_OK && InstallSites(runtime);
-        if (!ok) RemoveSites();
+        if (!ok) RemoveSites(runtime);
         ReleasePlans();
         break;
     }
@@ -814,7 +947,7 @@ uint64_t RunHookPlanProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_
         break;
     case 4:
         primary_count_at_remove = enters;
-        ok = RemoveSites();
+        ok = RemoveSites(runtime);
         ok = Remove(&primary) && dartplant_hook_handle_is_active(observer) && ok;
         ok = Remove(&inline_handle) && ok;
         ok = Remove(&alias_handle) && ok;
@@ -831,7 +964,7 @@ uint64_t RunHookPlanProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_
              observes == expected && failures == 0;
         ReleasePlans();
         if (!ok) {
-            RemoveSites();
+            RemoveSites(runtime);
             Remove(&inline_handle);
             Remove(&alias_handle);
             Remove(&observer);

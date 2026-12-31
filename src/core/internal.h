@@ -207,6 +207,28 @@ enum class HookRecordState {
 
 struct BoundCallSite;
 struct DartPlantListenerRecord {
+    struct SiteCounter {
+        std::atomic_uintptr_t pc{0};
+        std::atomic_uint64_t hits{0};
+    };
+    std::unique_ptr<SiteCounter[]> returns;
+    size_t return_count = 0;
+    SiteCounter callers[32];
+    std::atomic_uint64_t unclassified_callers{0};
+    void ObserveCaller(uintptr_t lr) {
+        if (lr) {
+            for (auto& site : callers) {
+                uintptr_t empty = 0;
+                if (site.pc.load(std::memory_order_relaxed) == lr ||
+                    site.pc.compare_exchange_strong(empty, lr, std::memory_order_relaxed) ||
+                    empty == lr) {
+                    site.hits.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+            }
+        }
+        unclassified_callers.fetch_add(1, std::memory_order_relaxed);
+    }
     // Set before release-publication of the plan admission bit.
     uintptr_t required_return_pc = 0;
     std::atomic_uint64_t entry_hits{0};
@@ -460,7 +482,9 @@ struct DartPlantHookHandle {
     DartPlantContinuationCallback continuation = nullptr;
     void* continuation_data = nullptr;
     DartPlantContinuationInt64Callback transform_int64 = nullptr;
-    std::unordered_map<uint64_t, bool> suspended;
+    std::unordered_map<uint64_t, DartPlantContinuationReceipt> suspended;
+    DartPlantContinuationReceipt completed[64]{};
+    size_t completed_cursor = 0;
     std::atomic_uint32_t continuation_callbacks{0};
     std::atomic_uint64_t continuation_events[DARTPLANT_CONTINUATION_CANCEL + 1]{};
     std::atomic_uint64_t transformed_values{0};

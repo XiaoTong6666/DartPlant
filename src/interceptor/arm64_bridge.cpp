@@ -72,6 +72,7 @@ bool RetainPublishedReturnPayload(const std::shared_ptr<DartCodePayload>& payloa
 void DestroyUnpublishedReturnEntry(DartCodePayload* payload) {
     if (payload == nullptr || payload->return_entry == nullptr || payload->return_entry_published)
         return;
+    payload->return_cookies.clear();
     DestroyArm64CallbackStub(payload->return_entry, payload->return_entry_size);
     payload->return_entry = nullptr;
     payload->return_entry_size = 0;
@@ -819,7 +820,19 @@ void* CreateArm64CallbackStub(DartPlantHook* hook, uintptr_t target, size_t* out
 void* CreateArm64PayloadReturnStub(DartCodePayload* payload, uintptr_t target, size_t* out_size) {
 #if defined(__aarch64__)
     if (payload == nullptr || out_size == nullptr || target == 0) return nullptr;
-    return AllocateSharedVeneer(SharedVeneerKind::kReturn, payload, target, out_size);
+    for (const auto& cookie : payload->return_cookies)
+        if (cookie->pc == target) return cookie->veneer;
+    try {
+        auto& site = payload->return_cookies.emplace_back(
+            std::make_unique<DartCodePayload::ReturnSite>(payload, target, nullptr));
+        site->veneer =
+            AllocateSharedVeneer(SharedVeneerKind::kReturn, site.get(), target, out_size);
+        if (site->veneer) return site->veneer;
+        payload->return_cookies.pop_back();
+    } catch (...) {
+        return nullptr;
+    }
+    return nullptr;
 #else
     (void) payload;
     (void) target;
@@ -926,14 +939,6 @@ DartPlantStatus InstallArm64ReturnInterception(DartPlantHook* hook) {
         SetLastError("Dart callback code range is invalid");
         return DARTPLANT_PROFILE_MISMATCH;
     }
-    if (payload->return_entry == nullptr) {
-        payload->return_entry = CreateArm64PayloadReturnStub(payload.get(), payload->start,
-                                                             &payload->return_entry_size);
-        if (payload->return_entry == nullptr) {
-            SetLastError("failed to allocate payload-level ARM64 return veneer");
-            return DARTPLANT_HOOK_FAILED;
-        }
-    }
 
     std::span<const uint32_t> handler_offsets;
     if (hook->method_storage) handler_offsets = hook->method_storage->handler_offsets;
@@ -949,7 +954,6 @@ DartPlantStatus InstallArm64ReturnInterception(DartPlantHook* hook) {
         return DARTPLANT_UNSUPPORTED_ABI;
     }
 
-    const uintptr_t return_entry = reinterpret_cast<uintptr_t>(payload->return_entry);
     std::vector<Arm64ReturnPatch> newly_installed;
     std::vector<Arm64ReturnPatch*> existing_consumed;
     std::vector<uintptr_t> acquired_sites;
@@ -1026,6 +1030,14 @@ DartPlantStatus InstallArm64ReturnInterception(DartPlantHook* hook) {
             acquired_sites.push_back(candidate.address);
             continue;
         }
+        size_t size = 0;
+        auto* veneer = CreateArm64PayloadReturnStub(payload.get(), candidate.address, &size);
+        if (!veneer) return rollback_newly_installed("failed to allocate ARM64 return site");
+        if (!payload->return_entry) {
+            payload->return_entry = veneer;
+            payload->return_entry_size = size;
+        }
+        const auto return_entry = reinterpret_cast<uintptr_t>(veneer);
         uint32_t branch = 0;
         if (current != candidate.original_instruction ||
             !EncodeDirectBranch(candidate.address, return_entry, &branch) ||

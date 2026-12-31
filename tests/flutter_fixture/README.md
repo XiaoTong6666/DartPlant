@@ -97,6 +97,9 @@ pure Dart `method_*` checks, embedded HookPlan scenarios and runtime checks.
 | `aot_operator`, `aot_callable`, `aot_generic`, `aot_closure` | Direct and dynamic calls, instantiated types, bounds, distinct tear-off receivers and unrelated captured environments. The closure target is the retained instance method. |
 | `aot_nullable`, `aot_record`, `aot_late` | Both null branches, record field identity and retry after failed initialization. |
 | `aot_returns`, `aot_exception`, `aot_recursive` | Early and equal returns, catch, rethrow, exception identity, finally order and nested callback pairing. Equal results leave source branch identity unknown. |
+| `receiver_dispatch` | Check exact Dart receiver types and results against four subscriptions after each dynamic or table call. A same-result namesake and an unrelated override must stay invisible. |
+| `future_boundary` | Compare retained VM suspendable flags, Future identity, synchronous throws and delayed errors. No ticket cooperation or hook installation is required. |
+| `framework_back` | Send predictive back messages through Flutter’s back gesture channel. Verify observer order, cancellation, commit, fallback and cleanup. This tests framework behavior without simulating Android touch input. |
 | `hook_plan` | Entry aliasing, listener isolation, retained leaf calls, dispatch, normal FFI callback return, rollback and restoration. |
 
 Each `aot_*` scenario runs a baseline, validates the plan, installs at zero
@@ -112,8 +115,25 @@ candidate, and rechecks the bound plan before subscribing. In the report,
 `relation_evidence` contains the public `DartPlantCallRelationEvidence` mask
 for each validated caller. A dispatch filter proves the return PC at the
 selected target. A receiver identity requires separate application evidence.
-`p1_a` reports the tested return and unwind behaviors. Both source branch
-identity and distinct machine return sites remain unknown for equal results.
+`dartplant_runtime_resolve_observed_caller` resolves LR minus four in the
+current ARM64 image using the retained live directory. Missing, overlapping
+and shared identities fail closed. The fixture compares the live identity
+and offset with the compiler site. `caller_frames` links the physical
+caller to its source-map stack. The CI build archives the filtered
+`hook_plan_sites.inventory.json` alongside each embedded APK.
+
+`hook_plan_coverage.functions` groups independent subscriptions by fixture
+method. Each row lists the evidence available in that run. Only a successful
+requested scope promotes dimensions to `verified`. A `partial` verdict leaves
+the complete call graph, receiver set, source paths and removed boundaries
+open. The framework and Future controls have their own scenario receipts.
+Neither contributes to the count of hooked methods.
+
+`p1_a` reports return and unwind behavior. CI reconciles each observed LR
+and physical RET with entry, leave and unwind totals before and after unhook.
+Skipping the original produces a logical leave without a physical RET.
+Distinct machine sites can be observed even when source branch identity
+remains unknown.
 
 The typed positive cases in `hook_plan` require a proven DEFAULT entry.
 In profile mode several logical entry kinds can resolve to a single address.
@@ -152,7 +172,8 @@ request, and early cancellation ends its ticket without a completion event.
 
 The `p1_b` report requires ten ordered native records, including separate
 controls for a wrong handle, duplicate completion, pause, pending unhook
-and a stale ticket. The same-address cross-isolate-group ticket test runs
+and a stale ticket. CI also checks ten distinct tickets before and after
+removal, including the suspended Future whose ticket is retired. The same-address cross-isolate-group ticket test runs
 on the synthetic host. The device report leaves that control unexercised.
 
 A2 and A3 use explicit producer cooperation. A4 (automatic lifecycle

@@ -328,6 +328,9 @@ extern "C" DartPlantArm64ReturnDispatchResult dartplant_arm64_dispatch_return_fr
     DartPlantHook* hook, uint64_t result0, uint64_t result1, uint64_t fp_result_bits,
     uintptr_t return_lr, uintptr_t return_spreg, uintptr_t return_fp);
 
+extern "C" DartPlantArm64ReturnDispatchResult dartplant_arm64_dispatch_return_from_site(
+    const dartplant::DartCodePayload::ReturnSite* site, uint64_t result0, uint64_t result1,
+    uint64_t fp_result_bits, uintptr_t lr, uintptr_t spreg, uintptr_t fp);
 extern "C" DartPlantArm64ReturnDispatchResult dartplant_arm64_dispatch_return_from_payload(
     dartplant::DartCodePayload* payload, uint64_t result0, uint64_t result1,
     uint64_t fp_result_bits, uintptr_t return_lr, uintptr_t return_spreg, uintptr_t return_fp);

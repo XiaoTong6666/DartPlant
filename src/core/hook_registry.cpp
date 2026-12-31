@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <new>
 #include <vector>
 
 #include "core/internal.h"
@@ -316,6 +317,21 @@ bool HasSharedCodeEvidence(const DartPlantMethod& method) {
     if (method.function == nullptr || method.function->code_target == nullptr) return false;
     return method.function->code_target->IsShared() &&
            method.function->code_target->HasAlias(method.function->identity);
+}
+
+// Bind counters before any listener becomes callable, including ordinary
+// method handles. Keep this copy when the physical hook releases its sites.
+bool PrepareReturnCounters(const DartPlantHook& hook, DartPlantListenerRecord& record) {
+    const auto& sites = hook.payload_return_sites;
+    if (sites.empty()) return true;
+    record.returns.reset(new (std::nothrow) DartPlantListenerRecord::SiteCounter[sites.size()]);
+    if (!record.returns) {
+        SetLastError("failed to allocate listener return counters");
+        return false;
+    }
+    record.return_count = sites.size();
+    for (size_t i = 0; i < sites.size(); ++i) record.returns[i].pc = sites[i];
+    return true;
 }
 
 std::shared_ptr<DartPlantListenerRecord> MakeListenerLocked(
@@ -1440,7 +1456,11 @@ DartPlantStatus InstallCallbackHook(
     }
 
     if (real_dart && !IsSuspendableEntry(options.flags)) {
-        const DartPlantStatus return_status = InstallArm64ReturnInterception(hook.get());
+        DartPlantStatus return_status = InstallArm64ReturnInterception(hook.get());
+        if (return_status == DARTPLANT_OK && !PrepareReturnCounters(*hook, *first_listener)) {
+            (void) RestoreArm64ReturnInterception(hook.get());
+            return_status = DARTPLANT_HOOK_FAILED;
+        }
         if (return_status != DARTPLANT_OK) {
             DestroyArm64CallbackStub(hook->replacement_entry, hook->replacement_entry_size);
             hook->replacement_entry = nullptr;
@@ -1750,6 +1770,7 @@ DartPlantStatus AddCallbackListener(DartPlantHook* hook, const DartPlantMethod* 
             return DARTPLANT_UNSUPPORTED_ABI;
         }
     }
+    if (!PrepareReturnCounters(*hook, *record)) return DARTPLANT_HOOK_FAILED;
     InsertListenerLocked(hook, record);
     auto* listener = new DartPlantListener;
     listener->hook = hook;

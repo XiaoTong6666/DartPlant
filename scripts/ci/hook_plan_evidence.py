@@ -58,6 +58,16 @@ def aot_native_receipts(log_text: str) -> dict[str, list[str]]:
     names = tuple(AOT_SCENARIOS)
     receipts = {}
     for line in log_text.splitlines():
+        _, tag, operation = line.partition("DartPlantBehavior: ")
+        if tag:
+            future = operation.startswith(("op=63 ", "hookPlanPlainFuture ", "hookPlanAwaitFuture "))
+            name = "future_boundary" if future else "receiver_dispatch"
+            receipts.setdefault(name, []).append(operation.rstrip())
+            continue
+        _, tag, ticket = line.partition("DartPlantHookPlan: ticket=")
+        if tag:
+            receipts.setdefault("hook_plan_async", []).append("ticket=" + ticket.rstrip())
+            continue
         _, tag, operation = line.partition("DartPlantHookPlan: op=")
         if tag and operation.partition(" ")[0] in ASYNC_OPERATIONS:
             # The shared probe appends unrelated entry counters to its status.
@@ -77,9 +87,64 @@ def aot_native_receipts(log_text: str) -> dict[str, list[str]]:
     return receipts
 
 
+# Ordered by issue, independent of the numeric ticket base for this process.
+# Position is the number of native control records before the active snapshot.
+# The second Future completes first. The last one stays suspended through unhook.
+_TICKET_CASES = (
+    (5, "hookPlanAsync", "1/1/1/0/0", 1),
+    (4, "hookPlanAsync", "1/1/1/0/0", 1),
+    (5, "hookPlanAsync", "0/0/0/1/0", 0),
+    (5, "hookPlanAsync", "1/1/0/1/0", 0),
+    (5, "hookPlanSyncStar", "2/2/1/0/0", 2),
+    (5, "hookPlanSyncStar", "2/2/1/0/0", 2),
+    (6, "hookPlanAsyncStar", "3/3/1/0/0", 2),
+    (6, "hookPlanAsyncStar", "1/0/0/0/1", 1),
+    (6, "hookPlanAsyncStar", "1/1/0/1/0", 1),
+    (7, "hookPlanAsync", "1/0/0/0/0", 0),
+)
+
+
+def ticket_receipts(native: list[str]) -> list[dict] | None:
+    """Check each ticket on its own handle before and after removal."""
+    controls = 0
+    received = []
+    ids = set()
+    for row in native:
+        if not row.startswith("ticket="):
+            controls += 1
+            continue
+        match = re.match(r"ticket=([1-9][0-9]{0,19}) ", row)
+        if not match or int(match[1]) >= 1 << 64:
+            return None
+        ids.add(int(match[1]))
+        received.append((controls, row))
+    if len(ids) != len(_TICKET_CASES):
+        return None
+
+    records = []
+    expected = []
+    for ticket, (position, member, events, transformed) in zip(sorted(ids), _TICKET_CASES):
+        counts = list(map(int, events.split("/")))
+        terminal = bool(sum(counts[2:]))
+        records.append(dict(ticket=ticket, member=member, events=counts, transformed=transformed,
+                            terminal=terminal, suspended=not terminal))
+        expected.append((position, f"ticket={ticket} member={member} phase=active events={events} "
+                        f"transformed={transformed} suspended={int(not terminal)} terminal={int(terminal)}"))
+    # Stable sort preserves issue order for tickets between the same controls.
+    ordered = sorted(expected, key=lambda row: row[0])
+    # RemoveMembers releases streams, iterables and Futures in reverse handle order.
+    ordered.extend((9, expected[i][1].replace("phase=active", "phase=removed"))
+                   for i in (6, 7, 8, 4, 5, 0, 1, 2, 3, 9))
+    return records if received == ordered else None
+
+
+def async_operations(native: list[str]) -> list[str]:
+    return [row for row in native if not row.startswith("ticket=")]
+
+
 def async_passed(event: dict, native: list[str]) -> bool:
     return (
-        tuple(native) == ASYNC_RECEIPTS
+        tuple(async_operations(native)) == ASYNC_RECEIPTS and ticket_receipts(native) is not None
         and set(event) == {"name", "event", "state", *ASYNC_CHECKS}
         and all(event.get(key) is True for key in ASYNC_CHECKS)
     )
@@ -97,7 +162,11 @@ def path_coverage(scenarios: dict[str, dict]) -> dict:
         if name == "aot_returns":
             # Replaying distinct inputs proves outputs and callback pairing.
             # AOT may merge the two zero returns or share their epilogue.
-            paths[name].update(source_branch_identity="unknown", distinct_return_sites="unknown")
+            target = scenarios[name].get("target")
+            distinct = "unknown" if not target else (
+                status if target["observed_returns"] > 1 else "not_observed"
+            )
+            paths[name].update(source_branch_identity="unknown", distinct_return_sites=distinct)
     if paths:
         result["p1_a"] = paths
     if "hook_plan_async" in scenarios:
@@ -121,16 +190,127 @@ def path_coverage(scenarios: dict[str, dict]) -> dict:
     return result
 
 
-def aot_passed(name: str, event: dict, native: list[str]) -> bool:
+def function_coverage(report: dict, verified: bool) -> dict:
+    """Index independent proofs by fixture Function and subscription.
+
+    Each claim names the observed scope. Never union disjoint subscriptions
+    (in particular the three verifiedAbiInt64 modes) into a coverage proof.
+    """
+    functions = {}
+
+    def record(function: str, scenario: str, **claims: str) -> None:
+        dimensions = dict.fromkeys(("entry", "caller", "dispatch", "return", "exception",
+                                    "continuation", "inline", "abi"), "unknown")
+        dimensions.update(claims)
+        functions.setdefault(function, {})[scenario] = {
+            "verdict": "partial" if verified and claims else "not_verified",
+            "verified": list(claims) if verified else [],
+            "evidence": dimensions,
+        }
+
+    for name, case in report.get("scenarios", {}).items():
+        if name in AOT_SCENARIOS:
+            target = case.get("target")
+            claims = {}
+            if target:
+                claims = {"entry": "selected_target", "caller": "observed_return_pcs",
+                          "return": ("all_known_ret_sites" if target["all_known_returns_observed"]
+                                     else "some_known_ret_sites")}
+                if target["unwinds"]:
+                    claims["exception"] = ("bound_handlers_and_unwind" if name == "aot_exception"
+                                           else "observed_unwind")
+                if name in ("aot_full", "aot_artifact", "aot_consumer"):
+                    claims["abi"] = "int64_fixture"
+                if name == "aot_live":
+                    claims["abi"] = "unproven_write_rejected"
+            record(AOT_SCENARIOS[name].target, name, **claims)
+        elif name == "hook_plan_async":
+            for member in ("hookPlanAsync", "hookPlanSyncStar", "hookPlanAsyncStar"):
+                tickets = [t for t in case.get("tickets") or [] if t["member"] == member]
+                claims = (dict(entry="suspendable_entry", continuation="cooperative_tickets")
+                          if tickets else {})
+                record("Global." + member, name, **claims)
+        elif name == "receiver_dispatch":
+            for cls in ("HookPlanBase", "HookPlanSubject"):
+                claims = (dict(caller="dynamic_and_table", dispatch="dart_type_and_selected_target")
+                          if case["scenario_passed"] else {})
+                record(cls + ".compute", name, **claims)
+    if "entry_pair" in report:
+        pair = next((key for key, status in report["entry_pair"].items() if status == "verified"), None)
+        record("EntryPair.take", "hook_plan", **({"entry": pair} if pair else {}))
+        for keys, function in (
+            (("direct_calls", "inline_leaf_calls"), "Global.hookPlanAlias"),
+            (("table_dispatch", "dynamic_dispatch"), "HookPlanSubject.compute"),
+        ):
+            claims = {}
+            if all(key in report["caller_frames"] for key in keys):
+                claims["caller"] = "retained_live_callers"
+                if "inline_leaf_calls" in keys:
+                    claims["inline"] = "compiler_frames_and_residual_call"
+                else:
+                    claims["dispatch"] = "filtered_target"
+            record(function, "hook_plan", **claims)
+    return functions
+
+
+def _site_rows(text: str, count: int, total: int, *, callers: bool) -> list[dict] | None:
+    parts = text.split(",")
+    if not 0 < count <= 32 or len(parts) != count:
+        return None
+    rows = []
+    seen = set()
+    for part in parts:
+        match = re.fullmatch(r"([1-9][0-9]{0,19})=(0|[1-9][0-9]{0,2})", part)
+        if not match:
+            return None
+        pc, hits = map(int, match.groups())
+        if pc >= 1 << 64 or pc % 4 or pc in seen or (callers and not hits):
+            return None
+        seen.add(pc)
+        rows.append(dict(pc=pc, hits=hits))
+    return rows if sum(row["hits"] for row in rows) == total else None
+
+
+def target_receipt(name: str, native: list[str]) -> dict | None:
+    """Match before-unhook counters to the replay and the fixture call contract."""
     expected = AOT_SCENARIOS[name]
     symbol = expected.target.split(".", 1)[1]
     leaves = expected.observed - expected.exceptions
-    if native != [
+    # The second call is skipped only in these two cases. It has a logical
+    # leave and a caller, but cannot have reached a physical return.
+    physical = leaves - int(name in ("aot_full", "aot_artifact"))
+    if len(native) != 5 or native[:2] != [
         f"target={expected.target} plan=0 evidence=4 entry_status=0 targets=1",
         f"target={symbol} install=0 handle=1",
+    ] or native[3] != (
         f"target={symbol} removed_mask=0 observed={expected.observed} leaves={leaves} "
-        f"exceptions={expected.exceptions} valid=1",
-    ]:
+        f"exceptions={expected.exceptions} valid=1"
+    ) or native[4] != native[2].replace("phase=active", "phase=restored", 1):
+        return None
+    match = re.fullmatch(
+        rf"phase=active entries={expected.observed} leaves={leaves} unwinds={expected.exceptions} "
+        rf"physical={physical} ret=([1-9][0-9]?)/([1-9][0-9]?) all=([01]) paired=1 "
+        r"callers=([1-9][0-9]?) unclassified=0 returns=(\S+) origins=(\S+)", native[2],
+    )
+    if not match:
+        return None
+    observed, count, complete, callers = map(int, match.groups()[:4])
+    sites = _site_rows(match[5], count, physical, callers=False)
+    origins = _site_rows(match[6], callers, expected.observed, callers=True)
+    if not sites or not origins or observed != sum(row["hits"] > 0 for row in sites):
+        return None
+    if complete != (observed == count):
+        return None
+    return dict(entries=expected.observed, leaves=leaves, unwinds=expected.exceptions,
+                physical_returns=physical, return_sites=count, observed_returns=observed,
+                observed_callers=callers, unclassified_callers=0, exits_accounted=True,
+                all_known_returns_observed=bool(complete), retained_after_unhook=True,
+                returns=sites, callers=origins)
+
+
+def aot_passed(name: str, event: dict, native: list[str]) -> bool:
+    expected = AOT_SCENARIOS[name]
+    if target_receipt(name, native) is None:
         return False
     checks = event.get("checks")
     fields = {"event", "name", "state", "scope", "mode", "checks", "observed", "leaves",
@@ -174,10 +354,14 @@ class NativeReceipts:
     restored: bool | None
     sites: dict[str, SiteReceipt]
     relation_evidence: dict[str, int]
+    relation_rows: list[str]
+    caller_frames: dict[str, dict]
 
     def matches(self, event: dict) -> bool:
         targets = self.installed_targets
         if targets is None or not self.restored or len(self.relation_evidence) != len(SITES):
+            return False
+        if len(self.relation_rows) != len(SITES) or len(self.caller_frames) != len(SITES):
             return False
         expected_unchecked = 16 if targets == 2 else 0
         if (self.normal, self.unchecked, self.leaves) != (32 - expected_unchecked, expected_unchecked, 32):
@@ -194,7 +378,12 @@ def native_receipts(log_text: str) -> NativeReceipts:
     """Require unique receipts, including the alias indices and matching removal."""
     pair = []
     sites = []
+    rows = []
     for line in log_text.splitlines():
+        _, tag, message = line.partition("DartPlantRelation: ")
+        if tag:
+            rows.append(message.rstrip())
+            continue
         _, tag, message = line.partition("DartPlantHookPlan: ")
         if not tag:
             continue
@@ -251,4 +440,16 @@ def native_receipts(log_text: str) -> NativeReceipts:
             receipts[key] = SiteReceipt(
                 bool(active), before, observed, bool(after), bool(inline), bool(boundary)
             )
-    return NativeReceipts(installed, normal, unchecked, leaves, restored, receipts, relations)
+    caller_frames = {}
+    for index, (key, hits) in enumerate(SITES):
+        caller = CALLERS[index]
+        frames = [caller]
+        if key == "inline_leaf_calls":
+            frames.extend(("hookPlanInline", "hookPlanInlineInner"))
+        depth = len(frames) - 1
+        expected = f"site={index} caller={caller} hits={hits} depth={depth} frames={'>'.join(frames)}"
+        matching = [row for row in rows if row.startswith(f"site={index} ")]
+        if matching == [expected] and key in receipts and receipts[key].observed == hits:
+            caller_frames[key] = dict(caller=caller, hits=hits, depth=depth, frames=frames)
+    return NativeReceipts(installed, normal, unchecked, leaves, restored, receipts, relations,
+                          rows, caller_frames)

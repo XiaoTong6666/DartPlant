@@ -65,3 +65,35 @@ Closures and synthetic dispatchers are intentionally outside this producer's
 current enumeration. `has_optional_parameters` is emitted so the runtime-side
 consumer can keep typed frames fail-closed until optional argument transport is
 implemented.
+
+## AOT caller and handler diagnostics
+
+Use the matching ARM64 `gen_snapshot`, transformed DILL, final ELF and
+`dartplant_aot_abi_analyzer_cli` from the host build. The default fixture
+invocation also writes `hook_plan_sites.inventory.json` alongside the header.
+For a different compiler filter or an individual regular method, run
+
+```sh
+python3 tools/compiler-oracle/hook_plan_sites.py "$GEN_SNAPSHOT" "$DILL" "$LIBAPP" "$ANALYZER" calls.json --inventory-filter compute
+python3 tools/compiler-oracle/hook_plan_sites.py "$GEN_SNAPSHOT" "$DILL" "$LIBAPP" "$ANALYZER" handlers.h --handler package:sample/service.dart Service compute kCompute
+```
+
+The inventory covers regular functions in the filtered compiler log.
+`whole_program_complete` stays false. `callers` lists a relation only when
+the compiler names the target, the final ELF contains the call at that
+offset, and the decoded target matches its located normal entry. The
+`functions` section retains unconfirmed direct calls with their relation
+status and `rejected` records failed or ambiguous identities. Missing tables
+are represented by null. Dispatch selectors alone cannot identify a receiver.
+
+`inline_instances` reports source-map intervals and ordered frame names.
+One inlining can span multiple intervals. Frame names are compiler display
+names. A residual leaf call provides a physical observation point, while a
+removed boundary remains unsupported. The report supplies offline evidence
+only. Runtime owner validation, event observations and independent behavior
+checks remain separate.
+
+For `--handler` use `Global` for a top-level function. The generated
+`kComputeHandlers` record binds catch roots to the normal entry using
+the PC descriptors, handler table, stack maps and final ELF bytes. Missing
+or inconsistent tables prevent generation.

@@ -84,6 +84,13 @@ struct DartRuntimeOwnerIdentity {
 // that affects the shared body therefore belongs here rather than to an
 // individual entry hook.
 struct DartCodePayload {
+    // Individually stable cookies: a stale veneer may execute after restoration.
+    struct ReturnSite {
+        DartCodePayload* payload;
+        uintptr_t pc;
+        void* veneer;
+    };
+    std::vector<std::unique_ptr<ReturnSite>> return_cookies;
     using Id = uintptr_t;
 
     mutable std::mutex mutex;

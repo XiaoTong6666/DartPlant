@@ -1,3 +1,4 @@
+import 'package:dartplant_fixture/behavior_probe.dart';
 import 'package:dartplant_fixture/hook_plan_decoy.dart' as decoy;
 import 'package:dartplant_fixture/main.dart';
 import 'package:dartplant_fixture/semantic_probe.dart';
@@ -25,6 +26,47 @@ void main() {
     expect(hookPlanChecked(HookPlanBase<num>(), 1.5), 1001);
   });
 
+  test('polymorphic checks require all seven receipts and restore', () {
+    final operations = <int>[];
+    final checks = runReceiverDispatch((op, [expected = 0, value = 0]) {
+      operations.add(op == 64 ? expected : op);
+      return 1;
+    });
+    expect(checks.values, everyElement(isTrue));
+    expect(operations, [60, 1, 2, 3, 4, 5, 6, 7, 61, 62]);
+    final miss = runReceiverDispatch(
+        (op, [expected = 0, value = 0]) => op == 64 && expected == 5 ? 0 : 1);
+    expect(miss['edges'], isFalse);
+    expect(miss['restored'], isTrue);
+  });
+
+  test('ordinary Future and async differ in identity and error delivery',
+      () async {
+    final checks = await runFutureBoundary(
+        (op, [expected = 0, value = 0]) => op == 63 ? 1 : 0);
+    expect(checks.values, everyElement(isTrue));
+    final missing =
+        await runFutureBoundary((op, [expected = 0, value = 0]) => 0);
+    expect(missing['vm_kind'], isFalse);
+  });
+
+  testWidgets('framework gesture dispatch follows version policy and cleans up',
+      (tester) async {
+    await tester.pumpWidget(const DartPlantFixtureApp());
+    const policy = String.fromEnvironment('DARTPLANT_CI_FLUTTER_VERSION');
+    // Without toolchain metadata, independently exercise both predictions.
+    final first =
+        (await tester.runAsync(() => runFrameworkBack(notifyAll: false)))!;
+    final all =
+        (await tester.runAsync(() => runFrameworkBack(notifyAll: true)))!;
+    expect(first['cleanup'], isTrue);
+    expect(all['cleanup'], isTrue);
+    expect(first['observer_policy'], isNot(all['observer_policy']));
+    final expectAll =
+        policy.isEmpty ? all['observer_policy']! : policy == '3.44.1';
+    expect((expectAll ? all : first).values, everyElement(isTrue));
+  });
+
   test('only the two intended callers share the main library leaf', () {
     for (final value in [-5, 0, 17]) {
       expect(hookPlanDirect(value), value + 54);
@@ -50,6 +92,7 @@ void main() {
       'method_all',
       ...methodCounterexampleLabels.keys,
       ...semanticProbeLabels.keys,
+      ...behaviorProbeLabels.keys,
       'hook_plan_async',
       'hook_plan',
       'normal',

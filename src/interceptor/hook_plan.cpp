@@ -559,6 +559,18 @@ extern "C" DartPlantStatus dartplant_hook_handle_get_coverage(
     return DARTPLANT_OK;
 }
 
+namespace {
+// The site binds the plan's original proven targets. A surviving entry must
+// not hide a newly ambiguous sibling or a partially detached subscription.
+DartPlantEntryCoverage SiteCoverage(const DartPlantHookHandle& handle,
+                                    const DartPlantHookCoverageReceipt& entries) {
+    const auto bound = handle.coverage.proven_entry_mask;
+    if (!bound || (entries.proven_entry_mask & bound) != bound) return DARTPLANT_COVERAGE_AMBIGUOUS;
+    return (entries.installed_entry_mask & bound) == bound ? DARTPLANT_COVERAGE_HOOKED
+                                                           : DARTPLANT_COVERAGE_PROVEN;
+}
+}  // namespace
+
 extern "C" DartPlantStatus dartplant_hook_handle_get_semantic_coverage(
     const DartPlantHookHandle* handle, DartPlantSemanticCoverageReceipt* out) {
     if (!out || out->struct_size < sizeof(*out)) return DARTPLANT_INVALID_ARGUMENT;
@@ -596,12 +608,10 @@ extern "C" DartPlantStatus dartplant_hook_handle_get_semantic_coverage(
     if (handle->site) {
         receipt.has_site = 1;
         receipt.site_kind = handle->site->kind;
-        receipt.site_evidence =
-            entries.proven_entry_mask ? DARTPLANT_COVERAGE_PROVEN : DARTPLANT_COVERAGE_AMBIGUOUS;
-        receipt.site_installed = entries.installed_entry_mask != 0;
-        // A site plan has exactly one target. Dispatch filters the saved LR
-        // before admitting this listener, including on a shared trampoline.
-        receipt.site_hits = receipt.target_hits[0];
+        const auto site = SiteCoverage(*handle, entries);
+        receipt.site_installed = site == DARTPLANT_COVERAGE_HOOKED;
+        receipt.site_evidence = receipt.site_installed ? DARTPLANT_COVERAGE_PROVEN : site;
+        for (auto hits : receipt.target_hits) receipt.site_hits += hits;
         if (receipt.site_kind == DARTPLANT_SITE_INLINE_LEAF)
             receipt.inline_attribution = entries.inline_coverage;
     }
@@ -611,6 +621,136 @@ extern "C" DartPlantStatus dartplant_hook_handle_get_semantic_coverage(
 
 namespace {
 
+const dartplant::DartPlantListenerRecord* TargetRecord(const DartPlantHookHandle* handle,
+                                                       size_t target) {
+    if (!handle || handle->listeners.empty()) return nullptr;
+    // Same single-target projection as dartplant_hook_handle_get_coverage.
+    if (!handle->coverage.struct_size)
+        return target == 0 ? handle->listeners.front()->record.get() : nullptr;
+    if (target >= handle->coverage.physical_target_count) return nullptr;
+    for (const auto* listener : handle->listeners) {
+        auto kind = listener->record->requested_method->record.entry_kind;
+        if (handle->coverage.target_indices[kind] == target) return listener->record.get();
+    }
+    return nullptr;
+}
+}  // namespace
+
+extern "C" DartPlantStatus dartplant_hook_handle_get_target_receipt(
+    const DartPlantHookHandle* handle, size_t target, DartPlantTargetReceipt* out) {
+    const auto* record = TargetRecord(handle, target);
+    if (!record || !out || out->struct_size < sizeof(*out)) return DARTPLANT_INVALID_ARGUMENT;
+    *out = {};
+    out->struct_size = sizeof(*out);
+    out->entries = record->entry_hits.load();
+    out->leaves = record->leave_count.load();
+    out->unwinds = record->exception_count.load();
+    out->exits_accounted = out->entries && out->entries == out->leaves + out->unwinds;
+    out->unclassified_callers = record->unclassified_callers.load();
+    for (const auto& site : record->callers) out->observed_callers += site.pc.load() != 0;
+    out->return_sites = record->return_count;
+    for (size_t i = 0; i < record->return_count; ++i) {
+        const auto hits = record->returns[i].hits.load();
+        out->physical_returns += hits;
+        out->observed_returns += hits != 0;
+    }
+    out->all_known_returns_observed =
+        out->return_sites && out->return_sites == out->observed_returns;
+    return DARTPLANT_OK;
+}
+
+extern "C" DartPlantStatus dartplant_hook_handle_get_return_site(const DartPlantHookHandle* handle,
+                                                                 size_t target, size_t index,
+                                                                 DartPlantSiteHits* out) {
+    const auto* record = TargetRecord(handle, target);
+    if (!record || !out || index >= record->return_count) return DARTPLANT_INVALID_ARGUMENT;
+    const auto& site = record->returns[index];
+    *out = {site.pc.load(), site.hits.load()};
+    return DARTPLANT_OK;
+}
+
+extern "C" DartPlantStatus dartplant_hook_handle_get_observed_caller(
+    const DartPlantHookHandle* handle, size_t target, size_t index, DartPlantSiteHits* out) {
+    const auto* record = TargetRecord(handle, target);
+    if (!record || !out || index >= std::size(record->callers)) return DARTPLANT_INVALID_ARGUMENT;
+    const auto& site = record->callers[index];
+    *out = {site.pc.load(), site.hits.load()};
+    return out->pc ? DARTPLANT_OK : DARTPLANT_INVALID_ARGUMENT;
+}
+
+extern "C" DartPlantStatus dartplant_runtime_resolve_observed_caller(
+    DartPlantRuntime* runtime, const DartPlantHookHandle* handle, size_t target, size_t index,
+    DartPlantCallerIdentity* out) {
+    if (!runtime || !out || out->struct_size < sizeof(*out)) return DARTPLANT_INVALID_ARGUMENT;
+    *out = {};
+    out->struct_size = sizeof(*out);
+    DartPlantSiteHits observed{};
+    if (dartplant_hook_handle_get_observed_caller(handle, target, index, &observed) !=
+            DARTPLANT_OK ||
+        observed.pc < 4 || observed.pc % 4 || !observed.hits)
+        return DARTPLANT_INVALID_ARGUMENT;
+    auto operation = dartplant::AcquireRuntimeOperation(runtime);
+    if (!operation) return DARTPLANT_RUNTIME_NOT_READY;
+    std::lock_guard lock(runtime->mutex);
+    const auto* method = TargetRecord(handle, target)->requested_method.get();
+    if (!ValidMethod(runtime, method)) return DARTPLANT_RUNTIME_NOT_READY;
+    if (method->function->code_target->IsShared()) return DARTPLANT_SHARED_CODE_ENTRY;
+    const auto& owner = method->function->owner;
+    const auto& group = dartplant::RuntimeIsolateGroup(runtime);
+    const auto* image = group.image_set.FindById(owner.image_id);
+    if (!image || !image->IsActive() || image->OwnerIdentity() != owner)
+        return DARTPLANT_RUNTIME_NOT_READY;
+    if (!image->live_entry_count || !group.live_snapshot_index) return DARTPLANT_METHOD_NOT_FOUND;
+    const auto pc = observed.pc - 4;
+    if (!image->ContainsRuntimeRange(pc, 4)) return DARTPLANT_ADDRESS_OUTSIDE_EXECUTABLE;
+    const dartplant::SnapshotFunction* match = nullptr;
+    uint32_t kinds = 0;
+    for (const auto& fn : group.live_snapshot_index->functions) {
+        if (!fn.live || owner.runtime_generation != fn.runtime_generation ||
+            owner.engine_incarnation_epoch != fn.engine_incarnation_epoch ||
+            owner.isolate_group_incarnation_epoch != fn.isolate_group_incarnation_epoch ||
+            owner.image_id != fn.runtime_image_id ||
+            owner.image_incarnation_epoch != fn.runtime_image_incarnation_epoch ||
+            fn.code_instructions_length < 4 || pc < fn.code_payload_start ||
+            pc - fn.code_payload_start > fn.code_instructions_length - 4)
+            continue;
+        if (fn.entry_alias_count > 1) return DARTPLANT_SHARED_CODE_ENTRY;
+        if (!image->ContainsRuntimeRange(fn.code_payload_start, fn.code_instructions_length))
+            return DARTPLANT_ADDRESS_OUTSIDE_EXECUTABLE;
+        // Only sibling entry kinds of one logical Function can share a body.
+        if (static_cast<unsigned>(fn.entry_kind) >= DARTPLANT_ENTRY_KIND_COUNT ||
+            (kinds & (1u << fn.entry_kind)) ||
+            (match &&
+             (fn.code_payload_start != match->code_payload_start ||
+              fn.code_instructions_length != match->code_instructions_length ||
+              fn.owner_class_id != match->owner_class_id ||
+              fn.owner_function_index != match->owner_function_index ||
+              fn.function_object != match->function_object ||
+              fn.library_uri != match->library_uri || fn.class_name != match->class_name ||
+              fn.function_name != match->function_name || fn.signature != match->signature)))
+            return DARTPLANT_AMBIGUOUS_METHOD;
+        kinds |= 1u << fn.entry_kind;
+        match = &fn;
+    }
+    if (!match || match->library_uri.empty() || match->function_name.empty() ||
+        match->library_uri.size() >= sizeof(out->library_uri) ||
+        match->class_name.size() >= sizeof(out->class_name) ||
+        match->function_name.size() >= sizeof(out->function_name))
+        return DARTPLANT_METHOD_NOT_FOUND;
+    out->observed = observed;
+    out->runtime_generation = owner.runtime_generation;
+    out->engine_incarnation_epoch = owner.engine_incarnation_epoch;
+    out->isolate_group_incarnation_epoch = owner.isolate_group_incarnation_epoch;
+    out->image_id = owner.image_id;
+    out->image_incarnation_epoch = owner.image_incarnation_epoch;
+    out->call_offset = static_cast<uint32_t>(pc - match->code_payload_start);
+    std::memcpy(out->library_uri, match->library_uri.data(), match->library_uri.size());
+    std::memcpy(out->class_name, match->class_name.data(), match->class_name.size());
+    std::memcpy(out->function_name, match->function_name.data(), match->function_name.size());
+    return DARTPLANT_OK;
+}
+
+namespace {
 DartPlantStatus RejectRelation(DartPlantCallRelationDiagnostics& result,
                                DartPlantResolveStage stage, DartPlantResolveRejectReason reason,
                                DartPlantStatus status) {
@@ -634,7 +774,9 @@ DartPlantStatus CheckCallSite(DartPlantRuntime* runtime, const DartPlantHookPlan
                               DartPlantCallRelationDiagnostics& result,
                               std::shared_ptr<const dartplant::BoundCallSite>* binding) {
     const auto& fn = *parent.method->function;
-    if (fn.is_suspendable || parent.coverage.physical_target_count != 1)
+    if (fn.is_suspendable || !parent.coverage.physical_target_count ||
+        (parent.coverage.physical_target_count != 1 && site.kind != DARTPLANT_SITE_DYNAMIC &&
+         site.kind != DARTPLANT_SITE_DISPATCH))
         return RejectRelation(result, DARTPLANT_RESOLVE_ENTRY_KIND,
                               DARTPLANT_REJECT_ENTRY_KIND_UNSUPPORTED, DARTPLANT_UNSUPPORTED_ABI);
     const auto* image =
@@ -819,9 +961,7 @@ extern "C" DartPlantStatus dartplant_hook_handle_get_site_coverage(
     auto status = dartplant_hook_handle_get_coverage(handle, &receipt);
     if (status != DARTPLANT_OK) return status;
     *kind = handle->site->kind;
-    *coverage = receipt.proven_entry_mask == 0 ? DARTPLANT_COVERAGE_AMBIGUOUS
-                : receipt.installed_entry_mask ? DARTPLANT_COVERAGE_HOOKED
-                                               : DARTPLANT_COVERAGE_PROVEN;
+    *coverage = SiteCoverage(*handle, receipt);
     return DARTPLANT_OK;
 }
 
@@ -857,8 +997,25 @@ extern "C" DartPlantStatus dartplant_hook_handle_begin_continuation(DartPlantHoo
     if (!ContinuationActive(handle)) return DARTPLANT_RUNTIME_NOT_READY;
     static std::atomic_uint64_t next{1};
     *ticket = next.fetch_add(1, std::memory_order_relaxed);
-    handle->suspended.emplace(*ticket, false);
+    handle->suspended[*ticket].ticket = *ticket;
     return DARTPLANT_OK;
+}
+
+extern "C" DartPlantStatus dartplant_hook_handle_get_continuation_receipt(
+    const DartPlantHookHandle* handle, uint64_t ticket, DartPlantContinuationReceipt* out) {
+    if (!handle || !ticket || !out) return DARTPLANT_INVALID_ARGUMENT;
+    const auto it = handle->suspended.find(ticket);
+    if (it != handle->suspended.end()) {
+        *out = it->second;
+        return DARTPLANT_OK;
+    }
+    for (const auto& receipt : handle->completed) {
+        if (receipt.ticket == ticket) {
+            *out = receipt;
+            return DARTPLANT_OK;
+        }
+    }
+    return DARTPLANT_INVALID_INVOCATION_PHASE;
 }
 
 static DartPlantStatus ReportContinuation(DartPlantHookHandle* handle, uint64_t ticket,
@@ -870,19 +1027,26 @@ static DartPlantStatus ReportContinuation(DartPlantHookHandle* handle, uint64_t 
     switch (event) {
     case DARTPLANT_CONTINUATION_SUSPEND:
     case DARTPLANT_CONTINUATION_RESUME:
-        if (it->second == (event == DARTPLANT_CONTINUATION_SUSPEND))
+        if (it->second.suspended == (event == DARTPLANT_CONTINUATION_SUSPEND))
             return DARTPLANT_INVALID_INVOCATION_PHASE;
-        it->second = !it->second;
+        it->second.suspended = !it->second.suspended;
         break;
     case DARTPLANT_CONTINUATION_COMPLETE:
-        if (it->second) return DARTPLANT_INVALID_INVOCATION_PHASE;
+        if (it->second.suspended) return DARTPLANT_INVALID_INVOCATION_PHASE;
         [[fallthrough]];
     case DARTPLANT_CONTINUATION_ERROR:
     case DARTPLANT_CONTINUATION_CANCEL:
-        handle->suspended.erase(it);
+        it->second.terminal = true;
+        it->second.suspended = false;
         break;
     default:
         return DARTPLANT_INVALID_ARGUMENT;
+    }
+    ++it->second.events[event];
+    if (value) ++it->second.transformed;
+    if (it->second.terminal) {
+        handle->completed[handle->completed_cursor++ % std::size(handle->completed)] = it->second;
+        handle->suspended.erase(it);
     }
     ++handle->continuation_callbacks;
     handle->continuation_events[event].fetch_add(1, std::memory_order_relaxed);

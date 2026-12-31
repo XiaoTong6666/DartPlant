@@ -402,10 +402,18 @@ def _compiler_call_evidence(
             break
         start = int(span[1], 16) - machine.start_address
         end = int(span[2], 16) + 1 - machine.start_address
+        # DumpSourcePositions also emits point metadata for null checks and
+        # kAdvancePC(0) records. Neither describes an instruction interval.
+        if (re.fullmatch(r"null check PP#\d+", span[3]) and end == start + 1
+                and previous_end <= start <= len(machine.code) and start % 4 == 0):
+            continue
         frames = re.findall(r"Function '([^']+)':", span[3])
-        if not (previous_end <= start < end <= len(machine.code)) or not frames or start % 4 or end % 4:
+        if (not (previous_end <= start <= end <= len(machine.code)) or start % 4 or end % 4
+                or not frames or len(frames) != span[3].count("Function '")):
             positions = None
             break
+        if start == end:
+            continue
         previous_end = end
         if len(frames) > 1:
             ranges.append({"start": start, "end_exclusive": end, "frames": frames})
@@ -761,6 +769,36 @@ def _aarch64_has_direct_call_to(code: bytes, entry_va: int, target_va: int) -> b
     return False
 
 
+def _branch_candidate_offsets(data: bytes, start: int, end: int, code: bytes):
+    """Locate an invariant word run before normalizing each full candidate."""
+    # This is only a prefilter. A relocation can change an immediate of B/BL,
+    # never any other instruction. Checking every aligned window byte-by-byte
+    # for every caller in the compiler log is prohibitively expensive.
+    best = run = 0
+    anchor = 0
+    for offset in range(0, len(code), 4):
+        word = struct.unpack_from("<I", code, offset)[0]
+        if word & 0xFC000000 in (0x14000000, 0x94000000):
+            run = 0
+        else:
+            run += 4
+            if run > best:
+                best, anchor = run, offset + 4 - run
+    limit = end - len(code)
+    if not best:
+        yield from range(start, limit + 1, 4)
+        return
+    needle = code[anchor:anchor + best]
+    cursor = start + anchor
+    while True:
+        found = data.find(needle, cursor, end)
+        if found < 0 or found - anchor > limit:
+            return
+        if (found - anchor - start) % 4 == 0:
+            yield found - anchor
+        cursor = found + 1
+
+
 def _find_unique_executable_code(
     data: bytes,
     identity: ElfIdentity,
@@ -813,8 +851,7 @@ def _find_unique_executable_code(
             continue
         start = segment.file_offset
         end = min(len(data), start + segment.file_size)
-        limit = end - len(code)
-        for file_offset in range(start, limit + 1, 4):
+        for file_offset in _branch_candidate_offsets(data, start, end, code):
             candidate = data[file_offset : file_offset + len(code)]
             if _normalize_aarch64_direct_branches(candidate) != normalized_code:
                 continue

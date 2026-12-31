@@ -31,7 +31,7 @@ from build_snapshot_sidecar import (
     _suspendable_locator_code,
     _write_header,
 )
-from hook_plan_sites import build_handlers
+from hook_plan_sites import build_handlers, build_inventory
 from run_abi_oracle import _package_language_version
 
 
@@ -721,6 +721,79 @@ class CfgCrossCheckTest(unittest.TestCase):
             _validate_cfg_cross_check(oracle, cfg)
 
 
+class CompilerInventoryTest(unittest.TestCase):
+    leaf = "package:sample/leaf.dart_::_compute"
+    first = "package:sample/a.dart_A_caller"
+    second = "package:sample/b.dart_A_caller"
+    data = bytes.fromhex("1f2003d5c0035fd6" "200080d2fdffff97c0035fd6" "400080d2faffff97c0035fd6")
+
+    def function(self, name: str, base: int, words: list[str]) -> str:
+        code = "".join(f"0x{base + 4 * i:x}    {word}    instruction\n" for i, word in enumerate(words))
+        return f"""Code for optimized function '{name}' (RegularFunction) {{
+{code}}}
+Entry points for function '{name}' {{
+  [code+0x07] {base:x} kNormal
+  [code+0x0f] {base:x} kMonomorphic
+  [code+0x17] {base:x} kUnchecked
+  [code+0x1f] {base:x} kMonomorphicUnchecked
+}}
+"""
+
+    def setUp(self) -> None:
+        self.target = self.function(self.leaf, 0x800, ["d503201f", "d65f03c0"])
+        self.a = self.function(self.first, 0x1000, ["d2800020", "97fffffd", "d65f03c0"]) + f"""Static call target functions {{
+  0x1008: {self.leaf}, (pc-relative-call)
+}}
+Source positions for function '{self.first}' {{
+1000-fff: Function 'caller': static.@4
+1000-1000: null check PP#12
+1000-100b: Function 'caller': static.@4Function 'inner': static.@3Function 'nested': static.@2
+}}
+"""
+        self.b = self.function(self.second, 0x1200, ["d2800040", "97fffffa", "d65f03c0"]) + f"""Static call target functions {{
+  0x1208: {self.leaf}, (pc-relative-call)
+}}
+"""
+
+    def inventory(self, log: str, target: int = 0x2000) -> dict:
+        def analyze(_, code, va):
+            return {"direct_calls": [{"site": va + 4, "target": target}] if len(code) == 12 else []}
+
+        identity = ElfIdentity("build", "snapshot", (LoadSegment(0, 0x2000, len(self.data), 1),))
+        with patch("hook_plan_sites.oracle._parse_elf64", return_value=identity), \
+                patch("hook_plan_sites.oracle._run_machine_code_analyzer", side_effect=analyze):
+            return build_inventory(log, self.data, Path("analyzer"))
+
+    def test_multiple_qualified_callers_and_nested_residual_call(self) -> None:
+        report = self.inventory(self.target + self.a + self.b)
+        self.assertFalse(report["whole_program_complete"])
+        self.assertFalse(report["rejected"])
+        self.assertEqual(report["callers"][self.leaf], [
+            {"caller": self.first, "offset": 4, "return_va": 0x2010},
+            {"caller": self.second, "offset": 4, "return_va": 0x201c},
+        ])
+        instance, = report["inline_instances"]
+        self.assertEqual(instance["depth"], 2)
+        self.assertEqual(instance["frames"], ["caller", "inner", "nested"])
+        self.assertEqual(instance["residual_direct_calls"], [4])
+        self.assertEqual(instance["eliminated_boundary_coverage"], "unsupported")
+
+    def test_unknown_conflicting_duplicate_and_shared_targets(self) -> None:
+        for log, target, reason in (
+            (self.a, 0x2000, "unknown"),
+            (self.target + self.a, 0x2004, "normal_entry_mismatch"),
+            (self.target * 2 + self.a, 0x2000, "unknown"),
+            (self.target + self.target.replace("leaf.dart", "other.dart") + self.a, 0x2000, "unknown"),
+        ):
+            with self.subTest(log=log):
+                report = self.inventory(log, target)
+                self.assertEqual(report["callers"], {})
+                call, = report["functions"][self.first]["evidence"]["direct_calls"]
+                self.assertEqual(call["relation"], reason)
+                if log.count("Code for") > 2:
+                    self.assertIn(self.leaf, report["rejected"])
+
+
 class ExceptionHandlerEvidenceTest(unittest.TestCase):
     name = "package:dartplant_fixture/semantic_probe.dart_::_semanticThrow"
     log = f"""Code for optimized function '{name}' (RegularFunction) {{
@@ -754,11 +827,22 @@ Entry points for function '{name}' {{
     # Final BL displacement differs from the diagnostic compilation.
     payload = bytes.fromhex("1f2003d523010094c0035fd61f2003d5c0035fd6")
 
-    def generate(self, log: str, copies: int = 1) -> str:
+    def generate(self, log: str, copies: int = 1, **kwargs) -> str:
         code = self.payload * copies
         identity = ElfIdentity("build", "snapshot", (LoadSegment(0, 0x2000, len(code), 1),))
         with patch("hook_plan_sites.oracle._parse_elf64", return_value=identity):
-            return build_handlers(log, code)
+            return build_handlers(log, code, **kwargs)
+
+    def test_regular_class_member_requires_the_qualified_identity(self) -> None:
+        log = self.log.replace(self.name, "package:sample/a.dart_A_run")
+        args = dict(uri="package:sample/a.dart", class_name="A", function="run", symbol="kRun")
+        header = self.generate(log + log.replace("a.dart", "b.dart"), **args)
+        self.assertIn('kRunHandlerOffsets[] = {8, 12}', header)
+        self.assertIn('"package:sample/a.dart", "A", "run", 8196, 16', header)
+        with self.assertRaises(ValueError):
+            self.generate(log.replace("a.dart", "b.dart"), **args)
+        with self.assertRaises(ValueError):
+            self.generate(log, **{**args, "symbol": "bad-name"})
 
     def test_uses_normal_entry_and_final_elf_fingerprint(self) -> None:
         header = self.generate(self.log)
@@ -781,6 +865,9 @@ Entry points for function '{name}' {{
             self.log.replace("1 => 0x100c", "1 => 0x1008"),
             self.log.replace("1 => 0x100c", "2 => 0x100c"),
             self.log.replace("outer 0", "outer 1"),
+            self.log.replace("1 types", "2 types"),
+            self.log.replace("0. Type", "1. Type"),
+            self.log.replace("0x1008    other", "0x1100    other"),
             self.log.replace("0x1008    other", "ignored"),
             self.log.replace("0x100c: 000", "0x1008: 000"),
             self.log + self.log,
@@ -792,6 +879,15 @@ Entry points for function '{name}' {{
 
 
 class ExecutableCodeLocatorTest(unittest.TestCase):
+    def test_relocation_prefilter_keeps_leading_and_branch_only_matches(self) -> None:
+        for suffix in (b"", bytes.fromhex("1f2003d5c0035fd6")):
+            oracle = bytes.fromhex("00010094") + suffix
+            actual = bytes.fromhex("23010094") + suffix
+            data = bytes(12) + actual
+            identity = ElfIdentity("build", "snapshot", (LoadSegment(0, 0x2000, len(data), 1),))
+            self.assertEqual(_find_unique_executable_code(data, identity, oracle),
+                             (0x200c, actual, "branch-relocation-normalized"))
+
     def test_exact_match_preserves_target_bytes(self) -> None:
         code = bytes.fromhex("fd7bbfa9fd030091c0035fd6")
         data = b"\0" * 16 + code + b"\0" * 16

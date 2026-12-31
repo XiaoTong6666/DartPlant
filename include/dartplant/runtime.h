@@ -388,6 +388,9 @@ typedef struct DartPlantSemanticCoverageReceipt {
     uint8_t has_site;
     DartPlantCallSiteKind site_kind;
     DartPlantEntryCoverage site_evidence;
+    // Requires every originally bound target. If one becomes ambiguous,
+    // installed_entry_mask still describes the surviving entries and site_hits
+    // preserves observations accumulated before the loss of identity.
     uint8_t site_installed;
     uint64_t site_hits;
     // INLINE_LEAF attribution comes from the compiler descriptor. site_hits
@@ -395,6 +398,49 @@ typedef struct DartPlantSemanticCoverageReceipt {
     DartPlantEntryCoverage inline_attribution;
     DartPlantEntryCoverage eliminated_boundary_coverage;
 } DartPlantSemanticCoverageReceipt;
+
+// Additive detail API. Target indices match the entry coverage receipt. Sample
+// after quiescence for consistent totals. Caller PCs are observed LRs only,
+// never proof of receiver identity or of a complete call graph.
+typedef struct DartPlantTargetReceipt {
+    size_t struct_size;
+    uint64_t entries, leaves, unwinds, physical_returns, unclassified_callers;
+    size_t return_sites, observed_returns, observed_callers;
+    uint8_t all_known_returns_observed;
+    uint8_t exits_accounted;
+} DartPlantTargetReceipt;
+typedef struct DartPlantSiteHits {
+    uintptr_t pc;
+    uint64_t hits;
+} DartPlantSiteHits;
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_handle_get_target_receipt(
+    const DartPlantHookHandle* handle, size_t target, DartPlantTargetReceipt* out);
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_handle_get_return_site(
+    const DartPlantHookHandle* handle, size_t target, size_t index, DartPlantSiteHits* out);
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_handle_get_observed_caller(
+    const DartPlantHookHandle* handle, size_t target, size_t index, DartPlantSiteHits* out);
+
+// Resolve an observed ARM64 return PC to its unique retained live caller in
+// the target's current image. call_offset identifies LR - 4 within the Code
+// payload. This describes the physical caller, not any inlined Dart frames,
+// a receiver type, or a complete list of possible calls.
+typedef struct DartPlantCallerIdentity {
+    uint32_t struct_size;
+    DartPlantSiteHits observed;
+    uint64_t runtime_generation;
+    uint64_t engine_incarnation_epoch;
+    uint64_t isolate_group_incarnation_epoch;
+    uint64_t image_id;
+    uint64_t image_incarnation_epoch;
+    uint32_t call_offset;
+    char library_uri[DARTPLANT_LIVE_VM_LIBRARY_URI_MAX];
+    char class_name[DARTPLANT_LIVE_VM_CLASS_NAME_MAX];
+    char function_name[DARTPLANT_LIVE_VM_FUNCTION_NAME_MAX];
+} DartPlantCallerIdentity;
+
+DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_resolve_observed_caller(
+    DartPlantRuntime* runtime, const DartPlantHookHandle* handle, size_t target, size_t index,
+    DartPlantCallerIdentity* out);
 
 // Counts are cumulative through quiescent unhook, including after retirement.
 // Serialize queries with handle mutation/release. During concurrent calls the

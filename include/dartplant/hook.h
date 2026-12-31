@@ -65,6 +65,16 @@ typedef enum DartPlantContinuationEvent {
     DARTPLANT_CONTINUATION_ERROR,
     DARTPLANT_CONTINUATION_CANCEL,
 } DartPlantContinuationEvent;
+
+// Same serialized access as report/begin. Includes active and last 64 terminal tickets.
+typedef struct DartPlantContinuationReceipt {
+    uint64_t ticket;
+    uint64_t events[DARTPLANT_CONTINUATION_CANCEL + 1];
+    uint64_t transformed;
+    uint8_t suspended, terminal;
+} DartPlantContinuationReceipt;
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_handle_get_continuation_receipt(
+    const DartPlantHookHandle* handle, uint64_t ticket, DartPlantContinuationReceipt* out);
 typedef void (*DartPlantContinuationCallback)(uint64_t ticket, DartPlantContinuationEvent event,
                                               void* user_data);
 // Configure before install. Each traversal of a lazy generator has its own

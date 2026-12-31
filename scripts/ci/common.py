@@ -245,12 +245,29 @@ AOT_SCENARIOS = {
     "aot_record": AotExpectation("Global.semanticRecord"),
     "aot_late": AotExpectation("SemanticLate.initialize", exceptions=1),
 }
-HOOK_PLAN_SCENARIOS = ("hook_plan", "hook_plan_async", *AOT_SCENARIOS)
+# Only the receiver test installs a hook. Keep VM kind and framework behavior
+# visible under their own scopes, including in external-consumer parity reports.
+BEHAVIOR_SCENARIOS = {
+    "receiver_dispatch": ("hook_plan", (
+        "baseline", "install", "receiver_types", "dynamic", "table", "override", "same_result",
+        "negative_controls", "edges", "unhook", "type_error", "restored",
+    )),
+    "future_boundary": ("dart_semantics", (
+        "plain_identity", "async_identity", "shared_result", "sync_throw", "async_error",
+        "delayed_error", "vm_kind",
+    )),
+    "framework_back": ("flutter_framework", (
+        "start", "observer_policy", "update", "cancel", "commit", "rejected", "fallback", "cleanup",
+    )),
+}
+HOOK_PLAN_SCENARIOS = ("hook_plan", "hook_plan_async", "receiver_dispatch", *AOT_SCENARIOS)
 
 
 RUNTIME_SCENARIOS = (
     "normal",
     *HOOK_PLAN_SCENARIOS,
+    "future_boundary",
+    "framework_back",
     "arguments_descriptor",
     "closure",
     "generic_closure",

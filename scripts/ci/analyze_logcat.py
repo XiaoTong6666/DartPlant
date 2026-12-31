@@ -17,6 +17,7 @@ try:
     from . import hook_plan_evidence as hook_plan
     from .common import (
         AOT_SCENARIOS,
+        BEHAVIOR_SCENARIOS,
         HOOK_PLAN_SCENARIOS,
         METHOD_SCENARIOS,
         RUNTIME_SCENARIOS,
@@ -31,6 +32,7 @@ except ImportError:
     import hook_plan_evidence as hook_plan
     from common import (
         AOT_SCENARIOS,
+        BEHAVIOR_SCENARIOS,
         HOOK_PLAN_SCENARIOS,
         METHOD_SCENARIOS,
         RUNTIME_SCENARIOS,
@@ -152,7 +154,15 @@ class Analysis:
                 }
                 for name, receipt in self.scenario_receipts.items()
             }
+            for name, case in result["scenarios"].items():
+                if name in AOT_SCENARIOS:
+                    case["target"] = hook_plan.target_receipt(name, case["native"] or [])
+                elif name == "hook_plan_async":
+                    case["tickets"] = hook_plan.ticket_receipts(case["native"] or [])
             result.update(hook_plan.path_coverage(result["scenarios"]))
+        functions = hook_plan.function_coverage(result, verified)
+        if functions:
+            result["functions"] = functions
         return result
 
     @property
@@ -468,9 +478,33 @@ def _check_capabilities(
     return checks
 
 
+def _behavior_passed(name: str, event: dict, native: list[str], flutter: str) -> bool:
+    scope, checks = BEHAVIOR_SCENARIOS[name]
+    fields = {"event", "name", "state", "scope", "checks"}
+    expected = []
+    if name == "framework_back":
+        policy = {"3.22.3": "first", "3.24.0": "first", "3.44.1": "all"}.get(flutter)
+        if not policy or event.get("observer_policy") != policy:
+            return False
+        fields.add("observer_policy")
+    elif name == "future_boundary":
+        expected = ["op=63 step=0 pass=1"]
+    elif name == "receiver_dispatch":
+        expected = [
+            "op=60 step=0 pass=1",
+            *(f"op=64 step={step} pass=1" for step in range(1, 8)),
+            "op=61 step=0 pass=1",
+            "op=62 step=0 pass=1",
+        ]
+    proof = event.get("checks")
+    return (set(event) == fields and event.get("scope") == scope and native == expected
+            and isinstance(proof, dict) and set(proof) == set(checks)
+            and all(value is True for value in proof.values()))
+
+
 def _check_scenarios(
     events: list[dict[str, object]], expected_test: str, plan_receipts: hook_plan.NativeReceipts | None,
-    aot_native: dict[str, list[str]],
+    aot_native: dict[str, list[str]], expected_flutter: str,
 ) -> list[Check]:
     scenarios = _event_group(events, "scenario")
     checks: list[Check] = []
@@ -484,6 +518,8 @@ def _check_scenarios(
                         and "error" not in event and isinstance(proof, dict)
                         and set(proof) == set(METHOD_SCENARIOS[name])
                         and all(value is True for value in proof.values()))
+            if name in BEHAVIOR_SCENARIOS:
+                return len(named) == 1 and _behavior_passed(name, event, aot_native.get(name, []), expected_flutter)
             if name in HOOK_PLAN_SCENARIOS and (len(named) != 1 or "error" in event):
                 return False
             if name in AOT_SCENARIOS:
@@ -547,9 +583,12 @@ def _check_scenarios(
                        f"leaves={case.get('leaves')} exceptions={case.get('exceptions')}")
             if name == "aot_returns":
                 detail += f" source_branch_identity={case.get('source_branch_identity')}"
-        if not passed and name in HOOK_PLAN_SCENARIOS and named:
-            detail += f" receipt={json.dumps(named[0], sort_keys=True)}"
-            if name in AOT_SCENARIOS or name == "hook_plan_async":
+        if not passed and (name in HOOK_PLAN_SCENARIOS or name in BEHAVIOR_SCENARIOS):
+            if named:
+                detail += f" receipt={json.dumps(named[0], sort_keys=True)}"
+            if name == "hook_plan" and plan_receipts:
+                detail += f" relations={plan_receipts.relation_rows}"
+            else:
                 detail += f" native={aot_native.get(name, [])}"
         checks.append(Check(f"Scenario {name}", passed, detail))
     suites = _event_group(events, "suite")
@@ -818,8 +857,8 @@ def analyze(
     native = hook_plan.native_receipts(evidence_log) if "hook_plan" in required else None
     aot_native = hook_plan.aot_native_receipts(evidence_log)
     receipts = {}
-    for name in HOOK_PLAN_SCENARIOS:
-        if name in required and name != "hook_plan":
+    for name in required:
+        if name in BEHAVIOR_SCENARIOS or name in AOT_SCENARIOS or name == "hook_plan_async":
             matches = [event for event in events if event["event"] == "scenario" and event.get("name") == name]
             receipts[name] = matches[0] if len(matches) == 1 else None
     fixture_phase = _fixture_phase_receipt(evidence_log, events)
@@ -853,7 +892,7 @@ def analyze(
             checks.append(_check_generic_gc(events))
         checks.extend(_check_legacy_proofs(evidence_log, expected_test))
         checks.append(_check_code_identity_semantics(evidence_log))
-    checks.extend(_check_scenarios(events, expected_test, native, aot_native))
+    checks.extend(_check_scenarios(events, expected_test, native, aot_native, expected_flutter))
     crash_hits = _crash_hits(log_text, metadata)
     checks.append(
         Check(
@@ -940,6 +979,45 @@ def _markdown(analysis: Analysis) -> str:
         ]
     )
     coverage = analysis.hook_plan_coverage
+    if coverage.get("functions"):
+        lines.extend(["### Function evidence by subscription", "",
+                      "Partial means the named checks passed within this run. "
+                      "Unlisted dimensions remain unknown. The caller graph, override set, "
+                      "source branches and eliminated boundaries remain open.", "",
+                      "| Function | Scenario | Verdict | Verified scope |",
+                      "| --- | --- | --- | --- |"])
+        for function, subscriptions in coverage["functions"].items():
+            for name, item in subscriptions.items():
+                claims = ", ".join(item["evidence"][dim] for dim in item["verified"])
+                lines.append(f"| {function} | {name} | {item['verdict']} | {claims or '—'} |")
+        lines.append("")
+    behaviors = {name: case for name, case in coverage.get("scenarios", {}).items()
+                 if name in BEHAVIOR_SCENARIOS}
+    if behaviors:
+        lines.extend(["### Receiver, Future and framework behavior", "",
+                      "| Scenario | Scope | Observer policy | Behavior verified |",
+                      "| --- | --- | --- | --- |"])
+        for name, case in behaviors.items():
+            scope, _ = BEHAVIOR_SCENARIOS[name]
+            policy = (case["receipt"] or {}).get("observer_policy", "–")
+            lines.append(f"| {name} | {scope} | {policy} | {case['behavior_verified']} |")
+        lines.append("")
+    targets = {name: case["target"] for name, case in coverage.get("scenarios", {}).items()
+               if "target" in case}
+    if targets:
+        lines.extend([
+            "### Physical observations retained after unhook", "",
+            "| Scenario | Entries | Leaves | Unwinds | Physical returns | RET sites hit/known | Caller PCs |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for name, target in targets.items():
+            if not target:
+                lines.append(f"| {name} | unknown | unknown | unknown | unknown | unknown | unknown |")
+                continue
+            lines.append(f"| {name} | {target['entries']} | {target['leaves']} | {target['unwinds']} "
+                         f"| {target['physical_returns']} | {target['observed_returns']}/{target['return_sites']} "
+                         f"| {target['observed_callers']} |")
+        lines.append("")
     if "p1_a" in coverage:
         lines.extend([
             "### P1-A · Return and exception behavior", "",
@@ -951,6 +1029,17 @@ def _markdown(analysis: Analysis) -> str:
         lines.append("")
     if "p1_b" in coverage:
         levels = coverage["p1_b"]
+        tickets = coverage["scenarios"]["hook_plan_async"]["tickets"]
+        if tickets:
+            lines.extend(["### Cooperative ticket observations retained after unhook", "",
+                          "| Ticket | Member | Suspend/resume/complete/error/cancel | Transforms | State |",
+                          "| --- | --- | --- | --- | --- |"])
+            for ticket in tickets:
+                events = "/".join(map(str, ticket["events"]))
+                state = "terminal" if ticket["terminal"] else "suspended at unhook"
+                lines.append(f"| {ticket['ticket']} | {ticket['member']} | {events} "
+                             f"| {ticket['transformed']} | {state} |")
+            lines.append("")
         lines.extend([
             "### P1-B · Async behavior", "",
             "| Level | Behavior | Result |", "| --- | --- | --- |",
@@ -990,6 +1079,13 @@ def _markdown(analysis: Analysis) -> str:
                     f"| {name} | {source} | {relation} | {site['installed']} | {site['observed']} | "
                     f"{site['installed_after_unhook']} | {site['behavior_verified']} |"
                 )
+        lines.extend([
+            "",
+            "| Site | Caller and inline frames | Depth | Hits |",
+            "| --- | --- | --- | --- |",
+        ])
+        for name, row in coverage["caller_frames"].items():
+            lines.append(f"| {name} | {' → '.join(row['frames'])} | {row['depth']} | {row['hits']} |")
         lines.extend([
             "",
             "The inline leaf witnesses a surviving call. "

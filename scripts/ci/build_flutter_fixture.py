@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import os
 import json
 import shutil
 import sys
@@ -61,6 +63,22 @@ def main() -> int:
         "mode": args.mode,
         **provenance,
     }
+    # The next mode starts with flutter clean. Preserve the compiler inventory
+    # next to the exact embedded split APKs, outside the installed application.
+    if os.environ.get("DARTPLANT_EXTERNAL_MODULE") != "1":
+        path = flutter_cold_bootstrap.GENERATED_DIR / "hook_plan_sites.inventory.json"
+        data = path.read_bytes()
+        inventory = json.loads(data)
+        if (inventory.get("whole_program_complete") is not False
+                or inventory.get("scope") != "compiler_log_regular_functions"
+                or not inventory.get("build_id") or not inventory.get("snapshot")):
+            raise ValueError("missing compiler inventory scope or artifact identity")
+        (output_dir / path.name).write_bytes(data)
+        manifest["compiler_inventory"] = {
+            "file": path.name, "sha256": hashlib.sha256(data).hexdigest(),
+            "build_id": inventory["build_id"], "snapshot": inventory["snapshot"],
+            "filter": inventory["filter"],
+        }
     (output_dir / "manifest.json").write_text(
         json.dumps(manifest, indent=2, sort_keys=True) + "\n"
     )

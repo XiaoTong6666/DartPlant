@@ -162,6 +162,9 @@ struct DispatchFrame {
     uintptr_t entry_spreg = 0;
     uintptr_t entry_caller_fp = 0;
     bool sibling_entry = false;
+    // BeginInvocation pins the full snapshot. A synchronous call_original
+    // may return or unwind before the rest of that snapshot enters.
+    size_t entered_count = 0;
     uintptr_t invoke_original_native_frame = 0;
     std::array<GeneratedRootBinding, kMaxGeneratedRootBindings> generated_roots{};
     std::array<uint64_t, kMaxGeneratedRootBindings> generated_root_values{};
@@ -853,9 +856,22 @@ void FinishFrame(DispatchFrame* frame, uint64_t result0, uint64_t result1,
 // Sibling entries traversed by one Dart frame share a single RET (or skip).
 // Finish their pins in reverse order and propagate any rewritten result.
 DartPlantArm64ReturnDispatchResult FinishPayloadFrames(DispatchFrame* frame, uint64_t result0,
-                                                       uint64_t result1, uint64_t fp_result_bits) {
+                                                       uint64_t result1, uint64_t fp_result_bits,
+                                                       uintptr_t ret_pc = 0) {
     auto* stack = CurrentDispatchStack();
     while (true) {
+        if (ret_pc) {
+            for (size_t index = 0; index < frame->entered_count; ++index) {
+                const auto& listener = frame->invocation.entered_listeners[index];
+                for (size_t i = 0; i < listener->return_count; ++i) {
+                    auto& site = listener->returns[i];
+                    if (site.pc.load(std::memory_order_relaxed) == ret_pc) {
+                        site.hits.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+        }
         if (frame->invoke_original_native_frame != 0) {
             CaptureReturnChannels(frame, result0, result1, fp_result_bits);
             const auto native_sp = frame->invoke_original_native_frame;
@@ -926,6 +942,7 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
     }
 
     DispatchFrame& frame = stack->frames[stack->depth++];
+    frame.entered_count = 0;
     frame.context = *context;
     frame.invocation = {};
     frame.physical_return_payload =
@@ -1018,6 +1035,7 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
         for (const auto& listener : frame.invocation.entered_listeners) {
             SelectListenerIdentity(&frame.invocation, listener);
             if (frame.invocation.identity_ambiguous) break;
+            listener->ObserveCaller(context->x[30]);
             listener->entry_hits.fetch_add(1, std::memory_order_relaxed);
             InvokeCallback(listener->options.on_enter, &frame.invocation,
                            listener->options.user_data);
@@ -1103,21 +1121,22 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
         return result;
     }
 
-    size_t entered_count = 0;
     for (const auto& listener : frame.invocation.entered_listeners) {
         SelectListenerIdentity(&frame.invocation, listener);
         if (frame.invocation.identity_ambiguous && !hook->shared_code_opt_in) break;
+        listener->ObserveCaller(context->x[30]);
         listener->entry_hits.fetch_add(1, std::memory_order_relaxed);
-        ++entered_count;
+        ++frame.entered_count;
         InvokeCallback(listener->options.on_enter, &frame.invocation, listener->options.user_data);
         if (frame.invocation.skip_original) break;
     }
-    for (size_t index = entered_count; index < frame.invocation.entered_listeners.size(); ++index) {
+    for (size_t index = frame.entered_count; index < frame.invocation.entered_listeners.size();
+         ++index) {
         const auto& listener = frame.invocation.entered_listeners[index];
         listener->in_flight.fetch_sub(1, std::memory_order_acq_rel);
         dartplant::ReleaseListenerVmAdapterIfIdle(listener);
     }
-    frame.invocation.entered_listeners.resize(entered_count);
+    frame.invocation.entered_listeners.resize(frame.entered_count);
 
     if (generated_bridge && frame.invocation.generated_vm_bridge_active) {
         const bool skip_original = frame.invocation.skip_original;
@@ -1159,8 +1178,8 @@ extern "C" uint8_t dartplant_arm64_prepare_invoke_original_frame(uintptr_t nativ
     return 1;
 }
 
-extern "C" DartPlantArm64ReturnDispatchResult dartplant_arm64_dispatch_return_from_payload(
-    dartplant::DartCodePayload* payload, uint64_t result0, uint64_t result1,
+static DartPlantArm64ReturnDispatchResult DispatchReturn(
+    uintptr_t ret_pc, dartplant::DartCodePayload* payload, uint64_t result0, uint64_t result1,
     uint64_t fp_result_bits, uintptr_t return_lr, uintptr_t return_spreg, uintptr_t return_fp) {
     DartPlantArm64ReturnDispatchResult output{};
     DispatchFrame* frame = CurrentFrame();
@@ -1171,7 +1190,19 @@ extern "C" DartPlantArm64ReturnDispatchResult dartplant_arm64_dispatch_return_fr
         return output;
     }
 
-    return FinishPayloadFrames(frame, result0, result1, fp_result_bits);
+    return FinishPayloadFrames(frame, result0, result1, fp_result_bits, ret_pc);
+}
+
+extern "C" DartPlantArm64ReturnDispatchResult dartplant_arm64_dispatch_return_from_site(
+    const dartplant::DartCodePayload::ReturnSite* site, uint64_t result0, uint64_t result1,
+    uint64_t fp_result_bits, uintptr_t lr, uintptr_t spreg, uintptr_t fp) {
+    return DispatchReturn(site->pc, site->payload, result0, result1, fp_result_bits, lr, spreg, fp);
+}
+
+extern "C" DartPlantArm64ReturnDispatchResult dartplant_arm64_dispatch_return_from_payload(
+    dartplant::DartCodePayload* payload, uint64_t result0, uint64_t result1,
+    uint64_t fp_result_bits, uintptr_t lr, uintptr_t spreg, uintptr_t fp) {
+    return DispatchReturn(0, payload, result0, result1, fp_result_bits, lr, spreg, fp);
 }
 
 extern "C" DartPlantArm64ReturnDispatchResult dartplant_arm64_dispatch_return_from_hook(
@@ -1207,15 +1238,15 @@ extern "C" void dartplant_arm64_dispatch_exception_unwind(uintptr_t target_spreg
 #endif
         if (!unwound_by_fp && !unwound_by_sp) break;
         frame.invocation.phase = DARTPLANT_INVOCATION_EXCEPTION;
-        for (auto it = frame.invocation.entered_listeners.rbegin();
-             it != frame.invocation.entered_listeners.rend(); ++it) {
-            (*it)->exception_count.fetch_add(1, std::memory_order_relaxed);
+        for (size_t i = frame.entered_count; i > 0; --i) {
+            const auto& listener = frame.invocation.entered_listeners[i - 1];
+            listener->exception_count.fetch_add(1, std::memory_order_relaxed);
             DartPlantExceptionCallback callback =
-                (*it)->on_exception.load(std::memory_order_acquire);
-            if (callback != nullptr && (*it)->active.load(std::memory_order_acquire)) {
-                SelectListenerIdentity(&frame.invocation, *it);
+                listener->on_exception.load(std::memory_order_acquire);
+            if (callback != nullptr && listener->active.load(std::memory_order_acquire)) {
+                SelectListenerIdentity(&frame.invocation, listener);
                 InvokeCallback(callback, &frame.invocation,
-                               (*it)->exception_user_data.load(std::memory_order_acquire));
+                               listener->exception_user_data.load(std::memory_order_acquire));
             }
         }
         AbandonFrame(&frame);

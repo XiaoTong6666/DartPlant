@@ -7,6 +7,7 @@ import 'dart:ffi';
 import 'dart:io';
 import 'dart:isolate';
 
+import 'behavior_probe.dart';
 import 'dartplant_native.dart';
 import 'external_module_native.dart';
 import 'hook_plan_decoy.dart' as decoy;
@@ -34,6 +35,7 @@ const _externalModule = bool.fromEnvironment('DARTPLANT_EXTERNAL_MODULE');
 const _ciRuntimeTests = <String, String>{
   ...methodCounterexampleLabels,
   ...semanticProbeLabels,
+  ...behaviorProbeLabels,
   'hook_plan_async': 'HookPlan · 异步入口、协作事件与结果 A0–A3',
   'hook_plan': 'HookPlan · 方法、异步边界、FFI、派发与回滚',
   'normal': 'instrumentedAdd · ABI 与共享代码',
@@ -71,6 +73,7 @@ final _scenarioDetails = <String, Map<String, Object?>>{};
 final _suiteResult = ValueNotifier<({bool passed, bool canRun})?>(null);
 
 class HookPlanBase<T extends num> {
+  @pragma('vm:entry-point')
   @pragma('vm:never-inline')
   int compute(T value) => value.toInt() + 1000;
 }
@@ -95,6 +98,7 @@ class HookPlanSubject<T extends num> extends HookPlanBase<T> {
 @pragma('vm:never-inline')
 int hookPlanAlias(int value) => value + 53;
 
+@pragma('vm:entry-point')
 @pragma('vm:never-inline')
 int hookPlanDirect(int value) => hookPlanAlias(value) + 1;
 
@@ -102,18 +106,38 @@ int hookPlanDirect(int value) => hookPlanAlias(value) + 1;
 // its caller. The never-inline leaf independently witnesses each execution.
 @pragma('vm:entry-point')
 @pragma('vm:prefer-inline')
-int hookPlanInline(int value) => hookPlanAlias(value) + 2;
+int hookPlanInline(int value) => hookPlanInlineInner(value) + 1;
 
+@pragma('vm:prefer-inline')
+int hookPlanInlineInner(int value) => hookPlanAlias(value) + 1;
+
+@pragma('vm:entry-point')
 @pragma('vm:never-inline')
 int hookPlanOptimized(int value) => hookPlanInline(value) + 3;
 
+@pragma('vm:entry-point')
 @pragma('vm:never-inline')
 int hookPlanDynamic(dynamic receiver, int value) =>
     receiver.compute(value) as int;
 
+@pragma('vm:entry-point')
 @pragma('vm:never-inline')
 int hookPlanChecked(HookPlanBase<num> receiver, num value) =>
     receiver.compute(value);
+
+@pragma('vm:entry-point')
+@pragma('vm:never-inline')
+Future<int> hookPlanPlainFuture(Future<int> source, Object? failure) {
+  if (failure != null) throw failure;
+  return source;
+}
+
+@pragma('vm:entry-point')
+@pragma('vm:never-inline')
+Future<int> hookPlanAwaitFuture(Future<int> source, Object? failure) async {
+  if (failure != null) throw failure;
+  return await source;
+}
 
 bool _hookPlanCalls(HookPlanSubject<int> subject, int rounds,
     {bool trace = false}) {
@@ -687,6 +711,36 @@ void _finishSuite(Map<String, Object?> fields, {required bool canRun}) {
   _ciEvent('suite', fields);
   _fixtureRunEvent('end');
   _suiteResult.value = (passed: fields['state'] == 'pass', canRun: canRun);
+}
+
+Future<void> _runBehaviorProbe(String name) async {
+  final policy = switch (_ciFlutterVersion) {
+    '3.22.3' || '3.24.0' => 'first',
+    '3.44.1' => 'all',
+    _ => 'unknown',
+  };
+  final scope = switch (name) {
+    'framework_back' => 'flutter_framework',
+    'receiver_dispatch' => 'hook_plan',
+    _ => 'dart_semantics',
+  };
+  try {
+    final checks = switch (name) {
+      'framework_back' when policy != 'unknown' =>
+        await runFrameworkBack(notifyAll: policy == 'all'),
+      'receiver_dispatch' => runReceiverDispatch(DartPlantNative.hookPlanProbe),
+      'future_boundary' =>
+        await runFutureBoundary(DartPlantNative.hookPlanProbe),
+      _ => throw UnsupportedError('$name at Flutter $_ciFlutterVersion'),
+    };
+    _ciScenario(name, checks.isNotEmpty && checks.values.every((ok) => ok), {
+      'scope': scope,
+      'checks': checks,
+      if (name == 'framework_back') 'observer_policy': policy,
+    });
+  } catch (error) {
+    _ciScenario(name, false, {'scope': scope, 'error': error.toString()});
+  }
 }
 
 Future<void> _runMethodCounterexamples(String requested) async {
@@ -2331,6 +2385,9 @@ Future<void> main() async {
 
     if (wants('hook_plan')) await _runHookPlanProof();
     if (wants('hook_plan_async')) await _runHookPlanAsyncProof();
+    for (final name in behaviorProbeLabels.keys) {
+      if (wants(name)) await _runBehaviorProbe(name);
+    }
     for (final name in semanticProbeLabels.keys) {
       if (wants(name)) runSemanticProbe(name, _ciScenario);
     }

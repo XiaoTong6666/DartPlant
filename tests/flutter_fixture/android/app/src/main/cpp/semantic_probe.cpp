@@ -6,6 +6,7 @@
 #include <android/log.h>
 
 #include <iterator>
+#include <string>
 #include <string_view>
 
 #include "dartplant/runtime.h"
@@ -246,12 +247,54 @@ bool Build(DartPlantRuntime* runtime) {
            receipt.requested_coverage_complete && !receipt.all_entries_covered;
 }
 
-bool Read(bool installed, DartPlantSemanticCoverageReceipt* receipt) {
+// Emit two complete, bounded snapshots. CI checks that the original Dart
+// replay after removal cannot increment any individual return or caller row.
+bool ReportTarget(const char* phase, const DartPlantTargetReceipt& target) {
+    auto sites = [](auto query, size_t count, std::string* rows) {
+        // Bound a single record well below the Android log payload limit.
+        if (!count || count > 32) return false;
+        for (size_t i = 0; i < count; ++i) {
+            DartPlantSiteHits site{};
+            if (query(probe.handle, 0, i, &site) != DARTPLANT_OK || !site.pc) return false;
+            if (i) rows->push_back(',');
+            *rows += std::to_string(site.pc) + "=" + std::to_string(site.hits);
+        }
+        return true;
+    };
+    std::string returns, callers;
+    if (!sites(dartplant_hook_handle_get_return_site, target.return_sites, &returns) ||
+        !sites(dartplant_hook_handle_get_observed_caller, target.observed_callers, &callers))
+        return false;
+    __android_log_print(
+        ANDROID_LOG_INFO, "DartPlantSemantic",
+        "target_id=%u phase=%s entries=%llu leaves=%llu unwinds=%llu physical=%llu "
+        "ret=%zu/%zu all=%u paired=%u callers=%zu unclassified=%llu returns=%s origins=%s",
+        probe.target, phase, static_cast<unsigned long long>(target.entries),
+        static_cast<unsigned long long>(target.leaves),
+        static_cast<unsigned long long>(target.unwinds),
+        static_cast<unsigned long long>(target.physical_returns), target.observed_returns,
+        target.return_sites, unsigned(target.all_known_returns_observed),
+        unsigned(target.exits_accounted), target.observed_callers,
+        static_cast<unsigned long long>(target.unclassified_callers), returns.c_str(),
+        callers.c_str());
+    return true;
+}
+
+bool Read(bool installed, DartPlantSemanticCoverageReceipt* receipt, const char* phase = nullptr) {
     receipt->struct_size = sizeof(*receipt);
     if (!probe.handle || !dartplant_hook_handle_is_idle(probe.handle) ||
         dartplant_hook_handle_get_semantic_coverage(probe.handle, receipt) != DARTPLANT_OK ||
         receipt->installed_entry_mask != (installed ? kDefault : 0) ||
         receipt->typed_layout_target_mask != (installed && probe.typed() ? 1u : 0u) || !probe.valid)
+        return false;
+    DartPlantTargetReceipt target{};
+    target.struct_size = sizeof(target);
+    if (dartplant_hook_handle_get_target_receipt(probe.handle, 0, &target) != DARTPLANT_OK ||
+        target.entries != receipt->target_hits[0] || target.leaves != receipt->leave_count ||
+        target.unwinds != receipt->exception_count || (target.entries && !target.exits_accounted))
+        return false;
+    if (phase && !ReportTarget(phase, target)) return false;
+    if (!installed && target.leaves && (!target.physical_returns || !target.observed_callers))
         return false;
     if (probe.target == kConsumer)
         return semantic_consumer::Valid(receipt->target_hits[0], receipt->leave_count);
@@ -280,12 +323,13 @@ bool Install() {
 }
 
 bool Unhook() {
+    DartPlantSemanticCoverageReceipt receipt{};
+    const bool before = Read(true, &receipt, "active");
     if (!probe.handle || dartplant_unhook_handle(probe.handle) != DARTPLANT_OK ||
         dartplant_hook_handle_is_active(probe.handle))
         return false;
     probe.removed = true;
-    DartPlantSemanticCoverageReceipt receipt{};
-    const bool valid = Read(false, &receipt);
+    const bool valid = Read(false, &receipt) && before;
     __android_log_print(
         valid ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "DartPlantSemantic",
         "target_id=%u target=%s removed_mask=%u observed=%llu leaves=%llu exceptions=%llu valid=%d",
@@ -326,8 +370,9 @@ uint64_t RunSemanticProbe(DartPlantRuntime* runtime, uint32_t operation, uint32_
     } else if (operation == 2 || operation == 3) {
         // Small bounded scenarios. Reserve UINT64_MAX for an invalid snapshot.
         DartPlantSemanticCoverageReceipt receipt{};
-        if (!Read(operation == 2, &receipt) || receipt.target_hits[0] > 255 ||
-            receipt.leave_count > 255 || receipt.exception_count > 255)
+        if (!Read(operation == 2, &receipt, operation == 3 ? "restored" : nullptr) ||
+            receipt.target_hits[0] > 255 || receipt.leave_count > 255 ||
+            receipt.exception_count > 255)
             return UINT64_MAX;
         return receipt.target_hits[0] | (receipt.leave_count << 8) |
                (receipt.exception_count << 16);

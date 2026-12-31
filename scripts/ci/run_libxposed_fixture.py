@@ -15,7 +15,9 @@ import uuid
 from pathlib import Path
 
 from common import COMMON_RUNTIME_SCENARIOS, HOOK_PLAN_SCENARIOS, RUNTIME_SCENARIOS, select_fixture_run_window
-from hook_plan_evidence import ASYNC_RECEIPTS, aot_native_receipts, async_passed, path_coverage
+from hook_plan_evidence import (
+    ASYNC_RECEIPTS, aot_native_receipts, async_operations, async_passed, path_coverage, ticket_receipts,
+)
 from run_flutter_device import _launch_command
 
 TARGET = "dev.dartplant.dartplant_fixture"
@@ -113,7 +115,7 @@ def external_async_hook_plan_evidence(logs: str) -> dict:
         _, marker, record = line.partition("DARTPLANT_HOST ")
         if marker and record.startswith("{event=async_binding"):
             bindings.append((len(receipts), record.rstrip()))
-        elif "DartPlantHookPlan: op=" in line:
+        elif "DartPlantHookPlan: op=" in line or "DartPlantHookPlan: ticket=" in line:
             receipts.extend(aot_native_receipts(line).get("hook_plan_async", []))
         elif "DARTPLANT_CI " in line:
             outcome = extract_scenario(line, "external_hook_plan_async")
@@ -127,6 +129,8 @@ def external_async_hook_plan_evidence(logs: str) -> dict:
         for index, op in ((0, 50), (2, 52))
     ]
     outcome = outcomes[0][1] if len(outcomes) == 1 else None
+    operations = async_operations(receipts)
+    tickets = ticket_receipts(receipts)
     verified = (
         bindings_verified and outcome is not None and outcome.get("state") == "pass"
         and outcomes[0][0] == len(receipts) and async_passed(outcome, receipts)
@@ -149,8 +153,11 @@ def external_async_hook_plan_evidence(logs: str) -> dict:
         "native_v2_backup_lifetime": "unproven",
         "bindings": [record for _, record in bindings],
         "bindings_verified": bindings_verified,
-        "receipts": receipts,
-        "receipts_verified": tuple(receipts) == ASYNC_RECEIPTS,
+        "receipts": operations,
+        "receipts_verified": tuple(operations) == ASYNC_RECEIPTS,
+        "tickets": tickets,
+        "tickets_verified": tickets is not None,
+        "ticket_receipts": [row for row in receipts if row.startswith("ticket=")],
         "application": outcome,
         "verified": verified,
         **path_coverage({"hook_plan_async": {"behavior_verified": verified}}),

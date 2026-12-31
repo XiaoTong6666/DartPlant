@@ -318,7 +318,7 @@ dartplant_arm64_native_continuation:
 .size dartplant_arm64_native_continuation, .-dartplant_arm64_native_continuation
 
 // Each real Dart RET is replaced with a direct B to a payload-owned veneer.
-// The veneer reloads DartCodePayload* into x17 and branches here. Because the
+// The veneer reloads the stable payload + RET site cookie into x17. Because the
 // real Dart LR was never replaced, x30 is still the true caller PC and
 // exception unwinding sees exactly the same Dart frame chain as the unhooked
 // function.
@@ -350,7 +350,7 @@ dartplant_arm64_return_entry:
   ldr x4, [sp, #48]
   ldr x5, [sp, #64]
   ldr x6, [sp, #72]
-  bl dartplant_arm64_dispatch_return_from_payload
+  bl dartplant_arm64_dispatch_return_from_site
   // x0 = TLS context (or null for passthrough), x1 = synchronous
   // invoke-original native-frame SP (or zero for an automatic return).
   cbnz x1, .Ldartplant_resume_synchronous_original

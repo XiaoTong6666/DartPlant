@@ -8743,6 +8743,242 @@ TEST_CASE(HookPlanRelationRechecksOwnerAndAliasEvidenceWithoutInstallation) {
     EXPECT_EQ(0U, fixture.Receipt().installed_entry_mask);
 }
 
+TEST_CASE(ObservedCallerRequiresUniqueRetainedBodyAndCurrentOwner) {
+    std::array<uint32_t, 9> code{};
+    PlanFixture fixture({0, 0, 0, 0}, 15, code);
+    fixture.Build();
+    fixture.ExistingTargets();
+    DartPlantHookHandle* handle = nullptr;
+    EXPECT_EQ(DARTPLANT_OK,
+              dartplant_runtime_install_hook_plan(fixture.runtime, fixture.plan, &fixture.options,
+                                                  DARTPLANT_HOOK_REQUIRE_ALL_PROVEN, &handle));
+    DartPlantCallerIdentity identity{};
+    identity.struct_size = sizeof(identity);
+    const auto query = [&] {
+        return dartplant_runtime_resolve_observed_caller(fixture.runtime, handle, 0, 0, &identity);
+    };
+    EXPECT_EQ(DARTPLANT_INVALID_ARGUMENT, query());
+    DartPlantArm64Context context{};
+    // LR is outside both the Code and the image, but LR - 4 is the last instruction.
+    context.x[30] = reinterpret_cast<uintptr_t>(code.data() + code.size());
+    EXPECT_TRUE(dartplant_arm64_dispatch_enter(&context, fixture.hooks[0]).original != nullptr);
+    dartplant_arm64_dispatch_leave_from_tls(9, 0, 0);
+    EXPECT_EQ(DARTPLANT_METHOD_NOT_FOUND, query());
+    auto& functions =
+        dartplant::RuntimeIsolateGroup(fixture.runtime).live_snapshot_index->functions;
+    auto caller = functions.front();
+    caller.code_payload_start = caller.runtime_entry = caller.code_entry =
+        reinterpret_cast<uintptr_t>(code.data() + 8);
+    caller.code_instructions_length = caller.code_size = 4;
+    caller.function_name = "caller";
+    caller.owner_function_index = 1;
+    functions.push_back(caller);
+    EXPECT_EQ(DARTPLANT_OK, query());
+    EXPECT_EQ(1U, identity.observed.hits);
+    EXPECT_EQ(0U, identity.call_offset);
+    EXPECT_EQ(caller.function_name, std::string(identity.function_name));
+    EXPECT_EQ(caller.runtime_image_incarnation_epoch, identity.image_incarnation_epoch);
+    caller.entry_kind = DARTPLANT_ENTRY_UNCHECKED;
+    functions.push_back(caller);
+    EXPECT_EQ(DARTPLANT_OK, query());
+    functions.back().library_uri = "other.dart";
+    EXPECT_EQ(DARTPLANT_AMBIGUOUS_METHOD, query());
+    EXPECT_EQ(0U, identity.observed.hits);
+    functions.pop_back();
+    functions.back().entry_alias_count = 2;
+    EXPECT_EQ(DARTPLANT_SHARED_CODE_ENTRY, query());
+    functions.back().entry_alias_count = 1;
+    ++functions.back().runtime_image_incarnation_epoch;
+    EXPECT_EQ(DARTPLANT_METHOD_NOT_FOUND, query());
+    --functions.back().runtime_image_incarnation_epoch;
+    EXPECT_EQ(DARTPLANT_OK, dartplant_unhook_handle(handle));
+    EXPECT_EQ(DARTPLANT_OK, query());
+    ++*fixture.runtime->generation;
+    EXPECT_EQ(DARTPLANT_RUNTIME_NOT_READY, query());
+    dartplant_release_hook_handle(handle);
+}
+
+TEST_CASE(SingleMethodHandleReportsCallerAndReturnSitesThroughUnhook) {
+    PlanFixture fixture({0, 8, 0, 8});
+    fixture.Build();
+    fixture.ExistingTargets();
+    fixture.hooks[1]->payload_return_sites = {0x2100, 0x2104};
+    DartPlantHookHandle* handle = nullptr;
+    EXPECT_EQ(DARTPLANT_OK,
+              dartplant_runtime_hook_method_handle(
+                  fixture.runtime, fixture.plan->entries[DARTPLANT_ENTRY_UNCHECKED].get(),
+                  &fixture.options, &handle));
+    DartPlantHookCoverageReceipt coverage{};
+    coverage.struct_size = sizeof(coverage);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_coverage(handle, &coverage));
+    EXPECT_EQ(1U, coverage.physical_target_count);
+    EXPECT_EQ(0U, coverage.target_indices[DARTPLANT_ENTRY_UNCHECKED]);
+    DartPlantArm64Context context{};
+    context.x[30] = 0x1400;
+    dartplant::DartCodePayload::ReturnSite site{fixture.hooks[1]->code_target->payload.get(),
+                                                0x2104, nullptr};
+    EXPECT_TRUE(dartplant_arm64_dispatch_enter(&context, fixture.hooks[1]).original != nullptr);
+    EXPECT_TRUE(
+        dartplant_arm64_dispatch_return_from_site(&site, 13, 0, 0, context.x[30], 0, 0).context !=
+        nullptr);
+    for (bool removed : {false, true}) {
+        if (removed) EXPECT_EQ(DARTPLANT_OK, dartplant_unhook_handle(handle));
+        DartPlantTargetReceipt detail{};
+        detail.struct_size = sizeof(detail);
+        EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_target_receipt(handle, 0, &detail));
+        EXPECT_EQ(1U, detail.entries);
+        EXPECT_EQ(1U, detail.leaves);
+        EXPECT_EQ(2U, detail.return_sites);
+        EXPECT_EQ(1U, detail.physical_returns);
+        EXPECT_FALSE(detail.all_known_returns_observed);
+        EXPECT_EQ(1U, detail.observed_callers);
+        DartPlantSiteHits hits{};
+        EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_return_site(handle, 0, 1, &hits));
+        EXPECT_EQ(site.pc, hits.pc);
+        EXPECT_EQ(1U, hits.hits);
+        EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_observed_caller(handle, 0, 0, &hits));
+        EXPECT_EQ(0x1400U, hits.pc);
+        EXPECT_EQ(1U, hits.hits);
+        EXPECT_EQ(DARTPLANT_INVALID_ARGUMENT,
+                  dartplant_hook_handle_get_target_receipt(handle, 1, &detail));
+    }
+    dartplant_release_hook_handle(handle);
+}
+
+TEST_CASE(SynchronousOriginalReturnOnlyCountsListenersAlreadyEntered) {
+    PlanFixture fixture({0, 0, 0, 0});
+    fixture.Build();
+    fixture.ExistingTargets();
+    fixture.hooks[0]->payload_return_sites = {0x2100};
+    struct Probe {
+        dartplant::DartCodePayload::ReturnSite site;
+        bool resumed = false;
+    } probe{{fixture.hooks[0]->code_target->payload.get(), 0x2100, nullptr}};
+    auto original = fixture.options;
+    original.user_data = &probe;
+    original.on_enter = [](DartPlantInvocation* invocation, void* data) {
+        // Model the ARM64 call_original handoff while on_enter is still on the stack.
+        auto& state = *static_cast<Probe*>(data);
+        if (!dartplant_arm64_prepare_invoke_original_frame(0x5000)) return;
+        auto result = dartplant_arm64_dispatch_return_from_site(&state.site, 13, 0, 0, 0x1400,
+                                                                0x1000, 0x1200);
+        state.resumed = result.resume_native_sp == 0x5000 &&
+                        dartplant_invocation_skip_original(invocation) == DARTPLANT_OK;
+    };
+    DartPlantHookHandle* handles[3]{};
+    for (size_t i = 0; i < 3; ++i)
+        EXPECT_EQ(DARTPLANT_OK,
+                  dartplant_runtime_install_hook_plan(
+                      fixture.runtime, fixture.plan, i == 1 ? &original : &fixture.options,
+                      DARTPLANT_HOOK_REQUIRE_ALL_PROVEN, &handles[i]));
+    DartPlantArm64Context context{};
+    context.x[15] = 0x1000;
+    context.x[29] = 0x1200;
+    context.x[30] = 0x1400;
+    EXPECT_TRUE(dartplant_arm64_dispatch_enter(&context, fixture.hooks[0]).original == nullptr);
+    EXPECT_TRUE(probe.resumed);
+    for (auto* handle : handles) {
+        const unsigned expected = handle == handles[2] ? 0 : 1;
+        DartPlantTargetReceipt detail{};
+        detail.struct_size = sizeof(detail);
+        EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_target_receipt(handle, 0, &detail));
+        EXPECT_EQ(DARTPLANT_OK, dartplant_unhook_handle(handle));
+        dartplant_release_hook_handle(handle);
+        EXPECT_EQ(expected, detail.entries);
+        EXPECT_EQ(expected, detail.leaves);
+        EXPECT_EQ(expected, detail.physical_returns);
+        EXPECT_EQ(expected, detail.all_known_returns_observed);
+    }
+}
+
+void CheckIndirectSiteTargets(DartPlantCallSiteKind site_kind) {
+    std::array<uint32_t, 9> code{};
+    code[8] = 0xd63f0000;
+    PlanFixture fixture({0, 8, 0, 8}, 15, code);
+    fixture.Build();
+    const auto& image = *dartplant::RuntimeIsolateGroup(fixture.runtime).image_set.Root();
+    const auto fingerprint = dartplant::FingerprintCode(code.data() + 8, 4);
+    DartPlantCallSite site{sizeof(site),
+                           site_kind,
+                           image.snapshot.module_build_id.c_str(),
+                           image.snapshot.snapshot_hash.c_str(),
+                           "caller",
+                           0x1020,
+                           4,
+                           fingerprint.c_str(),
+                           0,
+                           0};
+    DartPlantHookPlan* selected = nullptr;
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_build_site_hook_plan(fixture.runtime, fixture.plan,
+                                                                   &site, &selected));
+    EXPECT_TRUE(selected != nullptr);
+    fixture.ExistingTargets();
+    DartPlantHookHandle* handle = nullptr;
+    EXPECT_EQ(DARTPLANT_OK,
+              dartplant_runtime_install_hook_plan(fixture.runtime, selected, &fixture.options,
+                                                  DARTPLANT_HOOK_REQUIRE_ALL_PROVEN, &handle));
+    dartplant_release_hook_plan(selected);
+    EXPECT_TRUE(handle != nullptr);
+    DartPlantArm64Context context{};
+    for (auto* hook : fixture.hooks) {
+        for (auto offset : {8, 9}) {
+            context.x[30] = reinterpret_cast<uintptr_t>(code.data() + offset);
+            auto result = dartplant_arm64_dispatch_enter(&context, hook);
+            EXPECT_TRUE(result.original != nullptr);
+            // Even the filtered caller owns a physical frame until its return.
+            EXPECT_EQ(offset == 8, dartplant_hook_handle_is_idle(handle) != 0);
+            dartplant_arm64_dispatch_leave_from_tls(9, 0, 0);
+            EXPECT_EQ(0U, hook->in_flight);
+        }
+    }
+    DartPlantSemanticCoverageReceipt receipt{};
+    receipt.struct_size = sizeof(receipt);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_semantic_coverage(handle, &receipt));
+    EXPECT_EQ(2U, receipt.site_hits);
+    EXPECT_EQ(1U, receipt.target_hits[0]);
+    EXPECT_EQ(1U, receipt.target_hits[1]);
+    DartPlantEntryCoverage state{};
+    DartPlantCallSiteKind kind{};
+    EXPECT_TRUE(receipt.site_installed);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_site_coverage(handle, &kind, &state));
+    EXPECT_EQ(site_kind, kind);
+    EXPECT_EQ(DARTPLANT_COVERAGE_HOOKED, state);
+    if (site_kind == DARTPLANT_SITE_DYNAMIC) {
+        // A detached listener loses installation, but the target is still unique.
+        EXPECT_EQ(DARTPLANT_OK, dartplant_remove_listener(handle->listeners[1]));
+        EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_semantic_coverage(handle, &receipt));
+        EXPECT_EQ(5U, receipt.installed_entry_mask);
+        EXPECT_FALSE(receipt.site_installed);
+        EXPECT_EQ(DARTPLANT_COVERAGE_PROVEN, receipt.site_evidence);
+        EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_site_coverage(handle, &kind, &state));
+        EXPECT_EQ(DARTPLANT_COVERAGE_PROVEN, state);
+    }
+    fixture.plan->entries[DARTPLANT_ENTRY_UNCHECKED]->function->code_target->AddAlias(
+        {"other.dart", "Other", "other", "", DARTPLANT_ENTRY_DEFAULT});
+    EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_semantic_coverage(handle, &receipt));
+    EXPECT_EQ(5U, receipt.installed_entry_mask);
+    EXPECT_EQ(2U, receipt.site_hits);
+    EXPECT_FALSE(receipt.site_installed);
+    EXPECT_EQ(DARTPLANT_COVERAGE_AMBIGUOUS, receipt.site_evidence);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_site_coverage(handle, &kind, &state));
+    EXPECT_EQ(DARTPLANT_COVERAGE_AMBIGUOUS, state);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_unhook_handle(handle));
+    EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_semantic_coverage(handle, &receipt));
+    EXPECT_EQ(0U, receipt.installed_entry_mask);
+    EXPECT_EQ(2U, receipt.site_hits);
+    EXPECT_FALSE(receipt.site_installed);
+    EXPECT_EQ(DARTPLANT_COVERAGE_AMBIGUOUS, receipt.site_evidence);
+    dartplant_release_hook_handle(handle);
+}
+
+TEST_CASE(HookPlanIndirectSiteTracksDistinctTargetsOnlyForMatchingCaller) {
+    CheckIndirectSiteTargets(DARTPLANT_SITE_DISPATCH);
+}
+
+TEST_CASE(HookPlanDynamicSiteDoesNotReportPartialInstallationAsHooked) {
+    CheckIndirectSiteTargets(DARTPLANT_SITE_DYNAMIC);
+}
+
 TEST_CASE(HookPlanRelationRejectsLateSharedUncheckedTargetBeforeBindingCaller) {
     std::array<uint32_t, 9> code{};
     code[8] = 0xd63f0000;  // BLR x0.
@@ -9233,6 +9469,17 @@ TEST_CASE(HookPlanContinuationReceiptCountsAcceptedEventsAcrossInterleavedTicket
         dartplant_hook_handle_report_continuation(handle, first, DARTPLANT_CONTINUATION_RESUME));
     EXPECT_EQ(DARTPLANT_OK, dartplant_unhook_handle(handle));
     EXPECT_EQ(DARTPLANT_RUNTIME_NOT_READY, complete(pending));
+    DartPlantContinuationReceipt event{};
+    EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_continuation_receipt(handle, second, &event));
+    EXPECT_EQ(1U, event.events[DARTPLANT_CONTINUATION_COMPLETE]);
+    EXPECT_EQ(1U, event.transformed);
+    EXPECT_TRUE(event.terminal);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_continuation_receipt(handle, first, &event));
+    EXPECT_EQ(1U, event.events[DARTPLANT_CONTINUATION_CANCEL]);
+    EXPECT_EQ(0U, event.transformed);
+    EXPECT_EQ(DARTPLANT_OK,
+              dartplant_hook_handle_get_continuation_receipt(handle, pending, &event));
+    EXPECT_TRUE(event.suspended && !event.terminal);
     uint64_t retired = 1;
     EXPECT_EQ(DARTPLANT_RUNTIME_NOT_READY,
               dartplant_hook_handle_begin_continuation(handle, &retired));
@@ -9447,6 +9694,7 @@ TEST_CASE(HookPlanSiblingTraversalPairsOnceAcrossReturnSkipAndException) {
     fixture.options.on_leave = [](DartPlantInvocation*, void* data) {
         ++static_cast<Counts*>(data)->leaves;
     };
+    fixture.hooks[0]->payload_return_sites = {0x2100, 0x2104};
     DartPlantHookHandle* handle = nullptr;
     EXPECT_EQ(DARTPLANT_OK,
               dartplant_runtime_install_hook_plan(fixture.runtime, fixture.plan, &fixture.options,
@@ -9465,9 +9713,10 @@ TEST_CASE(HookPlanSiblingTraversalPairsOnceAcrossReturnSkipAndException) {
         return dartplant_arm64_dispatch_enter(&context, fixture.hooks[target]);
     };
     auto* payload = fixture.hooks[0]->code_target->payload.get();
+    dartplant::DartCodePayload::ReturnSite site{payload, 0x2100, nullptr};
     const auto leave = [&] {
-        return dartplant_arm64_dispatch_return_from_payload(payload, 13, 0, 0, context.x[30],
-                                                            context.x[15], context.x[29]);
+        return dartplant_arm64_dispatch_return_from_site(&site, 13, 0, 0, context.x[30],
+                                                         context.x[15], context.x[29]);
     };
     EXPECT_TRUE(enter(0).original != nullptr);
     EXPECT_TRUE(enter(1).original != nullptr);
@@ -9516,6 +9765,7 @@ TEST_CASE(HookPlanSiblingTraversalPairsOnceAcrossReturnSkipAndException) {
     EXPECT_EQ(0x5000U, resume_sp);
     EXPECT_EQ(77U, resumed.context->x[0]);
     EXPECT_FALSE(dartplant_hook_handle_is_idle(handle));
+    site.pc = 0x2104;
     EXPECT_TRUE(leave().context != nullptr);
     EXPECT_EQ(4, counts.enters);
     EXPECT_EQ(3, counts.leaves);
@@ -9526,6 +9776,18 @@ TEST_CASE(HookPlanSiblingTraversalPairsOnceAcrossReturnSkipAndException) {
     EXPECT_EQ(0U, receipt.target_hits[1]);
     EXPECT_EQ(3U, receipt.leave_count);
     EXPECT_EQ(1U, receipt.exception_count);
+    DartPlantTargetReceipt detail{};
+    detail.struct_size = sizeof(detail);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_target_receipt(handle, 0, &detail));
+    EXPECT_TRUE(detail.exits_accounted && detail.all_known_returns_observed);
+    EXPECT_EQ(2U, detail.physical_returns);
+    EXPECT_EQ(1U, detail.unwinds);
+    DartPlantSiteHits hits{};
+    EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_return_site(handle, 0, 1, &hits));
+    EXPECT_EQ(0x2104U, hits.pc);
+    EXPECT_EQ(1U, hits.hits);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_hook_handle_get_observed_caller(handle, 0, 0, &hits));
+    EXPECT_EQ(4U, hits.hits);
     dartplant_release_listener(single);
     EXPECT_TRUE(enter(1).original != nullptr);
     EXPECT_TRUE(leave().context != nullptr);

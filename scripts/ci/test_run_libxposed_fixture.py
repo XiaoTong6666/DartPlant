@@ -73,24 +73,60 @@ class ExternalHookPlanEvidenceTest(unittest.TestCase):
                 self.assertFalse(evidence["verified"])
 
 
+def async_native_lines() -> list[str]:
+    snapshots = [
+        (4, 2, "Async", "1/1/1/0/0", 1),
+        (5, 1, "Async", "1/1/1/0/0", 1),
+        (5, 3, "Async", "0/0/0/1/0", 0),
+        (5, 4, "Async", "1/1/0/1/0", 0),
+        (5, 5, "SyncStar", "2/2/1/0/0", 2),
+        (5, 6, "SyncStar", "2/2/1/0/0", 2),
+        (6, 7, "AsyncStar", "3/3/1/0/0", 2),
+        (6, 8, "AsyncStar", "1/0/0/0/1", 1),
+        (6, 9, "AsyncStar", "1/1/0/1/0", 1),
+        (7, 10, "Async", "1/0/0/0/0", 0),
+    ]
+    lines = []
+    seen = {}
+    for i, op in enumerate(ASYNC_RECEIPTS):
+        for pos, ticket, kind, events, transformed in snapshots:
+            if pos == i:
+                seen[ticket] = (
+                    f"I DartPlantHookPlan: ticket={ticket + 20} member=hookPlan{kind} phase=active "
+                    f"events={events} transformed={transformed} suspended={int(ticket == 10)} "
+                    f"terminal={int(ticket != 10)}"
+                )
+                lines.append(seen[ticket])
+        if i == 9:
+            lines.extend(seen[t].replace("phase=active", "phase=removed")
+                         for t in (7, 8, 9, 5, 6, 1, 2, 3, 4, 10))
+        suffix = " requested=0 installed=0" if "status=" in op else ""
+        lines.append(f"I DartPlantHookPlan: op={op}{suffix}")
+    return lines
+
+
 class ExternalAsyncHookPlanEvidenceTest(unittest.TestCase):
     def setUp(self):
         self.lines = []
-        for receipt in ASYNC_RECEIPTS:
-            op = receipt.partition(" ")[0]
+        for line in async_native_lines():
+            op = line.partition("op=")[2].partition(" ")[0]
             if op in ("50", "52"):
                 self.lines.append(
                     f"I DartPlantModule: DARTPLANT_HOST {{event=async_binding, op={op}, state=pass, "
                     "targets=3, retained=1, strict=1, primary_unchanged=1, backup_replayed=1}"
                 )
-            suffix = " requested=0 installed=0" if "status=" in receipt else ""
-            self.lines.append(f"I DartPlantHookPlan: op={receipt}{suffix}")
+            self.lines.append(line)
         self.lines.append(event(event="scenario", name="external_hook_plan_async", state="pass",
                                 **dict.fromkeys(ASYNC_CHECKS, True)))
 
     def test_only_module_dobby_cooperative_levels_are_verified(self):
         evidence = external_async_hook_plan_evidence("\n".join(self.lines))
         self.assertTrue(evidence["verified"])
+        self.assertTrue(evidence["tickets_verified"])
+        self.assertEqual(len(evidence["tickets"]), 10)
+        self.assertEqual(len(evidence["ticket_receipts"]), 20)
+        self.assertEqual(evidence["tickets"][7]["events"], [1, 0, 0, 0, 1])
+        self.assertTrue(evidence["tickets"][-1]["suspended"])
         self.assertEqual(evidence["backend"], "module_strict_bundled_dobby")
         self.assertEqual(evidence["native_v2_backup_lifetime"], "unproven")
         self.assertEqual(evidence["module_backup_lifetime"], "verified_after_unhook_and_reinstall")
@@ -112,6 +148,16 @@ class ExternalAsyncHookPlanEvidenceTest(unittest.TestCase):
             evidence = external_async_hook_plan_evidence("\n".join(records + self.lines))
             self.assertEqual(evidence["resident_entry_sync"], expected)
             self.assertEqual(evidence["resident_prepare_count"], len(records))
+
+    def test_missing_ticket_does_not_erase_observed_binding_or_operation(self):
+        logs = "\n".join(line for line in self.lines if "ticket=22 " not in line)
+        evidence = external_async_hook_plan_evidence(logs)
+        self.assertTrue(evidence["bindings_verified"])
+        self.assertTrue(evidence["receipts_verified"])
+        self.assertFalse(evidence["tickets_verified"])
+        self.assertIsNone(evidence["tickets"])
+        self.assertFalse(evidence["verified"])
+        self.assertEqual(evidence["p1_b"]["A3"], "not_verified")
 
     def test_all_bindings_receipts_and_oracle_required_once_in_order(self):
         for index, line in enumerate(self.lines):
@@ -139,6 +185,13 @@ class ExternalAsyncHookPlanEvidenceTest(unittest.TestCase):
     def test_native_controls_and_external_oracle_are_independent(self):
         for old, new in (
             ("op=51 pass=1", "op=51 pass=0"),
+            ("ticket=21 ", "ticket=22 "),
+            ("ticket=21 ", "ticket=18446744073709551616 "),
+            ("member=hookPlanSyncStar", "member=hookPlanAsyncStar"),
+            ("events=2/2/1/0/0", "events=2/1/1/0/0"),
+            ("phase=removed events=1/0/0/0/1", "phase=removed events=1/1/1/0/0"),
+            ("transformed=2", "transformed=1"),
+            ("suspended=1 terminal=0", "suspended=0 terminal=1"),
             ("control=wrong_handle_ticket", "control=duplicate_completion"),
             ("external_hook_plan_async", "hook_plan_async"),
             ('"state":"pass"', '"state":"fail"'),

@@ -21,15 +21,6 @@ bool IsPositiveMethod(const DartPlantMethod* method, const char* name) {
            method->record.function_name == name;
 }
 
-bool Remove(DartPlantHookHandle** handle) {
-    if (*handle == nullptr) return true;
-    if (dartplant_unhook_handle(*handle) != DARTPLANT_OK || !dartplant_hook_handle_is_idle(*handle))
-        return false;
-    dartplant_release_hook_handle(*handle);
-    *handle = nullptr;
-    return true;
-}
-
 DartPlantStatus Build(DartPlantRuntime* runtime, const char* cls, const char* name,
                       DartPlantHookPlan** output, bool default_only = false) {
     const DartPlantMethodQuery query = {
@@ -57,6 +48,9 @@ struct MemberProbe {
     DartPlantHookHandle* handle = nullptr;
     std::atomic_uint32_t calls{0};
     bool observe_only = false;
+    bool log_tickets = false;
+    std::array<uint64_t, 5> tickets{};
+    size_t ticket_count = 0;
 };
 
 // Isolate the member and async scenarios from the earlier scalar tests.
@@ -113,12 +107,42 @@ void MemberEnter(DartPlantInvocation* invocation, void* data) {
     ++probe.calls;
 }
 
+bool ReportTicket(const MemberProbe& probe, uint64_t id, const char* phase) {
+    if (!probe.log_tickets) return true;
+    DartPlantContinuationReceipt receipt{};
+    if (dartplant_hook_handle_get_continuation_receipt(probe.handle, id, &receipt) !=
+            DARTPLANT_OK ||
+        receipt.ticket != id)
+        return false;
+    using Count = unsigned long long;
+    const auto& e = receipt.events;
+    __android_log_print(ANDROID_LOG_INFO, "DartPlantHookPlan",
+                        "ticket=%llu member=%s phase=%s events=%llu/%llu/%llu/%llu/%llu "
+                        "transformed=%llu suspended=%u terminal=%u",
+                        Count(receipt.ticket), probe.name, phase, Count(e[0]), Count(e[1]),
+                        Count(e[2]), Count(e[3]), Count(e[4]), Count(receipt.transformed),
+                        unsigned(receipt.suspended), unsigned(receipt.terminal));
+    return true;
+}
+
+bool Remove(MemberProbe& probe) {
+    if (dartplant_unhook_handle(probe.handle) != DARTPLANT_OK ||
+        !dartplant_hook_handle_is_idle(probe.handle))
+        return false;
+    bool ok = true;
+    for (size_t i = 0; i < probe.ticket_count; ++i)
+        ok = ReportTicket(probe, probe.tickets[i], "removed") && ok;
+    dartplant_release_hook_handle(probe.handle);
+    probe.handle = nullptr;
+    return ok;
+}
+
 bool RemoveMembers() {
     bool ok = true;
     for (auto it = std::rbegin(members); it != std::rend(members); ++it) {
         if (!it->handle) continue;
         const bool idle = dartplant_hook_handle_is_idle(it->handle);
-        const bool removed = Remove(&it->handle);
+        const bool removed = Remove(*it);
         __android_log_print(removed ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "DartPlantHookPlan",
                             "remove member=%s calls=%u idle=%d removed=%d error=%s", it->name,
                             it->calls.load(), idle, removed, removed ? "" : dartplant_last_error());
@@ -150,6 +174,8 @@ bool InstallMembers(DartPlantRuntime* runtime, MemberScenario scenario = MemberS
     for (auto& probe : members) {
         if (scenario != MemberScenario::kAll && !probe.suspendable) continue;
         probe.calls = 0;
+        probe.log_tickets = scenario == MemberScenario::kAsync;
+        probe.ticket_count = 0;
         probe.observe_only = scenario == MemberScenario::kObserve;
         DartPlantHookPlan* member_plan = nullptr;
         auto status = Build(runtime, probe.cls, probe.name, &member_plan, probe.suspendable);
@@ -321,6 +347,13 @@ uint64_t RunMemberProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_t 
             if (!probe.calls ||
                 dartplant_hook_handle_begin_continuation(probe.handle, &ticket) != DARTPLANT_OK)
                 return 0;
+            if (probe.log_tickets) {
+                if (probe.ticket_count == probe.tickets.size()) {
+                    MemberFailure("unexpected continuation ticket");
+                    return 0;
+                }
+                probe.tickets[probe.ticket_count++] = ticket;
+            }
             return ticket;
         }
         return 0;
@@ -331,10 +364,13 @@ uint64_t RunMemberProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_t 
     case 34:
     case 35:
         for (auto& probe : members) {
-            if (probe.suspendable && probe.handle && probe.handle->suspended.contains(expected))
-                return dartplant_hook_handle_report_continuation(
-                           probe.handle, expected,
-                           static_cast<DartPlantContinuationEvent>(operation - 31)) == DARTPLANT_OK;
+            if (!probe.suspendable || !probe.handle || !probe.handle->suspended.contains(expected))
+                continue;
+            if (dartplant_hook_handle_report_continuation(
+                    probe.handle, expected,
+                    static_cast<DartPlantContinuationEvent>(operation - 31)) != DARTPLANT_OK)
+                return 0;
+            return operation < 33 || ReportTicket(probe, expected, "active");
         }
         return 0;
     case 40:
@@ -346,7 +382,9 @@ uint64_t RunMemberProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_t 
                 operation == 40 ? DARTPLANT_CONTINUATION_COMPLETE : DARTPLANT_CONTINUATION_SUSPEND;
             if (dartplant_hook_handle_report_continuation_int64(probe.handle, expected, event,
                                                                 &value) == DARTPLANT_OK)
-                return static_cast<uint64_t>(value);
+                return operation == 41 || ReportTicket(probe, expected, "active")
+                           ? static_cast<uint64_t>(value)
+                           : 0;
         }
         MemberFailure("suspendable value rejected");
         return 0;
@@ -396,8 +434,12 @@ uint64_t RunMemberProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_t 
         }
         status = dartplant_hook_handle_report_continuation_int64(
             AsyncHandle(5), expected, DARTPLANT_CONTINUATION_COMPLETE, &value);
+        DartPlantContinuationReceipt done{};
         return AsyncControl(operation, "duplicate_completion",
-                            status == DARTPLANT_INVALID_INVOCATION_PHASE && value == 1);
+                            status == DARTPLANT_INVALID_INVOCATION_PHASE && value == 1 &&
+                                dartplant_hook_handle_get_continuation_receipt(
+                                    AsyncHandle(5), expected, &done) == DARTPLANT_OK &&
+                                done.terminal && done.events[DARTPLANT_CONTINUATION_COMPLETE] == 1);
     }
     case 54:
         for (const auto& probe : members)
@@ -407,7 +449,13 @@ uint64_t RunMemberProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_t 
         return AsyncControl(operation, "stream_paused", ok);
     case 56: {
         auto* handle = AsyncHandle(5);
-        ok = handle && handle->suspended.contains(expected) && handle->suspended.at(expected) &&
+        DartPlantContinuationReceipt pending{};
+        for (const auto& probe : members)
+            if (handle && probe.handle == handle) ok = ReportTicket(probe, expected, "active");
+        ok = ok &&
+             dartplant_hook_handle_get_continuation_receipt(handle, expected, &pending) ==
+                 DARTPLANT_OK &&
+             pending.suspended && !pending.terminal &&
              dartplant_unhook_handle(handle) == DARTPLANT_OK &&
              !dartplant_hook_handle_is_active(handle) && dartplant_hook_handle_is_idle(handle);
         return AsyncControl(operation, "unhook_pending", ok);

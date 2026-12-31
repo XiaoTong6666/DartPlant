@@ -29,6 +29,32 @@ def _summary(title: str, rows: list[dict]) -> str:
     lines.extend(["", "The two entry results apply to EntryPair.take only. "
                   "Full function semantics remain unverified."])
 
+    evidence_rows = []
+    for row in rows:
+        coverage = row.get("hook_plan_coverage", {})
+        if not coverage:
+            continue
+        cases = coverage.get("scenarios", {})
+        ret = cases.get("aot_returns", {}).get("target")
+        exc = cases.get("aot_exception", {}).get("target")
+        tickets = cases.get("hook_plan_async", {}).get("tickets")
+        frames = coverage.get("caller_frames", {})
+        evidence_rows.append([
+            row.get("dart", "?"), row.get("mode", "?"), row.get("runtime_tier", "?"),
+            row.get("test", "?"), str(len(frames)) if "caller_frames" in coverage else "—",
+            str(frames.get("inline_leaf_calls", {}).get("depth", "—")),
+            f"{ret['observed_returns']}/{ret['return_sites']}" if ret else "—",
+            f"{exc['leaves']}/{exc['unwinds']}" if exc else "—",
+            str(len(tickets)) if tickets else "—", row.get("result", "FAIL"),
+        ])
+    if evidence_rows:
+        headers = ("Dart", "Mode", "Runtime", "Scope", "Resolved sites", "Inline depth",
+                   "Calculate RETs", "Throw leaves/unwinds", "Tickets", "Result")
+        lines.extend(["", "### Observed HookPlan evidence", "",
+                      "Counts describe the named fixture methods. Missing receipts are shown as —.",
+                      "", "| " + " | ".join(headers) + " |", "|" + " --- |" * len(headers)])
+        lines.extend("| " + " | ".join(cells) + " |" for cells in evidence_rows)
+
     groups = {
         "Runtime": tuple(name for name in RUNTIME_SCENARIOS
                          if name not in HOOK_PLAN_SCENARIOS and name not in METHOD_SCENARIOS),

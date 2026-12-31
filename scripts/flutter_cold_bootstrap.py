@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ci.analyze_logcat import _check_code_identity_semantics
+from ci.common import RUNTIME_SCENARIOS
 from ci.capability_registry import mask as capability_mask
 from ci.capability_registry import required_event_capabilities
 from util import ROOT_DIR, adb_cmd, find_arm64_device, run
@@ -25,6 +26,10 @@ ABI_ORACLE_JSON = GENERATED_DIR / "abi_oracle.json"
 CLOSURE_SIDECAR_HEADER = GENERATED_DIR / "p6_forced_stack_closure_sidecar.h"
 TYPE_ARGUMENTS_CLOSURE_SIDECAR_HEADER = GENERATED_DIR / "type_arguments_closure_sidecar.h"
 EXTERNAL_ROOT_SIDECAR_HEADER = GENERATED_DIR / "external_root_sidecar.h"
+SUSPENDABLE_SIDECARS = tuple(
+    (f"hookPlan{kind}", f"DartPlant{kind}", GENERATED_DIR / f"hook_plan_{kind}.h")
+    for kind in ("Async", "SyncStar", "AsyncStar")
+)
 P6_SIDECARS = (
     ("verifiedAbiInt64", "DartPlantP6Int64", GENERATED_DIR / "p6_int64_sidecar.h"),
     (
@@ -318,6 +323,33 @@ def _detect_flutter_toolchain(flutter: str) -> FlutterToolchain:
     )
 
 
+def _generate_entry_sidecars(
+    *, gen_snapshot: Path, dill: Path, libapp: Path, aot_analyzer: Path, build_env: dict[str, str]
+) -> None:
+    """Use the same entry contracts against each fixture's own AOT image."""
+    for sidecar in P6_SIDECARS + SUSPENDABLE_SIDECARS:
+        function_name, symbol_prefix, output_header = sidecar
+        run(
+            [
+                sys.executable,
+                str(ROOT_DIR / "tools" / "compiler-oracle" / "build_snapshot_sidecar.py"),
+                *(["--suspendable"] if sidecar in SUSPENDABLE_SIDECARS else []),
+                "--gen-snapshot", str(gen_snapshot),
+                "--dill", str(dill),
+                "--libapp", str(libapp),
+                "--library-uri", "package:dartplant_fixture/main.dart",
+                "--class-name", "Global",
+                "--function-name", function_name,
+                "--abi-oracle-json", str(ABI_ORACLE_JSON),
+                "--aot-analyzer", str(aot_analyzer),
+                "--symbol-prefix", symbol_prefix,
+                "--output-header", str(output_header),
+            ],
+            cwd=ROOT_DIR,
+            env=build_env,
+        )
+
+
 def _build_fixture(
     flutter: str, *, dobby_root: Path | None = None, build_mode: str = "release"
 ) -> FlutterToolchain:
@@ -381,7 +413,7 @@ def _build_fixture(
         "#pragma once\n"
         "#define DARTPLANT_ORDINARY_AOT_SIDECAR_AVAILABLE 0\n"
     )
-    for _, _, header in P6_SIDECARS:
+    for _, _, header in P6_SIDECARS + SUSPENDABLE_SIDECARS:
         header.write_text(
             "// Generated placeholder; replaced after the first AOT build.\n"
             "#pragma once\n"
@@ -480,25 +512,10 @@ def _build_fixture(
         # Keep the external host corpus bound to the same compiler evidence as
         # the embedded Dobby baseline. These headers are consumed by the
         # module APK, not by the Flutter application's internal bridge.
-        for function_name, symbol_prefix, output_header in P6_SIDECARS:
-            run(
-                [
-                    sys.executable,
-                    str(ROOT_DIR / "tools" / "compiler-oracle" / "build_snapshot_sidecar.py"),
-                    "--gen-snapshot", str(gen_snapshot),
-                    "--dill", str(dill),
-                    "--libapp", str(libapp),
-                    "--library-uri", "package:dartplant_fixture/main.dart",
-                    "--class-name", "Global",
-                    "--function-name", function_name,
-                    "--abi-oracle-json", str(ABI_ORACLE_JSON),
-                    "--aot-analyzer", str(aot_analyzer),
-                    "--symbol-prefix", symbol_prefix,
-                    "--output-header", str(output_header),
-                ],
-                cwd=ROOT_DIR,
-                env=build_env,
-            )
+        _generate_entry_sidecars(
+            gen_snapshot=gen_snapshot, dill=dill, libapp=libapp,
+            aot_analyzer=aot_analyzer, build_env=build_env,
+        )
         run(
             [
                 sys.executable,
@@ -617,35 +634,10 @@ def _build_fixture(
         cwd=ROOT_DIR,
         env=build_env,
     )
-    for function_name, symbol_prefix, output_header in P6_SIDECARS:
-        run(
-            [
-                sys.executable,
-                str(ROOT_DIR / "tools" / "compiler-oracle" / "build_snapshot_sidecar.py"),
-                "--gen-snapshot",
-                str(gen_snapshot),
-                "--dill",
-                str(dill),
-                "--libapp",
-                str(libapp),
-                "--library-uri",
-                "package:dartplant_fixture/main.dart",
-                "--class-name",
-                "Global",
-                "--function-name",
-                function_name,
-                "--abi-oracle-json",
-                str(ABI_ORACLE_JSON),
-                "--aot-analyzer",
-                str(aot_analyzer),
-                "--symbol-prefix",
-                symbol_prefix,
-                "--output-header",
-                str(output_header),
-            ],
-            cwd=ROOT_DIR,
-            env=os.environ.copy(),
-        )
+    _generate_entry_sidecars(
+        gen_snapshot=gen_snapshot, dill=dill, libapp=libapp,
+        aot_analyzer=aot_analyzer, build_env=build_env,
+    )
     run(
         [
             sys.executable,
@@ -1326,6 +1318,44 @@ def _validate_round(
         validated=values["validated"],
         dart_pc=values["dart_pc"],
     )
+
+
+def run_flutter_scenario(
+    *, flutter: str | None, build_mode: str, scenario: str, build: bool,
+    dobby_root: Path | None, device: str | None, runtime_tier: str, timeout: float,
+) -> None:
+    """Use the same runner, run window and assertions as CI, preserving device state."""
+    if scenario not in ("all", "method_all", *RUNTIME_SCENARIOS):
+        raise ValueError(f"unknown Flutter scenario: {scenario}")
+    if timeout <= 0:
+        raise ValueError("timeout must be greater than zero")
+    serial = find_arm64_device(device, allow_translated=runtime_tier == "translated-smoke")
+    toolchain = (
+        build_flutter_fixture(flutter=flutter, dobby_root=dobby_root, build_mode=build_mode)
+        if build else _detect_flutter_toolchain(_resolve_flutter(flutter))
+    )
+    run_id = f"flutter-{time.time_ns()}"
+    out = ROOT_DIR / "build" / "ci" / "flutter" / run_id
+    out.mkdir(parents=True)
+    print(f"Fixture report directory: {out}", flush=True)
+    ci = ROOT_DIR / "scripts" / "ci"
+    common = [
+        "--test", scenario, "--runtime-tier", runtime_tier,
+        "--log", str(out / "logcat.txt"), "--metadata", str(out / "metadata.json"),
+    ]
+    run([
+        sys.executable, str(ci / "run_flutter_device.py"), *common,
+        "--serial", serial, "--timeout", str(timeout), "--fixture-run-id", run_id,
+        "--preserve-device-state", "--finish-after-suite",
+        "--apk", str(flutter_fixture_apk_path(build_mode)),
+        "--deferred-apk", str(flutter_fixture_deferred_apk_path(build_mode)),
+    ], cwd=ROOT_DIR)
+    run([
+        sys.executable, str(ci / "analyze_logcat.py"), *common,
+        "--flutter", toolchain.flutter_version, "--dart", toolchain.dart_version,
+        "--mode", build_mode, "--report-json", str(out / "report.json"),
+        "--summary-md", str(out / "summary.md"), "--junit", str(out / "junit.xml"),
+    ], cwd=ROOT_DIR)
 
 
 def run_flutter_cold_bootstrap_test(

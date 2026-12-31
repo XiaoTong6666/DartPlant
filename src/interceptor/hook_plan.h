@@ -17,6 +17,7 @@ struct BoundCallSite {
     uint32_t size;
     std::string fingerprint;
     uintptr_t return_pc;
+    uint32_t evidence_mask = 0;
 };
 }  // namespace dartplant
 
@@ -27,6 +28,7 @@ struct DartPlantHookPlan {
     std::shared_ptr<const dartplant::BoundCallSite> site;
     DartPlantContinuationCallback continuation = nullptr;
     void* continuation_data = nullptr;
+    DartPlantContinuationInt64Callback transform_int64 = nullptr;
 };
 
 #endif  // DARTPLANT_INTERCEPTOR_HOOK_PLAN_H_

@@ -1,5 +1,6 @@
 import 'package:dartplant_fixture/hook_plan_decoy.dart' as decoy;
 import 'package:dartplant_fixture/main.dart';
+import 'package:dartplant_fixture/semantic_probe.dart';
 import 'package:dartplant_fixture/method_counterexamples.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -48,6 +49,8 @@ void main() {
       'all',
       'method_all',
       ...methodCounterexampleLabels.keys,
+      ...semanticProbeLabels.keys,
+      'hook_plan_async',
       'hook_plan',
       'normal',
       'arguments_descriptor',

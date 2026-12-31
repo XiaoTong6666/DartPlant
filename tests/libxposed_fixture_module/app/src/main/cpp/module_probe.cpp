@@ -804,7 +804,42 @@ void OnExternalOrdinaryObserver(DartPlantInvocation* invocation, void*) {
     g_ordinary_observer_enter.fetch_add(1, std::memory_order_relaxed);
 }
 
+enum class OrdinaryPhase { Installed, Observed, Shared, Removed };
+
+bool CheckOrdinaryReceipt(OrdinaryPhase phase) {
+    constexpr const char* names[] = {"installed", "observed", "shared", "removed"};
+    const bool shared = phase == OrdinaryPhase::Shared || phase == OrdinaryPhase::Removed;
+    const unsigned expected = phase == OrdinaryPhase::Installed ? 0 : 1;
+    DartPlantSemanticCoverageReceipt receipt{};
+    receipt.struct_size = sizeof(receipt);
+    const bool active = dartplant_hook_handle_is_active(g_ordinary_hook) != 0;
+    const bool passed =
+        g_ordinary_hook && dartplant_hook_handle_is_idle(g_ordinary_hook) &&
+        dartplant_hook_handle_get_semantic_coverage(g_ordinary_hook, &receipt) == DARTPLANT_OK &&
+        active == (phase != OrdinaryPhase::Removed) &&
+        receipt.entry_evidence[DARTPLANT_ENTRY_DEFAULT] ==
+            (shared ? DARTPLANT_COVERAGE_AMBIGUOUS : DARTPLANT_COVERAGE_PROVEN) &&
+        receipt.installed_entry_mask == (shared ? 0u : 1u) &&
+        receipt.typed_layout_target_mask == (shared ? 0u : 1u) &&
+        receipt.target_hits[0] == expected && receipt.leave_count == expected &&
+        receipt.exception_count == 0 && !receipt.has_site;
+    __android_log_print(
+        passed ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "DartPlantModule",
+        "DARTPLANT_HOST {event=ordinary_receipt, phase=%s, state=%s, active=%u, "
+        "installed=%u, typed=%u, ambiguous=%u, hits=%llu, leaves=%llu, exceptions=%llu}",
+        names[static_cast<unsigned>(phase)], passed ? "pass" : "fail",
+        static_cast<unsigned>(active), receipt.installed_entry_mask,
+        receipt.typed_layout_target_mask,
+        static_cast<unsigned>(receipt.entry_evidence[DARTPLANT_ENTRY_DEFAULT] ==
+                              DARTPLANT_COVERAGE_AMBIGUOUS),
+        static_cast<unsigned long long>(receipt.target_hits[0]),
+        static_cast<unsigned long long>(receipt.leave_count),
+        static_cast<unsigned long long>(receipt.exception_count));
+    return passed;
+}
+
 bool OrdinaryProbeAndCleanup() {
+    bool receipts = CheckOrdinaryReceipt(OrdinaryPhase::Shared);
     const uint32_t enter = g_ordinary_enter.load(std::memory_order_acquire);
     const uint32_t leave = g_ordinary_leave.load(std::memory_order_acquire);
     const uint32_t observer = g_ordinary_observer_enter.load(std::memory_order_acquire);
@@ -823,6 +858,7 @@ bool OrdinaryProbeAndCleanup() {
                                      dartplant_hook_handle_is_idle(g_ordinary_hook) != 0;
         cleanup = cleanup && primary_cleanup;
         if (primary_cleanup) {
+            receipts = CheckOrdinaryReceipt(OrdinaryPhase::Removed) && receipts;
             dartplant_release_hook_handle(g_ordinary_hook);
             g_ordinary_hook = nullptr;
         }
@@ -831,7 +867,8 @@ bool OrdinaryProbeAndCleanup() {
         dartplant_release_method(g_ordinary_method);
         g_ordinary_method = nullptr;
     }
-    const bool passed = enter == 1 && leave == 1 && observer == 1 && failures == 0 && cleanup;
+    const bool passed =
+        receipts && enter == 1 && leave == 1 && observer == 1 && failures == 0 && cleanup;
     __android_log_print(passed ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "DartPlantModule",
                         "DARTPLANT_HOST {event=ordinary_probe, state=%s, enter=%u, leave=%u, "
                         "observer=%u, failures=%u, cleanup=%u}",
@@ -1502,8 +1539,37 @@ dartplant_module_external_ordinary_install() {
     options.struct_size = sizeof(options);
     options.on_enter = OnExternalOrdinaryEnter;
     options.on_leave = OnExternalOrdinaryLeave;
-    status = dartplant_runtime_hook_method_handle(runtime, g_ordinary_method, &options,
-                                                  &g_ordinary_hook);
+    constexpr uint32_t requested = 1u << DARTPLANT_ENTRY_DEFAULT;
+    DartPlantHookPlan* plan = nullptr;
+    status = dartplant_runtime_build_hook_plan(runtime, g_ordinary_method, requested, &plan);
+    DartPlantHookCoverageReceipt entry{};
+    entry.struct_size = sizeof(entry);
+    DartPlantCallRelationDiagnostics relation{};
+    relation.struct_size = sizeof(relation);
+    if (status == DARTPLANT_OK) status = dartplant_hook_plan_get_coverage(plan, &entry);
+    if (status == DARTPLANT_OK)
+        status = dartplant_runtime_diagnose_call_relation(runtime, plan, nullptr, &relation);
+    const bool owner = (relation.evidence_mask & DARTPLANT_RELATION_CURRENT_OWNER) != 0;
+    const bool proven =
+        status == DARTPLANT_OK && owner && entry.requested_entry_mask == requested &&
+        entry.proven_entry_mask == requested && entry.installed_entry_mask == 0 &&
+        entry.physical_target_count == 1 && entry.target_indices[DARTPLANT_ENTRY_DEFAULT] == 0 &&
+        entry.requested_coverage_complete && relation.proven_entry_mask == requested &&
+        relation.physical_target_count == 1 && !relation.ambiguous_entry_mask && !relation.has_site;
+    __android_log_print(
+        proven ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "DartPlantModule",
+        "DARTPLANT_HOST {event=ordinary_plan, state=%s, requested=%u, proven=%u, targets=%u, owner=%u}",
+        proven ? "pass" : "fail", entry.requested_entry_mask, entry.proven_entry_mask,
+        entry.physical_target_count, static_cast<unsigned>(owner));
+    if (proven) {
+        status = dartplant_runtime_install_hook_plan(
+            runtime, plan, &options, DARTPLANT_HOOK_REQUIRE_ALL_PROVEN, &g_ordinary_hook);
+    } else if (status == DARTPLANT_OK) {
+        status = DARTPLANT_PROFILE_MISMATCH;
+    }
+    dartplant_release_hook_plan(plan);
+    if (status == DARTPLANT_OK && !CheckOrdinaryReceipt(OrdinaryPhase::Installed))
+        status = DARTPLANT_HOOK_FAILED;
     if (status == DARTPLANT_OK) {
         DartPlantHookOptions observer{};
         observer.struct_size = sizeof(observer);
@@ -1519,6 +1585,7 @@ dartplant_module_external_ordinary_install() {
                         ready ? "pass" : "fail", status,
                         static_cast<unsigned>(info.has_verified_call_layout), info.parameter_count,
                         info.stack_words);
+    if (!ready) (void) OrdinaryProbeAndCleanup();
     return ready ? DARTPLANT_OK : (status == DARTPLANT_OK ? DARTPLANT_HOOK_FAILED : status);
 }
 
@@ -1530,7 +1597,8 @@ dartplant_module_external_ordinary_mark_shared() {
         g_ordinary_observer == nullptr) {
         return 0;
     }
-    if (g_ordinary_observer_enter.load(std::memory_order_acquire) != 1 ||
+    if (!CheckOrdinaryReceipt(OrdinaryPhase::Observed) ||
+        g_ordinary_observer_enter.load(std::memory_order_acquire) != 1 ||
         dartplant_unhook_handle(g_ordinary_observer) != DARTPLANT_OK ||
         dartplant_hook_handle_is_idle(g_ordinary_observer) == 0) {
         return 0;
@@ -1568,6 +1636,7 @@ dartplant_module_external_ordinary_mark_shared() {
 
 extern "C" __attribute__((visibility("default"))) uint64_t
 dartplant_module_external_ordinary_probe() {
+    std::lock_guard lock(g_bootstrap_mutex);
     return OrdinaryProbeAndCleanup() ? 1 : 0;
 }
 

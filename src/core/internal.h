@@ -25,6 +25,10 @@
 
 namespace dartplant {
 
+inline bool IsSuspendableEntry(uint32_t flags) {
+    return flags == DARTPLANT_HOOK_OBSERVE_ENTRY || flags == DARTPLANT_HOOK_SUSPENDABLE_ENTRY;
+}
+
 struct ExecutableRange {
     uintptr_t start = 0;
     uintptr_t end = 0;
@@ -149,7 +153,17 @@ struct HostApiBinding {
     DartPlantHostHookWithPublicationCallback hook_with_publication = nullptr;
     HostPublicationPolicy publication_policy = HostPublicationPolicy::kConservative;
     bool retains_backup = false;
+    // Part of the same immutable publication as the primary. Never populated
+    // by the public host ABI or inherited from a previous installation.
+    const HostApiBinding* suspendable = nullptr;
+    // Stale instruction fetches must not branch back to a reused entry.
+    bool resident_entry_only = false;
 };
+
+inline const HostApiBinding* SelectCallbackHost(const HostApiBinding* primary, uint32_t flags) {
+    return primary && IsSuspendableEntry(flags) && primary->suspendable ? primary->suspendable
+                                                                        : primary;
+}
 
 struct PublishedHostHook {
     HostPublicationGate gate;
@@ -195,6 +209,9 @@ struct BoundCallSite;
 struct DartPlantListenerRecord {
     // Set before release-publication of the plan admission bit.
     uintptr_t required_return_pc = 0;
+    std::atomic_uint64_t entry_hits{0};
+    std::atomic_uint64_t leave_count{0};
+    std::atomic_uint64_t exception_count{0};
     uint64_t id = 0;
     int32_t priority = 0;
     uint64_t registration_order = 0;
@@ -253,7 +270,8 @@ std::string FingerprintCode(const void* address, size_t size);
 std::string FingerprintCodeWithManagedPatches(const void* address, size_t size);
 
 void InstallHostApi(const DartPlantHostApi* api,
-                    HostPublicationPolicy policy = HostPublicationPolicy::kConservative);
+                    HostPublicationPolicy policy = HostPublicationPolicy::kConservative,
+                    const DartPlantHostApi* suspendable = nullptr);
 void ClearHostApi(const HostApiBinding* expected_binding);
 void RefreshModules();
 void ReplaceModules(std::vector<ModuleImage> modules);
@@ -302,7 +320,8 @@ void* CreateArm64CallbackStub(DartPlantHook* hook, uintptr_t target, size_t* out
 void* CreateArm64PayloadReturnStub(DartCodePayload* payload, uintptr_t target, size_t* out_size);
 void DestroyArm64CallbackStub(void* entry, size_t size);
 bool CollectReachableArm64Returns(const uint8_t* code, size_t size, uintptr_t logical_start,
-                                  std::vector<Arm64ReturnPatch>* out_returns);
+                                  std::vector<Arm64ReturnPatch>* out_returns,
+                                  std::span<const uint32_t> handler_offsets = {});
 DartPlantStatus InstallArm64ReturnInterception(DartPlantHook* hook);
 bool RestoreArm64ReturnInterception(DartPlantHook* hook);
 void RegisterArm64ExceptionBridgeConsumer(DartPlantHook* hook);
@@ -350,6 +369,8 @@ void* CreateArm64HostPublicationGateStub(HostPublicationGate* gate, uintptr_t ta
 
 struct DartPlantMethod {
     dartplant::MethodRecord record;
+    // Private copy on a single-entry plan. Never written to a shared target.
+    std::vector<uint32_t> handler_offsets;
     dartplant::ModuleImage module;
     std::shared_ptr<dartplant::DartFunctionHandle> function;
     std::shared_ptr<std::atomic_uint64_t> runtime_generation;
@@ -438,8 +459,11 @@ struct DartPlantHookHandle {
     std::shared_ptr<const dartplant::BoundCallSite> site;
     DartPlantContinuationCallback continuation = nullptr;
     void* continuation_data = nullptr;
+    DartPlantContinuationInt64Callback transform_int64 = nullptr;
     std::unordered_map<uint64_t, bool> suspended;
     std::atomic_uint32_t continuation_callbacks{0};
+    std::atomic_uint64_t continuation_events[DARTPLANT_CONTINUATION_CANCEL + 1]{};
+    std::atomic_uint64_t transformed_values{0};
     std::vector<DartPlantListener*> listeners;
     std::vector<uint32_t> entry_masks;
     std::shared_ptr<std::atomic_bool> admission;

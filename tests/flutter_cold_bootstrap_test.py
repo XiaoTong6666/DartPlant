@@ -21,6 +21,25 @@ class FlutterColdBootstrapModeTest(unittest.TestCase):
     def _decode_gradle_defines(encoded: str) -> list[str]:
         return [base64.b64decode(item).decode() for item in encoded.split(",")]
 
+    def test_embedded_selector_and_mode_are_identical_for_runner_and_analyzer(self) -> None:
+        f = flutter_cold_bootstrap
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(f, "ROOT_DIR", Path(temp)), \
+             mock.patch.object(f, "find_arm64_device", return_value="device"), \
+             mock.patch.object(f, "build_flutter_fixture") as build, mock.patch.object(f, "run") as run:
+            build.return_value.flutter_version = "3.44.1"
+            build.return_value.dart_version = "3.12.1"
+            for name in ("all", "aot_exception", "hook_plan_async"):
+                run.reset_mock()
+                f.run_flutter_scenario(flutter=None, build_mode="profile", scenario=name, build=True,
+                                       dobby_root=None, device="device", runtime_tier="native", timeout=120)
+                runner, analyzer = [call.args[0] for call in run.call_args_list]
+                for command in (runner, analyzer):
+                    self.assertEqual(command[command.index("--test") + 1], name)
+                self.assertIn("--preserve-device-state", runner)
+                self.assertIn("--finish-after-suite", runner)
+                self.assertEqual(analyzer[analyzer.index("--mode") + 1], "profile")
+                self.assertEqual(runner[runner.index("--log") + 1], analyzer[analyzer.index("--log") + 1])
+
     def test_release_and_profile_use_distinct_apk_outputs(self) -> None:
         release = flutter_cold_bootstrap.flutter_fixture_apk_path("release")
         profile = flutter_cold_bootstrap.flutter_fixture_apk_path("profile")
@@ -158,6 +177,28 @@ class FlutterColdBootstrapModeTest(unittest.TestCase):
                 {"DARTPLANT_EXTERNAL_MODULE": "1"}
             ),
         )
+
+    def test_entry_sidecars_bind_suspendable_contract_to_each_app(self) -> None:
+        f = flutter_cold_bootstrap
+        for mode in ("embedded", "external"):
+            app = Path(mode)
+            env = {"DARTPLANT_EXTERNAL_MODULE": "1"} if mode == "external" else {}
+            with self.subTest(mode=mode), mock.patch.object(f, "run") as run:
+                f._generate_entry_sidecars(
+                    gen_snapshot=app / "gen_snapshot", dill=app / "app.dill",
+                    libapp=app / "libapp.so", aot_analyzer=app / "analyzer", build_env=env,
+                )
+                suspendable = []
+                for call in run.call_args_list:
+                    command = call.args[0]
+                    self.assertEqual(call.kwargs["env"], env)
+                    for flag, file in (("--libapp", "libapp.so"), ("--dill", "app.dill"),
+                                       ("--gen-snapshot", "gen_snapshot")):
+                        self.assertEqual(command[command.index(flag) + 1], str(app / file))
+                    if "--suspendable" in command:
+                        suspendable.append(command[command.index("--function-name") + 1])
+                self.assertCountEqual(suspendable, ["hookPlanAsync", "hookPlanSyncStar", "hookPlanAsyncStar"])
+                self.assertEqual(run.call_count, len(f.P6_SIDECARS) + 3)
 
     def test_runtime_event_must_match_requested_toolchain(self) -> None:
         toolchain = flutter_cold_bootstrap.FlutterToolchain(

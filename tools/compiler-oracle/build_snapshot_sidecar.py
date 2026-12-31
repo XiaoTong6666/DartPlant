@@ -489,6 +489,48 @@ def _representation_from_text(text: str) -> str:
     return "unknown"
 
 
+def _suspendable_locator_code(log: str, machine: MachineCodeEvidence) -> bytes:
+    # A write-barrier wrapper's pre-link BL immediate is a stub offset and
+    # may appear to point inside the Function. Only normalize reported calls.
+    code = bytearray(machine.code)
+    for pc in re.findall(
+        r"^ +0x([0-9a-fA-F]+): \[Stub\] \S*WriteBarrierWrappersStub, \(pc-relative-call\)$",
+        log, re.M,
+    ):
+        offset = int(pc, 16) - machine.start_address - 4
+        if not 0 <= offset <= len(code) - 4:
+            continue
+        if offset % 4 or struct.unpack_from("<I", code, offset)[0] >> 26 != 0x25:
+            raise ValueError("write barrier relocation is not an ARM64 BL")
+        struct.pack_into("<I", code, offset, 0x94000000)
+    return bytes(code)
+
+
+def _validate_suspendable_cfg(log: str, printed_name: str, abi: AbiEvidence) -> None:
+    # The suspendable prologue copies boxed arguments from the caller's stack.
+    # Parameter() nodes in catch/resume blocks are not entry formals.
+    graphs = re.findall(
+        rf"^==== {re.escape(printed_name)} \(RegularFunction\)\n(.*?)^\*\*\* END CFG",
+        log, re.M | re.S,
+    )
+    if len(graphs) != 1:
+        raise ValueError("expected one exact suspendable Function CFG")
+    init = re.search(r"Call1ArgStub(?::\d+)?\(Init(?:AsyncStar|SyncStar|Async)\(", graphs[0])
+    if not init or not abi.must_use_stack_calling_convention or abi.max_parameters_in_registers or (
+        abi.has_optional_parameters or abi.result != "tagged" or not abi.parameters
+        or any(rep != "tagged" for rep in abi.parameters)
+    ):
+        raise ValueError("missing suspendable boxed stack ABI proof")
+    prologue = graphs[0][:init.start()]
+    zeros = set(re.findall(r"(v\d+) <- Constant\(#0\)", prologue))
+    loads = re.findall(r"LoadIndexedUnsafe\(fp\[(v\d+) \+ (\d+)\]\)([^\n]*)", prologue)
+    if (any(base not in zeros or _representation_from_text(tail) != "tagged"
+            for base, _, tail in loads)
+            or sorted(int(offset) for _, offset, _ in loads)
+            != [16 + 8 * i for i in range(len(abi.parameters))]):
+        raise ValueError("suspendable entry stack loads disagree with compiler ABI")
+
+
 def _extract_abi(
     log: str,
     function_name: str,
@@ -1019,7 +1061,7 @@ inline constexpr DartPlantSnapshotFunctionInfo {functions_symbol}[] = {{{{
     .physical_entry_alias_count = {record['physical_entry_alias_count']},
     .function_kind = {function_kind}u,
     .closure_call_entry_only = {1 if closure_call_entry_only else 0},
-    .reserved_function_flags = {{0, 0, 0}},
+    .reserved_function_flags = {{{1 if record.get('suspendable') else 0}, 0, 0}},
     .code_payload_va = 0x{code_payload_va:x}ULL,
     .code_instructions_length = {code_instructions_length}ULL,
 }}}};
@@ -1179,6 +1221,7 @@ def main() -> int:
     parser.add_argument("--library-uri", required=True)
     parser.add_argument("--class-name", required=True)
     parser.add_argument("--function-name", required=True)
+    parser.add_argument("--suspendable", action="store_true", help="verify live suspendable entry ABI only")
     parser.add_argument(
         "--artifact-function-name",
         help="exact heap-profile Function name when it differs from the source member name",
@@ -1267,7 +1310,9 @@ def main() -> int:
         # Kernel-member metadata record, so their exact selected CFG is accepted
         # only through _derive_closure_abi_from_cfg(), which enforces the
         # separately source-verified boxed/forced-stack closure contract.
-        if not closure_call_entry_only:
+        if args.suspendable:
+            _validate_suspendable_cfg(log, machine.printed_name, abi)
+        elif not closure_call_entry_only:
             cfg_abi = _extract_abi(log, args.function_name)
             _validate_cfg_cross_check(abi, cfg_abi)
     required_direct_call_target_va: int | None = None
@@ -1284,7 +1329,9 @@ def main() -> int:
             raise ValueError("related ordinary Function normal entry is outside its Code payload")
         required_direct_call_target_va = ordinary_payload_va + ordinary_normal_offset
     payload_va, actual_payload, location_mode = _find_unique_executable_code(
-        libapp, identity, machine.code, required_direct_call_target_va
+        libapp, identity,
+        _suspendable_locator_code(log, machine) if args.suspendable else machine.code,
+        required_direct_call_target_va
     )
     entry_va = payload_va + selected_offset
     actual_code = actual_payload[selected_offset:]
@@ -1300,6 +1347,7 @@ def main() -> int:
         "class_name": args.class_name,
         "function_name": artifact_function_name,
         "source_function_name": args.function_name,
+        "suspendable": args.suspendable,
         "entry_kind": args.entry_kind,
         "entry_va": entry_va,
         "code_size": len(actual_code),

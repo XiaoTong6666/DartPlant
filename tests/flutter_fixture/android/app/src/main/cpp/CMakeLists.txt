@@ -46,6 +46,9 @@ add_library(
     fixture_host.cpp
     loader_lifecycle.cpp
     hook_plan_probe.cpp
+    member_probe.cpp
+    semantic_probe.cpp
+    semantic_consumer.cpp
     simple_facade_consumer.cpp
     p6_abi_probe.cpp
     dart_api_adapter.h
@@ -53,7 +56,11 @@ add_library(
 
 target_compile_features(dartplant_fixture_bridge PRIVATE cxx_std_20)
 get_target_property(dartplant_dobby_source dobby SOURCE_DIR)
-if(dartplant_dobby_source STREQUAL "${DARTPLANT_ROOT}/third_party/dobby")
+# Gradle resolves the Dobby root before passing it to CMake. Compare the
+# actual directories when the fixture workspace links the vendored tree.
+file(REAL_PATH "${dartplant_dobby_source}" dartplant_dobby_source)
+file(REAL_PATH "${DARTPLANT_ROOT}/third_party/dobby" dartplant_bundled_dobby)
+if(dartplant_dobby_source STREQUAL dartplant_bundled_dobby)
     target_compile_definitions(dartplant_fixture_bridge PRIVATE DARTPLANT_BUNDLED_DOBBY=1)
 endif()
 target_compile_options(

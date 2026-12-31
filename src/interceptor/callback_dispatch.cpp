@@ -829,6 +829,7 @@ void FinishFrame(DispatchFrame* frame, uint64_t result0, uint64_t result1,
         for (auto it = frame->invocation.entered_listeners.rbegin();
              it != frame->invocation.entered_listeners.rend(); ++it) {
             SelectListenerIdentity(&frame->invocation, *it);
+            (*it)->leave_count.fetch_add(1, std::memory_order_relaxed);
             InvokeCallback((*it)->options.on_leave, &frame->invocation, (*it)->options.user_data);
         }
     }
@@ -1005,19 +1006,25 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
                                   frame.invocation.vm_adapter != nullptr &&
                                   !late_shared_fail_closed;
 
-    if (real_dart && hook->options.flags == DARTPLANT_HOOK_OBSERVE_ENTRY) {
+    if (real_dart && dartplant::IsSuspendableEntry(hook->options.flags)) {
         // No frame can follow a Dart suspend stub. Complete the observation
         // here, with the original caller LR and the host-retained backup.
         result.context = context;
         result.original = hook->backup.load(std::memory_order_acquire);
         if (gated_real_dart) dartplant::ReleasePublishedHostHookEntrant(hook);
-        frame.invocation.phase = DARTPLANT_INVOCATION_OBSERVE_ENTRY;
+        const bool writable = hook->options.flags == DARTPLANT_HOOK_SUSPENDABLE_ENTRY;
+        frame.invocation.phase =
+            writable ? DARTPLANT_INVOCATION_SUSPENDABLE_ENTER : DARTPLANT_INVOCATION_OBSERVE_ENTRY;
         for (const auto& listener : frame.invocation.entered_listeners) {
             SelectListenerIdentity(&frame.invocation, listener);
             if (frame.invocation.identity_ambiguous) break;
+            listener->entry_hits.fetch_add(1, std::memory_order_relaxed);
             InvokeCallback(listener->options.on_enter, &frame.invocation,
                            listener->options.user_data);
         }
+        // Stack slots were updated in place. Copy verified register arguments
+        // back before releasing the TLS frame to the next invocation.
+        if (writable) *context = frame.context;
         ReleaseSnapshot(&frame.invocation);
         --stack->depth;
         return result;
@@ -1100,6 +1107,7 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
     for (const auto& listener : frame.invocation.entered_listeners) {
         SelectListenerIdentity(&frame.invocation, listener);
         if (frame.invocation.identity_ambiguous && !hook->shared_code_opt_in) break;
+        listener->entry_hits.fetch_add(1, std::memory_order_relaxed);
         ++entered_count;
         InvokeCallback(listener->options.on_enter, &frame.invocation, listener->options.user_data);
         if (frame.invocation.skip_original) break;
@@ -1201,6 +1209,7 @@ extern "C" void dartplant_arm64_dispatch_exception_unwind(uintptr_t target_spreg
         frame.invocation.phase = DARTPLANT_INVOCATION_EXCEPTION;
         for (auto it = frame.invocation.entered_listeners.rbegin();
              it != frame.invocation.entered_listeners.rend(); ++it) {
+            (*it)->exception_count.fetch_add(1, std::memory_order_relaxed);
             DartPlantExceptionCallback callback =
                 (*it)->on_exception.load(std::memory_order_acquire);
             if (callback != nullptr && (*it)->active.load(std::memory_order_acquire)) {

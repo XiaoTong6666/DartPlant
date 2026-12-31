@@ -23,6 +23,12 @@ typedef DartPlantNativeUnhook DartPlantHostUnhook;
 // built-in adapter treats the audited synchronous v2 implementations as an
 // internal local-gate host: the framework ABI stays unchanged while DartPlant
 // owns real-Dart callback publication ordering itself.
+// Native API v2 does not promise a callable backup after unhook. Modules built
+// with the bundled transactional Dobby adapter route OBSERVE_ENTRY and
+// SUSPENDABLE_ENTRY to that resident backend. Keep the target image mapped
+// and quiesce callers during installation and removal. Older kernels may
+// provide cache synchronization only. Without a retaining backend these
+// options fail with DARTPLANT_UNSUPPORTED_ABI.
 typedef struct DartPlantNativeApiEntries {
     uint32_t version;
     DartPlantNativeHook hook_func;

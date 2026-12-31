@@ -33,6 +33,11 @@ const DartPlantHostApi kLegacyHostApi = {
 }  // namespace
 
 DartPlantStatus InstallLocalGateHost() {
+#if defined(DARTPLANT_BUNDLED_DOBBY) && defined(__aarch64__)
+    // A Dart entry can occupy the final instruction of an executable page.
+    // Keep the fixture's legacy gate on a single ARM64 branch there too.
+    dobby_require_near_branch_trampoline(true);
+#endif
     dartplant::InstallHostApi(&kLegacyHostApi, dartplant::HostPublicationPolicy::kLocalGate);
     const auto* binding = dartplant::State().host.binding.load(std::memory_order_acquire);
     if (binding == nullptr || binding->hook != kLegacyHostApi.hook ||

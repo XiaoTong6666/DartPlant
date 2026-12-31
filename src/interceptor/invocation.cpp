@@ -882,8 +882,9 @@ DartPlantStatus dartplant_invocation_set_fp_register(DartPlantInvocation* invoca
         return DARTPLANT_INVALID_ARGUMENT;
     }
     if (invocation->phase == DARTPLANT_INVOCATION_EXCEPTION ||
-        invocation->phase == DARTPLANT_INVOCATION_OBSERVE_ENTRY) {
-        dartplant::SetLastError("raw registers cannot be changed during read-only callbacks");
+        invocation->phase == DARTPLANT_INVOCATION_OBSERVE_ENTRY ||
+        invocation->phase == DARTPLANT_INVOCATION_SUSPENDABLE_ENTER) {
+        dartplant::SetLastError("raw registers cannot be changed in this phase");
         return DARTPLANT_INVALID_INVOCATION_PHASE;
     }
     std::memcpy(invocation->context->v[register_index], &value, sizeof(value));
@@ -897,8 +898,9 @@ DartPlantStatus dartplant_invocation_set_gp_register(DartPlantInvocation* invoca
         return DARTPLANT_INVALID_ARGUMENT;
     }
     if (invocation->phase == DARTPLANT_INVOCATION_EXCEPTION ||
-        invocation->phase == DARTPLANT_INVOCATION_OBSERVE_ENTRY) {
-        dartplant::SetLastError("raw registers cannot be changed during read-only callbacks");
+        invocation->phase == DARTPLANT_INVOCATION_OBSERVE_ENTRY ||
+        invocation->phase == DARTPLANT_INVOCATION_SUSPENDABLE_ENTER) {
+        dartplant::SetLastError("raw registers cannot be changed in this phase");
         return DARTPLANT_INVALID_INVOCATION_PHASE;
     }
     invocation->context->x[register_index] = value;
@@ -1220,7 +1222,16 @@ DartPlantStatus dartplant_invocation_set_argument(DartPlantInvocation* invocatio
         dartplant::SetLastError("argument encoding is not enabled by the profile");
         return DARTPLANT_UNSUPPORTED_ABI;
     }
-    if (invocation->phase != DARTPLANT_INVOCATION_ENTER) {
+    if (invocation->phase == DARTPLANT_INVOCATION_SUSPENDABLE_ENTER) {
+        if (!HasVerifiedCallLayout(invocation) ||
+            (value->kind != DARTPLANT_VALUE_SMI && value->kind != DARTPLANT_VALUE_BOOL &&
+             value->kind != DARTPLANT_VALUE_INT64 && value->kind != DARTPLANT_VALUE_DOUBLE))
+            return DARTPLANT_UNSUPPORTED_ABI;
+        DartPlantValue current{};
+        const auto status = dartplant_invocation_get_argument(invocation, index, &current);
+        if (status != DARTPLANT_OK) return status;
+        if (current.kind != value->kind) return DARTPLANT_PROFILE_MISMATCH;
+    } else if (invocation->phase != DARTPLANT_INVOCATION_ENTER) {
         dartplant::SetLastError("arguments can only be changed during enter");
         return DARTPLANT_INVALID_INVOCATION_PHASE;
     }

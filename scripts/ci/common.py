@@ -213,9 +213,44 @@ METHOD_SCENARIOS = {
                            "uri_decodes_query_and_path"),
 }
 
+# These selectors exercise real HookPlan subscriptions in the embedded fixture.
+# Keep their contracts separate from the pure Dart method_* oracles.
+@dataclass(frozen=True)
+class AotExpectation:
+    target: str
+    mode: str = "live"
+    observed: int = 2
+    exceptions: int = 0
+    controls: tuple[str, ...] = ()
+
+
+# The order mirrors _Target in semantic_probe.dart and its native target_id.
+AOT_SCENARIOS = {
+    "aot_full": AotExpectation("Global.verifiedAbiInt64", "full", controls=("conflict_rejected",)),
+    "aot_live": AotExpectation("StaticSubject.evaluate", controls=("abi_write_rejected", "artifact_miss")),
+    "aot_artifact": AotExpectation("Global.verifiedAbiInt64", "artifact", controls=("stale_build_rejected",)),
+    "aot_consumer": AotExpectation("Global.verifiedAbiInt64", "consumer"),
+    "aot_constructor": AotExpectation("MethodMembers.MethodMembers.named"),
+    "aot_factory": AotExpectation("MethodMembers.MethodMembers.checked", observed=3, exceptions=1),
+    "aot_getter": AotExpectation("MethodMembers.get:value"),
+    "aot_setter": AotExpectation("MethodMembers.set:value"),
+    "aot_operator": AotExpectation("MethodMembers.+"),
+    "aot_callable": AotExpectation("MethodMembers.call"),
+    "aot_generic": AotExpectation("MethodGeneric.pair", observed=3),
+    "aot_closure": AotExpectation("MethodSubject.evaluate", observed=3),
+    "aot_returns": AotExpectation("Global.semanticCalculate", observed=4),
+    "aot_exception": AotExpectation("Global.semanticThrow", "handlers", observed=3, exceptions=1, controls=("handlers_bound",)),
+    "aot_recursive": AotExpectation("Global.semanticRecursive", observed=7, exceptions=4),
+    "aot_nullable": AotExpectation("Global.semanticNullable"),
+    "aot_record": AotExpectation("Global.semanticRecord"),
+    "aot_late": AotExpectation("SemanticLate.initialize", exceptions=1),
+}
+HOOK_PLAN_SCENARIOS = ("hook_plan", "hook_plan_async", *AOT_SCENARIOS)
+
+
 RUNTIME_SCENARIOS = (
     "normal",
-    "hook_plan",
+    *HOOK_PLAN_SCENARIOS,
     "arguments_descriptor",
     "closure",
     "generic_closure",

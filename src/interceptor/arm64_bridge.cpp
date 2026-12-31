@@ -829,7 +829,8 @@ void* CreateArm64PayloadReturnStub(DartCodePayload* payload, uintptr_t target, s
 }
 
 bool CollectReachableArm64Returns(const uint8_t* code, size_t size, uintptr_t logical_start,
-                                  std::vector<Arm64ReturnPatch>* out_returns) {
+                                  std::vector<Arm64ReturnPatch>* out_returns,
+                                  std::span<const uint32_t> handler_offsets) {
     if (code == nullptr || out_returns == nullptr || size < sizeof(uint32_t) ||
         (logical_start & 3U) != 0 || (size & 3U) != 0 || logical_start > UINTPTR_MAX - size) {
         return false;
@@ -839,6 +840,13 @@ bool CollectReachableArm64Returns(const uint8_t* code, size_t size, uintptr_t lo
         const size_t instruction_count = size / sizeof(uint32_t);
         std::vector<uint8_t> visited(instruction_count, 0);
         std::vector<size_t> pending{0};
+        // A catch block may be entered only by the VM unwinder. Follow the
+        // same bounded graph from each compiler-proven entry, sharing visited
+        // bits with normal control flow. Unreachable sibling RETs stay out.
+        for (const uint32_t offset : handler_offsets) {
+            if (offset == 0 || offset >= size || offset % sizeof(uint32_t)) return false;
+            pending.push_back(offset / sizeof(uint32_t));
+        }
         const uintptr_t logical_end = logical_start + size;
 
         const auto enqueue = [&](uintptr_t target, std::vector<size_t>* worklist) -> bool {
@@ -927,10 +935,12 @@ DartPlantStatus InstallArm64ReturnInterception(DartPlantHook* hook) {
         }
     }
 
+    std::span<const uint32_t> handler_offsets;
+    if (hook->method_storage) handler_offsets = hook->method_storage->handler_offsets;
     std::vector<Arm64ReturnPatch> candidates;
     const size_t pristine_offset = static_cast<size_t>(start - payload->start);
     if (!CollectReachableArm64Returns(payload->pristine_bytes.data() + pristine_offset, end - start,
-                                      start, &candidates)) {
+                                      start, &candidates, handler_offsets)) {
         SetLastError(
             "Dart callback entry has no complete reachable ARM64 RET graph; indirect/tail exits fail closed");
         if (payload->return_interception_consumers == 0 && payload->return_patches.empty()) {

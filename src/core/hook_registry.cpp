@@ -98,7 +98,7 @@ bool IsSupportedLocation(const DartPlantAbiLocation& location) {
 
 bool ValidCallbackOptions(const DartPlantHookOptions& options) {
     if (options.struct_size < sizeof(DartPlantHookOptions)) return false;
-    if (options.flags == DARTPLANT_HOOK_OBSERVE_ENTRY)
+    if (IsSuspendableEntry(options.flags))
         return options.on_enter && !options.on_leave && !options.vm_adapter;
     constexpr uint32_t kSupportedFlags = DARTPLANT_HOOK_ALLOW_SHARED_CODE;
     return (options.flags & ~kSupportedFlags) == 0 &&
@@ -718,12 +718,12 @@ static DartPlantStatus PrepareCallbackBinding(
     const DartPlantMethod* method, const DartPlantRuntimeProfile& profile,
     const DartPlantHookOptions& options, uintptr_t target,
     std::shared_ptr<const abi::DartCallLayout>& call_layout, VmMethodBinding& binding) {
-    // Normal callbacks pin through RET or exception unwind. A suspend stub
-    // can bypass both, so it needs explicit read-only entry observation.
-    const bool observe = options.flags == DARTPLANT_HOOK_OBSERVE_ENTRY;
-    if (observe != method->function->is_suspendable ||
-        (observe && method->function->source != DartFunctionSource::kLiveVm)) {
-        SetLastError("entry observation requires a live suspendable Function and vice versa");
+    // SuspendStub can drop the Dart frame without passing a payload RET.
+    const bool entry_only = IsSuspendableEntry(options.flags);
+    if (entry_only != method->function->is_suspendable ||
+        (entry_only && method->function->source != DartFunctionSource::kLiveVm) ||
+        (options.flags == DARTPLANT_HOOK_SUSPENDABLE_ENTRY && !call_layout)) {
+        SetLastError("suspendable hooks require a live entry and verified ABI for argument writes");
         return DARTPLANT_UNSUPPORTED_ABI;
     }
     // A verified per-Function DartCallLayout supersedes the legacy/manual
@@ -812,25 +812,42 @@ RuntimeState& State() {
     return state;
 }
 
-void InstallHostApi(const DartPlantHostApi* api, HostPublicationPolicy policy) {
-    if (api == nullptr || api->struct_size < DARTPLANT_HOST_API_LEGACY_SIZE ||
-        api->version < DARTPLANT_HOST_API_VERSION || api->hook == nullptr ||
-        api->unhook == nullptr) {
+namespace {
+bool ValidHostApi(const DartPlantHostApi* api) {
+    return api && api->struct_size >= DARTPLANT_HOST_API_LEGACY_SIZE &&
+           api->version >= DARTPLANT_HOST_API_VERSION && api->hook && api->unhook;
+}
+
+HostApiBinding CopyHostBinding(const DartPlantHostApi& api, HostPublicationPolicy policy) {
+    const auto publish = HostPublicationHook(api);
+    if (policy == HostPublicationPolicy::kConservative && publish)
+        policy = HostPublicationPolicy::kStrict;
+    return {.user_data = api.user_data,
+            .hook = api.hook,
+            .unhook = api.unhook,
+            .hook_with_publication = publish,
+            .publication_policy = policy,
+            .retains_backup = HostRetainsBackup(api)};
+}
+}  // namespace
+
+void InstallHostApi(const DartPlantHostApi* api, HostPublicationPolicy policy,
+                    const DartPlantHostApi* suspendable) {
+    if (!ValidHostApi(api)) {
         State().host.binding.store(nullptr, std::memory_order_release);
         SetLastError("host API version or function pointers are invalid");
         return;
     }
-    auto* binding = new HostApiBinding();
-    binding->user_data = api->user_data;
-    binding->hook = api->hook;
-    binding->unhook = api->unhook;
-    binding->hook_with_publication = HostPublicationHook(*api);
-    binding->retains_backup = HostRetainsBackup(*api);
-    if (policy == HostPublicationPolicy::kConservative &&
-        binding->hook_with_publication != nullptr) {
-        policy = HostPublicationPolicy::kStrict;
+    auto* binding = new HostApiBinding(CopyHostBinding(*api, policy));
+    // A local publication gate alone cannot extend a trampoline's lifetime.
+    // Attach only a strict, retaining backend expressly supplied by this adapter.
+    if (!binding->retains_backup && ValidHostApi(suspendable) &&
+        HostPublicationHook(*suspendable) && HostRetainsBackup(*suspendable)) {
+        auto* entry =
+            new HostApiBinding(CopyHostBinding(*suspendable, HostPublicationPolicy::kStrict));
+        entry->resident_entry_only = true;
+        binding->suspendable = entry;
     }
-    binding->publication_policy = policy;
     // Bindings are intentionally leaked while any hook may still own the
     // callback ABI. Replacing the default must not invalidate a stale
     // host/unhook function pointer used by an existing hook.
@@ -1300,7 +1317,8 @@ DartPlantStatus InstallCallbackHook(
     if (prepared != DARTPLANT_OK) return prepared;
 
     std::lock_guard lock(State().mutex);
-    const auto* host_binding = State().host.binding.load(std::memory_order_acquire);
+    const auto* primary = State().host.binding.load(std::memory_order_acquire);
+    const auto* host_binding = SelectCallbackHost(primary, options.flags);
     if (plan_binding && host_binding != plan_binding) {
         SetLastError("hook plan host binding changed before installation");
         return DARTPLANT_PROFILE_MISMATCH;
@@ -1315,8 +1333,8 @@ DartPlantStatus InstallCallbackHook(
         return DARTPLANT_VM_ADAPTER_BUSY;
     }
     const bool real_dart = method->function->source != DartFunctionSource::kSynthetic;
-    if (options.flags == DARTPLANT_HOOK_OBSERVE_ENTRY && !host_binding->retains_backup) {
-        SetLastError("entry observation requires a retained original trampoline");
+    if (IsSuspendableEntry(options.flags) && !host_binding->retains_backup) {
+        SetLastError("suspendable entry requires a retained original trampoline");
         return DARTPLANT_UNSUPPORTED_ABI;
     }
     if (real_dart && !HostBindingSupportsPublishedHooks(host_binding)) {
@@ -1421,7 +1439,7 @@ DartPlantStatus InstallCallbackHook(
         return DARTPLANT_HOOK_FAILED;
     }
 
-    if (real_dart && options.flags != DARTPLANT_HOOK_OBSERVE_ENTRY) {
+    if (real_dart && !IsSuspendableEntry(options.flags)) {
         const DartPlantStatus return_status = InstallArm64ReturnInterception(hook.get());
         if (return_status != DARTPLANT_OK) {
             DestroyArm64CallbackStub(hook->replacement_entry, hook->replacement_entry_size);
@@ -1615,10 +1633,12 @@ DartPlantStatus AddCallbackListener(DartPlantHook* hook, const DartPlantMethod* 
         SetLastError("listener arguments are invalid");
         return DARTPLANT_INVALID_ARGUMENT;
     }
-    const bool observe = options.flags == DARTPLANT_HOOK_OBSERVE_ENTRY;
-    if (observe != (hook->options.flags == DARTPLANT_HOOK_OBSERVE_ENTRY) ||
-        observe != (requested_method->function && requested_method->function->is_suspendable) ||
-        (observe && requested_method->function->source != DartFunctionSource::kLiveVm)) {
+    const bool entry_only = IsSuspendableEntry(options.flags);
+    if (entry_only != IsSuspendableEntry(hook->options.flags) ||
+        entry_only != (requested_method->function && requested_method->function->is_suspendable) ||
+        (entry_only && (requested_method->function->source != DartFunctionSource::kLiveVm ||
+                        options.flags != hook->options.flags)) ||
+        (options.flags == DARTPLANT_HOOK_SUSPENDABLE_ENTRY && !call_layout)) {
         SetLastError("listener and physical entry have incompatible return contracts");
         return DARTPLANT_UNSUPPORTED_ABI;
     }

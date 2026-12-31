@@ -238,6 +238,54 @@ extern "C" DartPlantStatus dartplant_hook_plan_get_coverage(
 
 extern "C" void dartplant_release_hook_plan(DartPlantHookPlan* plan) { delete plan; }
 
+extern "C" DartPlantStatus dartplant_runtime_bind_hook_plan_exception_handlers(
+    DartPlantRuntime* runtime, DartPlantHookPlan* plan,
+    const DartPlantExceptionHandlerEvidence* proof) {
+    if (!runtime || !plan || !proof || proof->struct_size < sizeof(*proof) || !proof->build_id ||
+        !*proof->build_id || !proof->snapshot_hash || !*proof->snapshot_hash ||
+        !proof->library_uri || !proof->class_name || !proof->function_name || !proof->fingerprint ||
+        !proof->entry_va || !proof->offsets || !proof->offset_count ||
+        proof->offset_count > proof->code_size / sizeof(uint32_t))
+        return DARTPLANT_INVALID_ARGUMENT;
+    auto operation = dartplant::AcquireRuntimeOperation(runtime);
+    if (!operation) return DARTPLANT_RUNTIME_NOT_READY;
+    std::lock_guard lock(runtime->mutex);
+    auto& entry = plan->entries[DARTPLANT_ENTRY_DEFAULT];
+    if (plan->site || plan->coverage.requested_entry_mask != 1 ||
+        plan->coverage.proven_entry_mask != 1 || !entry || !entry->handler_offsets.empty() ||
+        entry->function->is_suspendable)
+        return DARTPLANT_UNSUPPORTED_ABI;
+    if (!ValidMethod(runtime, entry.get())) return DARTPLANT_RUNTIME_NOT_READY;
+    if (entry->function->code_target->IsShared()) return DARTPLANT_SHARED_CODE_ENTRY;
+    const auto& owner = entry->function->owner;
+    const auto* image = dartplant::RuntimeIsolateGroup(runtime).image_set.FindById(owner.image_id);
+    if (!image || !image->IsActive() || image->OwnerIdentity() != owner)
+        return DARTPLANT_RUNTIME_NOT_READY;
+    if (image->snapshot.module_build_id != proof->build_id ||
+        image->snapshot.snapshot_hash != proof->snapshot_hash)
+        return DARTPLANT_BUILD_ID_MISMATCH;
+    const auto start = dartplant::MethodTarget(entry.get());
+    if (entry->record.library_uri != proof->library_uri ||
+        entry->record.class_name != proof->class_name ||
+        entry->record.function_name != proof->function_name ||
+        image->RuntimeAddressToElfVa(start) != proof->entry_va ||
+        dartplant::MethodCodeSize(entry.get()) != proof->code_size ||
+        !image->ContainsRuntimeRange(start, proof->code_size))
+        return DARTPLANT_PROFILE_MISMATCH;
+    if (dartplant::FingerprintCodeWithManagedPatches(reinterpret_cast<const void*>(start),
+                                                     proof->code_size) != proof->fingerprint)
+        return DARTPLANT_FINGERPRINT_MISMATCH;
+    const std::span offsets(proof->offsets, proof->offset_count);
+    for (const auto offset : offsets)
+        if (offset == 0 || offset >= proof->code_size || (offset & 3u))
+            return DARTPLANT_INVALID_ARGUMENT;
+    auto bound = std::make_shared<DartPlantMethod>(*entry);
+    bound->handler_offsets.assign(offsets.begin(), offsets.end());
+    bound->record.fingerprint = proof->fingerprint;
+    entry = std::move(bound);
+    return DARTPLANT_OK;
+}
+
 extern "C" DartPlantStatus dartplant_runtime_install_hook_plan(DartPlantRuntime* runtime,
                                                                const DartPlantHookPlan* plan,
                                                                const DartPlantHookOptions* options,
@@ -246,7 +294,7 @@ extern "C" DartPlantStatus dartplant_runtime_install_hook_plan(DartPlantRuntime*
     if (out_handle != nullptr) *out_handle = nullptr;
     if (runtime == nullptr || plan == nullptr || options == nullptr || out_handle == nullptr ||
         options->struct_size < sizeof(*options) ||
-        (options->flags != 0 && options->flags != DARTPLANT_HOOK_OBSERVE_ENTRY) ||
+        (options->flags != 0 && !dartplant::IsSuspendableEntry(options->flags)) ||
         (options->on_enter == nullptr && options->on_leave == nullptr) ||
         (policy != DARTPLANT_HOOK_REQUIRE_ALL_PROVEN &&
          policy != DARTPLANT_HOOK_ALLOW_PARTIAL_COVERAGE)) {
@@ -276,7 +324,8 @@ extern "C" DartPlantStatus dartplant_runtime_install_hook_plan(DartPlantRuntime*
             }
         }
     }
-    if (plan->continuation && options->flags != DARTPLANT_HOOK_OBSERVE_ENTRY)
+    if ((plan->continuation && !dartplant::IsSuspendableEntry(options->flags)) ||
+        (plan->transform_int64 && options->flags != DARTPLANT_HOOK_SUSPENDABLE_ENTRY))
         return DARTPLANT_UNSUPPORTED_ABI;
     if (plan->site && !SiteCurrent(runtime, *plan)) return DARTPLANT_PROFILE_MISMATCH;
     std::array<std::shared_ptr<const dartplant::abi::DartCallLayout>, DARTPLANT_ENTRY_KIND_COUNT>
@@ -303,15 +352,16 @@ extern "C" DartPlantStatus dartplant_runtime_install_hook_plan(DartPlantRuntime*
     // entry. Every target must use the same current host binding, and every
     // requested entry must still belong to the plan's owner/payload. The
     // admission gate remains closed during the commit below.
-    const auto* binding = dartplant::State().host.binding.load(std::memory_order_acquire);
+    const auto* primary = dartplant::State().host.binding.load(std::memory_order_acquire);
+    const auto* binding = dartplant::SelectCallbackHost(primary, options->flags);
     if (binding == nullptr || binding->hook == nullptr || binding->unhook == nullptr) {
         dartplant::SetLastError("hook plan host API is not initialized");
         return DARTPLANT_HOST_API_UNAVAILABLE;
     }
-    if (options->flags == DARTPLANT_HOOK_OBSERVE_ENTRY &&
+    if (dartplant::IsSuspendableEntry(options->flags) &&
         (!binding->retains_backup || plan->coverage.physical_target_count != 1)) {
         dartplant::SetLastError(
-            "entry observation requires one physical target and a retained backup");
+            "suspendable entry requires one physical target and a retained backup");
         return DARTPLANT_UNSUPPORTED_ABI;
     }
     bool real_dart = false;
@@ -354,6 +404,14 @@ extern "C" DartPlantStatus dartplant_runtime_install_hook_plan(DartPlantRuntime*
         bool existing = false;
         const auto target_status = dartplant::CheckPlanTarget(target, binding, &existing);
         if (target_status != DARTPLANT_OK) return target_status;
+        const auto& method = plan->entries[first];
+        if (!method->handler_offsets.empty()) {
+            if (existing) return DARTPLANT_ALREADY_HOOKED;
+            if (dartplant::FingerprintCodeWithManagedPatches(
+                    reinterpret_cast<const void*>(target),
+                    dartplant::MethodCodeSize(method.get())) != method->record.fingerprint)
+                return DARTPLANT_FINGERPRINT_MISMATCH;
+        }
         if (!layout && options->vm_adapter &&
             plan->entries[first]->function->source != dartplant::DartFunctionSource::kSynthetic) {
             dartplant::SetLastError("aliased VM callback entries require a common verified layout");
@@ -361,7 +419,7 @@ extern "C" DartPlantStatus dartplant_runtime_install_hook_plan(DartPlantRuntime*
         }
         prepared.push_back({first, mask, existing, std::move(layout)});
     }
-    if (dartplant::State().host.binding.load(std::memory_order_acquire) != binding) {
+    if (dartplant::State().host.binding.load(std::memory_order_acquire) != primary) {
         dartplant::SetLastError("hook plan host binding changed during preparation");
         return DARTPLANT_PROFILE_MISMATCH;
     }
@@ -373,6 +431,7 @@ extern "C" DartPlantStatus dartplant_runtime_install_hook_plan(DartPlantRuntime*
     auto handle = std::make_unique<DartPlantHookHandle>();
     handle->coverage = plan->coverage;
     handle->site = plan->site;
+    handle->transform_int64 = plan->transform_int64;
     handle->continuation = plan->continuation;
     handle->continuation_data = plan->continuation_data;
     handle->admission = std::make_shared<std::atomic_bool>(false);
@@ -403,7 +462,7 @@ extern "C" DartPlantStatus dartplant_runtime_install_hook_plan(DartPlantRuntime*
         }
         if (status != DARTPLANT_OK) break;
         if (listener->hook->host_binding != binding ||
-            dartplant::State().host.binding.load(std::memory_order_acquire) != binding) {
+            dartplant::State().host.binding.load(std::memory_order_acquire) != primary) {
             dartplant::SetLastError("hook plan host binding changed during installation");
             status = DARTPLANT_PROFILE_MISMATCH;
             break;
@@ -423,7 +482,7 @@ extern "C" DartPlantStatus dartplant_runtime_install_hook_plan(DartPlantRuntime*
     if (status == DARTPLANT_OK && plan->site && !SiteCurrent(runtime, *plan))
         status = DARTPLANT_PROFILE_MISMATCH;
     if (status == DARTPLANT_OK &&
-        dartplant::State().host.binding.load(std::memory_order_acquire) != binding) {
+        dartplant::State().host.binding.load(std::memory_order_acquire) != primary) {
         dartplant::SetLastError("hook plan host binding changed before arm");
         status = DARTPLANT_PROFILE_MISMATCH;
     }
@@ -500,59 +559,253 @@ extern "C" DartPlantStatus dartplant_hook_handle_get_coverage(
     return DARTPLANT_OK;
 }
 
+extern "C" DartPlantStatus dartplant_hook_handle_get_semantic_coverage(
+    const DartPlantHookHandle* handle, DartPlantSemanticCoverageReceipt* out) {
+    if (!out || out->struct_size < sizeof(*out)) return DARTPLANT_INVALID_ARGUMENT;
+    DartPlantHookCoverageReceipt entries{};
+    entries.struct_size = sizeof(entries);
+    const auto status = dartplant_hook_handle_get_coverage(handle, &entries);
+    if (status != DARTPLANT_OK) return status;
+
+    DartPlantSemanticCoverageReceipt receipt{};
+    receipt.struct_size = sizeof(receipt);
+    receipt.installed_entry_mask = entries.installed_entry_mask;
+    receipt.eliminated_boundary_coverage = DARTPLANT_COVERAGE_UNSUPPORTED;
+    for (unsigned kind = 0; kind < DARTPLANT_ENTRY_KIND_COUNT; ++kind) {
+        receipt.entry_evidence[kind] = entries.entries[kind] == DARTPLANT_COVERAGE_HOOKED
+                                           ? DARTPLANT_COVERAGE_PROVEN
+                                           : entries.entries[kind];
+    }
+    // Existing targets are staged first, so listener order can differ from
+    // the physical target indices assigned at plan construction.
+    for (size_t i = 0; i < handle->listeners.size(); ++i) {
+        const auto& listener = *handle->listeners[i]->record;
+        const auto kind = listener.requested_method->record.entry_kind;
+        const auto index = entries.target_indices[kind];
+        if (index >= DARTPLANT_ENTRY_KIND_COUNT) return DARTPLANT_PROFILE_MISMATCH;
+        if ((entries.installed_entry_mask & (1u << kind)) && listener.call_layout)
+            receipt.typed_layout_target_mask |= 1u << index;
+        receipt.target_hits[index] = listener.entry_hits.load(std::memory_order_relaxed);
+        receipt.leave_count += listener.leave_count.load(std::memory_order_relaxed);
+        receipt.exception_count += listener.exception_count.load(std::memory_order_relaxed);
+    }
+    for (unsigned i = 0; i <= DARTPLANT_CONTINUATION_CANCEL; ++i)
+        receipt.continuation_events[i] =
+            handle->continuation_events[i].load(std::memory_order_relaxed);
+    receipt.transformed_values = handle->transformed_values.load(std::memory_order_relaxed);
+    if (handle->site) {
+        receipt.has_site = 1;
+        receipt.site_kind = handle->site->kind;
+        receipt.site_evidence =
+            entries.proven_entry_mask ? DARTPLANT_COVERAGE_PROVEN : DARTPLANT_COVERAGE_AMBIGUOUS;
+        receipt.site_installed = entries.installed_entry_mask != 0;
+        // A site plan has exactly one target. Dispatch filters the saved LR
+        // before admitting this listener, including on a shared trampoline.
+        receipt.site_hits = receipt.target_hits[0];
+        if (receipt.site_kind == DARTPLANT_SITE_INLINE_LEAF)
+            receipt.inline_attribution = entries.inline_coverage;
+    }
+    *out = receipt;
+    return DARTPLANT_OK;
+}
+
+namespace {
+
+DartPlantStatus RejectRelation(DartPlantCallRelationDiagnostics& result,
+                               DartPlantResolveStage stage, DartPlantResolveRejectReason reason,
+                               DartPlantStatus status) {
+    result.stage = stage;
+    result.reject_reason = reason;
+    return result.status = status;
+}
+
+bool ValidSiteDescriptor(const DartPlantCallSite& site) {
+    return site.struct_size >= sizeof(site) && site.build_id && *site.build_id &&
+           site.snapshot_hash && *site.snapshot_hash && site.caller && *site.caller &&
+           site.fingerprint && site.caller_size >= 4 && site.offset <= site.caller_size - 4 &&
+           (site.offset | site.caller_va | site.caller_size) % 4 == 0 &&
+           static_cast<unsigned>(site.kind) <= DARTPLANT_SITE_DYNAMIC;
+}
+
+// Both construction and read-only preflight check the same caller descriptor
+// against the parent. Only the builder keeps the validated binding.
+DartPlantStatus CheckCallSite(DartPlantRuntime* runtime, const DartPlantHookPlan& parent,
+                              const DartPlantCallSite& site,
+                              DartPlantCallRelationDiagnostics& result,
+                              std::shared_ptr<const dartplant::BoundCallSite>* binding) {
+    const auto& fn = *parent.method->function;
+    if (fn.is_suspendable || parent.coverage.physical_target_count != 1)
+        return RejectRelation(result, DARTPLANT_RESOLVE_ENTRY_KIND,
+                              DARTPLANT_REJECT_ENTRY_KIND_UNSUPPORTED, DARTPLANT_UNSUPPORTED_ABI);
+    const auto* image =
+        dartplant::RuntimeIsolateGroup(runtime).image_set.FindById(fn.owner.image_id);
+    if (!image || !image->IsActive() || image->OwnerIdentity() != fn.owner)
+        return RejectRelation(result, DARTPLANT_RESOLVE_FUNCTION_IDENTITY,
+                              DARTPLANT_REJECT_STALE_GENERATION, DARTPLANT_RUNTIME_NOT_READY);
+    if (image->snapshot.module_build_id != site.build_id ||
+        image->snapshot.snapshot_hash != site.snapshot_hash)
+        return RejectRelation(result, DARTPLANT_RESOLVE_SNAPSHOT_IDENTITY,
+                              DARTPLANT_REJECT_SNAPSHOT_MISMATCH, DARTPLANT_BUILD_ID_MISMATCH);
+    const uint32_t entry_evidence = result.evidence_mask;
+    result.evidence_mask |= DARTPLANT_RELATION_CALLER_IMAGE;
+    const auto start = image->snapshot.ResolveInstructionVa(image->module, site.caller_va);
+    if (!start || !image->ContainsRuntimeRange(*start, site.caller_size))
+        return RejectRelation(result, DARTPLANT_RESOLVE_ARTIFACT_BINDING,
+                              DARTPLANT_REJECT_ARTIFACT_MISMATCH,
+                              DARTPLANT_ADDRESS_OUTSIDE_EXECUTABLE);
+    result.evidence_mask |= DARTPLANT_RELATION_CALLER_RANGE;
+    if (dartplant::FingerprintCodeWithManagedPatches(reinterpret_cast<const void*>(*start),
+                                                     site.caller_size) != site.fingerprint)
+        return RejectRelation(result, DARTPLANT_RESOLVE_ARTIFACT_BINDING,
+                              DARTPLANT_REJECT_ARTIFACT_MISMATCH, DARTPLANT_FINGERPRINT_MISMATCH);
+    result.evidence_mask |= DARTPLANT_RELATION_CALLER_FINGERPRINT;
+    const auto conflict = [&] {
+        return RejectRelation(result, DARTPLANT_RESOLVE_STRUCTURAL_EVIDENCE,
+                              DARTPLANT_REJECT_STRUCTURAL_CONFLICT, DARTPLANT_PROFILE_MISMATCH);
+    };
+    const uintptr_t pc = *start + site.offset;
+    uint32_t word;
+    std::memcpy(&word, reinterpret_cast<const void*>(pc), sizeof(word));
+    if (site.kind == DARTPLANT_SITE_DIRECT || site.kind == DARTPLANT_SITE_INLINE_LEAF) {
+        if ((word >> 26) != 0x25) return conflict();
+        result.evidence_mask |= DARTPLANT_RELATION_CALL_INSTRUCTION;
+        const int64_t delta = static_cast<int32_t>(word << 6) >> 4;
+        const uintptr_t target = pc + delta;
+        if (!site.target_va || image->RuntimeAddressToElfVa(target) != site.target_va)
+            return conflict();
+        for (uint32_t i = 0; i < DARTPLANT_ENTRY_KIND_COUNT; ++i)
+            if ((parent.coverage.proven_entry_mask & (1u << i)) &&
+                dartplant::MethodTarget(parent.entries[i].get()) != target)
+                return conflict();
+        result.evidence_mask |= DARTPLANT_RELATION_DIRECT_TARGET;
+        if (site.kind == DARTPLANT_SITE_INLINE_LEAF)
+            result.evidence_mask |= DARTPLANT_RELATION_INLINE_ATTRIBUTION;
+    } else {
+        if ((word & 0xfffffc1f) != 0xd63f0000) return conflict();
+        result.evidence_mask |= DARTPLANT_RELATION_CALL_INSTRUCTION;
+        if (site.target_va) return conflict();
+        result.evidence_mask |= DARTPLANT_RELATION_DISPATCH_FILTER;
+    }
+    if (binding)
+        *binding = std::make_shared<dartplant::BoundCallSite>(dartplant::BoundCallSite{
+            site.kind, fn.owner, *start, site.caller_size, site.fingerprint, pc + 4,
+            result.evidence_mask & ~entry_evidence});
+    return DARTPLANT_OK;
+}
+
+DartPlantStatus CheckPlanEntries(DartPlantRuntime* runtime, const DartPlantHookPlan& plan,
+                                 DartPlantCallRelationDiagnostics& result) {
+    const auto& fn = *plan.method->function;
+    const auto& owner = fn.owner;
+    result.runtime_generation = owner.runtime_generation;
+    result.engine_incarnation_epoch = owner.engine_incarnation_epoch;
+    result.isolate_group_incarnation_epoch = owner.isolate_group_incarnation_epoch;
+    result.image_id = owner.image_id;
+    result.image_incarnation_epoch = owner.image_incarnation_epoch;
+    result.requested_entry_mask = plan.coverage.requested_entry_mask;
+    const auto stale = [&] {
+        return RejectRelation(result, DARTPLANT_RESOLVE_FUNCTION_IDENTITY,
+                              DARTPLANT_REJECT_STALE_GENERATION, DARTPLANT_RUNTIME_NOT_READY);
+    };
+    const auto* image = dartplant::RuntimeIsolateGroup(runtime).image_set.FindById(owner.image_id);
+    if (!ValidMethod(runtime, plan.method.get()) || !image || image->OwnerIdentity() != owner ||
+        (plan.site && plan.site->owner != owner))
+        return stale();
+    result.evidence_mask |= DARTPLANT_RELATION_CURRENT_OWNER;
+    uint32_t targets = 0;
+    bool shared = fn.code_target->IsShared();
+    for (uint32_t i = 0; i < DARTPLANT_ENTRY_KIND_COUNT; ++i) {
+        const auto bit = 1u << i;
+        if (plan.coverage.entries[i] == DARTPLANT_COVERAGE_AMBIGUOUS) {
+            result.ambiguous_entry_mask |= bit;
+            shared |= plan.coverage.entry_status[i] == DARTPLANT_SHARED_CODE_ENTRY;
+        }
+        if (!(plan.coverage.proven_entry_mask & bit)) continue;
+        const auto* entry = plan.entries[i].get();
+        if (!ValidMethod(runtime, entry) || entry->function->owner != owner) return stale();
+        if (entry->function->code_target->IsShared()) {
+            result.ambiguous_entry_mask |= bit;
+            shared = true;
+            continue;
+        }
+        result.proven_entry_mask |= bit;
+        if (entry->function->source == dartplant::DartFunctionSource::kLiveVm)
+            result.evidence_mask |= DARTPLANT_RELATION_LIVE_ENTRY;
+        if (dartplant::IsArtifactRuntimeMethod(entry))
+            result.evidence_mask |= DARTPLANT_RELATION_ARTIFACT_ENTRY;
+        const auto index = plan.coverage.target_indices[i];
+        if (!(targets & (1u << index))) ++result.physical_target_count;
+        targets |= 1u << index;
+    }
+    if (shared)
+        return RejectRelation(result, DARTPLANT_RESOLVE_CODE_TARGET,
+                              DARTPLANT_REJECT_CODE_TARGET_AMBIGUOUS, DARTPLANT_SHARED_CODE_ENTRY);
+    if (result.ambiguous_entry_mask)
+        return RejectRelation(result, DARTPLANT_RESOLVE_FUNCTION_IDENTITY,
+                              DARTPLANT_REJECT_FUNCTION_AMBIGUOUS, DARTPLANT_AMBIGUOUS_METHOD);
+    if (!result.proven_entry_mask)
+        return RejectRelation(result, DARTPLANT_RESOLVE_ENTRY_KIND,
+                              DARTPLANT_REJECT_STRUCTURAL_INCOMPLETE, DARTPLANT_METHOD_NOT_FOUND);
+    return DARTPLANT_OK;
+}
+
+}  // namespace
+
+extern "C" DartPlantStatus dartplant_runtime_diagnose_call_relation(
+    DartPlantRuntime* runtime, const DartPlantHookPlan* plan, const DartPlantCallSite* site,
+    DartPlantCallRelationDiagnostics* out) {
+    if (!out || out->struct_size < sizeof(*out)) return DARTPLANT_INVALID_ARGUMENT;
+    *out = {};
+    out->struct_size = sizeof(*out);
+    out->eliminated_boundary_coverage = DARTPLANT_COVERAGE_UNSUPPORTED;
+    if (!runtime || !plan || !plan->method || !plan->method->function ||
+        (site && (plan->site || !ValidSiteDescriptor(*site))))
+        return RejectRelation(*out, DARTPLANT_RESOLVE_NOT_STARTED,
+                              DARTPLANT_REJECT_INVALID_ARGUMENT, DARTPLANT_INVALID_ARGUMENT);
+    out->has_site = site || plan->site;
+    if (out->has_site) out->site_kind = site ? site->kind : plan->site->kind;
+    auto operation = dartplant::AcquireRuntimeOperation(runtime);
+    if (!operation)
+        return RejectRelation(*out, DARTPLANT_RESOLVE_NOT_STARTED,
+                              DARTPLANT_REJECT_LIVE_VM_UNAVAILABLE, DARTPLANT_RUNTIME_NOT_READY);
+    std::lock_guard lock(runtime->mutex);
+    if (CheckPlanEntries(runtime, *plan, *out) != DARTPLANT_OK) return out->status;
+    if (site) {
+        if (CheckCallSite(runtime, *plan, *site, *out, nullptr) != DARTPLANT_OK) return out->status;
+    } else if (plan->site) {
+        // The immutable relation is valid only for the same caller bytes
+        // under the same physical owner. Never replay a stale site receipt.
+        if (!SiteCurrent(runtime, *plan))
+            return RejectRelation(*out, DARTPLANT_RESOLVE_ARTIFACT_BINDING,
+                                  DARTPLANT_REJECT_ARTIFACT_MISMATCH,
+                                  DARTPLANT_FINGERPRINT_MISMATCH);
+        out->evidence_mask |= plan->site->evidence_mask;
+    }
+    out->stage = DARTPLANT_RESOLVE_COMPLETE;
+    return DARTPLANT_OK;
+}
+
 extern "C" DartPlantStatus dartplant_runtime_build_site_hook_plan(DartPlantRuntime* runtime,
                                                                   const DartPlantHookPlan* parent,
                                                                   const DartPlantCallSite* site,
                                                                   DartPlantHookPlan** out) {
     if (out) *out = nullptr;
-    if (!out || !runtime || !parent || !site || site->struct_size < sizeof(*site) ||
-        !site->build_id || !*site->build_id || !site->snapshot_hash || !*site->snapshot_hash ||
-        !site->caller || !*site->caller || !site->fingerprint || parent->site ||
-        site->caller_size < 4 || site->offset > site->caller_size - 4 ||
-        (site->offset | site->caller_va | site->caller_size) % 4 ||
-        static_cast<unsigned>(site->kind) > DARTPLANT_SITE_DYNAMIC)
+    if (!out || !runtime || !parent || !site || parent->site || !ValidSiteDescriptor(*site))
         return DARTPLANT_INVALID_ARGUMENT;
     auto operation = dartplant::AcquireRuntimeOperation(runtime);
     if (!operation) return DARTPLANT_RUNTIME_NOT_READY;
     std::lock_guard lock(runtime->mutex);
-    if (!ValidMethod(runtime, parent->method.get())) return DARTPLANT_RUNTIME_NOT_READY;
-    const auto& fn = *parent->method->function;
-    if (fn.code_target->IsShared()) return DARTPLANT_SHARED_CODE_ENTRY;
-    if (fn.is_suspendable || parent->coverage.physical_target_count != 1)
-        return DARTPLANT_UNSUPPORTED_ABI;
-    const auto* image =
-        dartplant::RuntimeIsolateGroup(runtime).image_set.FindById(fn.owner.image_id);
-    if (!image || !image->IsActive() || image->OwnerIdentity() != fn.owner)
-        return DARTPLANT_RUNTIME_NOT_READY;
-    if (image->snapshot.module_build_id != site->build_id ||
-        image->snapshot.snapshot_hash != site->snapshot_hash)
-        return DARTPLANT_BUILD_ID_MISMATCH;
-    auto start = image->snapshot.ResolveInstructionVa(image->module, site->caller_va);
-    if (!start || !image->ContainsRuntimeRange(*start, site->caller_size))
-        return DARTPLANT_ADDRESS_OUTSIDE_EXECUTABLE;
+    DartPlantCallRelationDiagnostics result{};
+    if (CheckPlanEntries(runtime, *parent, result) != DARTPLANT_OK) return result.status;
+    std::shared_ptr<const dartplant::BoundCallSite> binding;
+    const auto status = CheckCallSite(runtime, *parent, *site, result, &binding);
+    if (status != DARTPLANT_OK) return status;
     auto plan = std::make_unique<DartPlantHookPlan>(*parent);
-    uintptr_t pc = *start + site->offset;
-    plan->site = std::make_shared<dartplant::BoundCallSite>(dartplant::BoundCallSite{
-        site->kind, fn.owner, *start, site->caller_size, site->fingerprint, pc + 4});
-    if (!SiteCurrent(runtime, *plan)) return DARTPLANT_FINGERPRINT_MISMATCH;
-    uint32_t word;
-    std::memcpy(&word, reinterpret_cast<const void*>(pc), sizeof(word));
-    if (site->kind == DARTPLANT_SITE_DIRECT || site->kind == DARTPLANT_SITE_INLINE_LEAF) {
-        if ((word >> 26) != 0x25) return DARTPLANT_PROFILE_MISMATCH;
-        const int64_t delta = static_cast<int32_t>(word << 6) >> 4;
-        const uintptr_t target = pc + delta;
-        if (!site->target_va || image->RuntimeAddressToElfVa(target) != site->target_va)
-            return DARTPLANT_PROFILE_MISMATCH;
-        for (uint32_t i = 0; i < DARTPLANT_ENTRY_KIND_COUNT; ++i)
-            if ((plan->coverage.proven_entry_mask & (1u << i)) &&
-                dartplant::MethodTarget(plan->entries[i].get()) != target)
-                return DARTPLANT_PROFILE_MISMATCH;
+    plan->site = std::move(binding);
+    if (result.evidence_mask & DARTPLANT_RELATION_DIRECT_TARGET)
         plan->coverage.direct_callsite_coverage = DARTPLANT_COVERAGE_PROVEN;
-        if (site->kind == DARTPLANT_SITE_INLINE_LEAF)
-            plan->coverage.inline_coverage = DARTPLANT_COVERAGE_PROVEN;
-    } else if (site->target_va || (word & 0xfffffc1f) != 0xd63f0000) {
-        return DARTPLANT_PROFILE_MISMATCH;
-    }
+    if (result.evidence_mask & DARTPLANT_RELATION_INLINE_ATTRIBUTION)
+        plan->coverage.inline_coverage = DARTPLANT_COVERAGE_PROVEN;
     *out = plan.release();
     return DARTPLANT_OK;
 }
@@ -585,6 +838,13 @@ extern "C" DartPlantStatus dartplant_hook_plan_observe_continuations(
     return DARTPLANT_OK;
 }
 
+extern "C" DartPlantStatus dartplant_hook_plan_transform_continuation_int64(
+    DartPlantHookPlan* plan, DartPlantContinuationInt64Callback callback) {
+    if (!plan || !plan->continuation || !callback) return DARTPLANT_INVALID_ARGUMENT;
+    plan->transform_int64 = callback;
+    return DARTPLANT_OK;
+}
+
 static bool ContinuationActive(const DartPlantHookHandle* handle) {
     return dartplant_hook_handle_is_active(handle) &&
            !handle->listeners.front()->record->requested_method->function->code_target->IsShared();
@@ -601,8 +861,8 @@ extern "C" DartPlantStatus dartplant_hook_handle_begin_continuation(DartPlantHoo
     return DARTPLANT_OK;
 }
 
-extern "C" DartPlantStatus dartplant_hook_handle_report_continuation(
-    DartPlantHookHandle* handle, uint64_t ticket, DartPlantContinuationEvent event) {
+static DartPlantStatus ReportContinuation(DartPlantHookHandle* handle, uint64_t ticket,
+                                          DartPlantContinuationEvent event, int64_t* value) {
     if (!handle || !handle->continuation || !ticket) return DARTPLANT_INVALID_ARGUMENT;
     if (!ContinuationActive(handle)) return DARTPLANT_RUNTIME_NOT_READY;
     auto it = handle->suspended.find(ticket);
@@ -625,9 +885,28 @@ extern "C" DartPlantStatus dartplant_hook_handle_report_continuation(
         return DARTPLANT_INVALID_ARGUMENT;
     }
     ++handle->continuation_callbacks;
+    handle->continuation_events[event].fetch_add(1, std::memory_order_relaxed);
+    if (value) {
+        *value = handle->transform_int64(ticket, event, *value, handle->continuation_data);
+        handle->transformed_values.fetch_add(1, std::memory_order_relaxed);
+    }
     handle->continuation(ticket, event, handle->continuation_data);
     --handle->continuation_callbacks;
     return DARTPLANT_OK;
+}
+
+extern "C" DartPlantStatus dartplant_hook_handle_report_continuation(
+    DartPlantHookHandle* handle, uint64_t ticket, DartPlantContinuationEvent event) {
+    return ReportContinuation(handle, ticket, event, nullptr);
+}
+
+extern "C" DartPlantStatus dartplant_hook_handle_report_continuation_int64(
+    DartPlantHookHandle* handle, uint64_t ticket, DartPlantContinuationEvent event,
+    int64_t* value) {
+    if (!handle || !handle->transform_int64 || !value ||
+        (event != DARTPLANT_CONTINUATION_SUSPEND && event != DARTPLANT_CONTINUATION_COMPLETE))
+        return DARTPLANT_INVALID_ARGUMENT;
+    return ReportContinuation(handle, ticket, event, value);
 }
 
 namespace dartplant {

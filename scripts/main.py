@@ -48,12 +48,24 @@ def cmd_build(args: argparse.Namespace) -> None:
 
 
 def cmd_test(args: argparse.Namespace) -> None:
+    if args.target == "flutter":
+        flutter_cold_cmd.run_flutter_scenario(
+            flutter=args.flutter,
+            build_mode=args.flutter_mode,
+            scenario=args.scenario or "all",
+            build=not args.no_flutter_build,
+            dobby_root=Path(args.dobby_root) if args.dobby_root else None,
+            device=args.device,
+            runtime_tier=args.runtime_tier,
+            timeout=args.timeout if args.timeout is not None else 120.0,
+        )
+        return
     if args.target == "flutter-cold":
         flutter_cold_cmd.run_flutter_cold_bootstrap_test(
             device=args.device,
             flutter=args.flutter,
             rounds=args.rounds,
-            timeout_seconds=args.timeout,
+            timeout_seconds=args.timeout if args.timeout is not None else 5.0,
             build=not args.no_flutter_build,
             build_mode=args.flutter_mode,
             dobby_root=Path(args.dobby_root) if args.dobby_root else None,
@@ -64,7 +76,7 @@ def cmd_test(args: argparse.Namespace) -> None:
     ctx = create_context(args.build_type, ndk_override=args.ndk)
     if args.target == "methods":
         run([args.dart, str(ROOT_DIR / "tests/flutter_fixture/tool/run_method_counterexamples.dart"),
-             args.scenario], cwd=ROOT_DIR)
+             args.scenario or "method_all"], cwd=ROOT_DIR)
         return
     if args.target in {"host", "all"}:
         test_host(ctx, force=args.force)
@@ -112,9 +124,10 @@ def main() -> None:
     build_parser.set_defaults(func=cmd_build)
 
     test_parser = subparsers.add_parser("test")
-    test_parser.add_argument("target", choices=["host", "device", "flutter-cold", "methods", "all"])
+    test_parser.add_argument("target", choices=["host", "device", "flutter", "flutter-cold", "methods", "all"])
     test_parser.add_argument("--dart", default="dart")
-    test_parser.add_argument("--scenario", default="method_all")
+    test_parser.add_argument("--scenario", help="Flutter selector (default all) or Dart selector (default method_all)")
+    test_parser.add_argument("--runtime-tier", choices=["native", "translated-smoke"], default="native")
     test_parser.add_argument("-t", "--build-type", choices=BUILD_TYPE_TO_CMAKE, default="debug")
     test_parser.add_argument("-s", "--device")
     test_parser.add_argument("--force", action="store_true")
@@ -125,7 +138,7 @@ def main() -> None:
         "--flutter-mode", choices=["release", "profile"], default="release"
     )
     test_parser.add_argument("--rounds", type=int, default=10)
-    test_parser.add_argument("--timeout", type=float, default=5.0)
+    test_parser.add_argument("--timeout", type=float)
     test_parser.add_argument("--no-flutter-build", action="store_true")
     test_parser.add_argument("--preserve-device-state", action="store_true")
     test_parser.set_defaults(func=cmd_test)

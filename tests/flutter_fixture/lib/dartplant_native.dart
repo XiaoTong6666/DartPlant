@@ -12,8 +12,9 @@ typedef _SimpleFacadeInstallDart = int Function();
 typedef _SimpleFacadeStageNative = Uint64 Function();
 typedef _SimpleFacadeStageDart = int Function();
 typedef _HookPlanProbeNative = Uint64 Function(
-    Uint32 operation, Uint64 expected);
-typedef _HookPlanProbeDart = int Function(int operation, int expected);
+    Uint32 operation, Uint64 expected, Int64 value);
+typedef _HookPlanProbeDart = int Function(
+    int operation, int expected, int value);
 typedef _EnableAdvancedOrdinaryHookNative = Int32 Function();
 typedef _EnableAdvancedOrdinaryHookDart = int Function();
 typedef _EnableForcedStackClosureHookNative = Int32 Function();
@@ -90,8 +91,8 @@ final class DartPlantNative {
       _library.lookupFunction<_HookPlanProbeNative, _HookPlanProbeDart>(
           'dartplant_fixture_hook_plan_probe');
 
-  static int hookPlanProbe(int operation, [int expected = 0]) =>
-      _hookPlanProbe(operation, expected);
+  static int hookPlanProbe(int operation, [int expected = 0, int value = 0]) =>
+      _hookPlanProbe(operation, expected, value);
   // Dart statics are isolate-local; native allocation never recycles a receipt.
   // This does not depend on APIs added after the oldest supported Dart family.
   static final int _rootSession = _library

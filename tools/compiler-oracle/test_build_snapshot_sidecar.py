@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from build_snapshot_sidecar import (
     AbiEvidence,
@@ -18,6 +19,7 @@ from build_snapshot_sidecar import (
     _extract_entry_points,
     _extract_code_identity_profile,
     _extract_machine_code,
+    _fnv1a64,
     _find_unique_executable_code,
     _load_abi_oracle,
     _normalize_aarch64_direct_branches,
@@ -25,8 +27,11 @@ from build_snapshot_sidecar import (
     _run_machine_code_analyzer,
     _validate_machine_code_cross_check,
     _validate_cfg_cross_check,
+    _validate_suspendable_cfg,
+    _suspendable_locator_code,
     _write_header,
 )
+from hook_plan_sites import build_handlers
 from run_abi_oracle import _package_language_version
 
 
@@ -655,6 +660,35 @@ After AllocateRegisters
 
 
 class CfgCrossCheckTest(unittest.TestCase):
+    def test_suspendable_prologue_excludes_catch_parameters(self) -> None:
+        abi = AbiEvidence(("tagged",), "tagged", 0, True)
+        graph = """==== fixture (RegularFunction)
+  v2 <- Constant(#0) [0, 0] T{_Smi}
+  4: v3 <- LoadIndexedUnsafe(fp[v2 + 16]) T{<:int}
+  8: Call1ArgStub:10(InitAsync(v4))
+  v8 <- Parameter(4 @r0) T{<:*?~}
+  v9 <- Parameter(5 @r1) T{<:*?~}
+*** END CFG
+"""
+        for kind in ("InitAsync", "InitAsyncStar", "InitSyncStar"):
+            _validate_suspendable_cfg(graph.replace("InitAsync", kind), "fixture", abi)
+        for bad in (graph * 2, graph.replace("16", "24"), graph.replace("#0", "#1"),
+                    graph.replace("InitAsync", "Other"), graph.replace("T{<:int}", "int64")):
+            with self.assertRaises(ValueError):
+                _validate_suspendable_cfg(bad, "fixture", abi)
+        with self.assertRaises(ValueError):
+            _validate_suspendable_cfg(graph, "fixture", AbiEvidence(("tagged",), "tagged", 1, False))
+
+    def test_only_named_write_barrier_bl_is_relocated(self) -> None:
+        log = "  0x104: [Stub] _iso_stub_WriteBarrierWrappersStub, (pc-relative-call)"
+        call = bytes.fromhex("01000094")
+        machine = MachineCodeEvidence(call * 2, 0x100, "fixture", "RegularFunction")
+        self.assertEqual(_suspendable_locator_code(log, machine), bytes.fromhex("00000094") + call)
+        self.assertEqual(_suspendable_locator_code("", machine), call * 2)
+        with self.assertRaises(ValueError):
+            _suspendable_locator_code(log, MachineCodeEvidence(bytes(4), 0x100, "fixture", "RegularFunction"))
+
+
     def test_unknown_cfg_result_does_not_override_metadata_truth(self) -> None:
         oracle = AbiEvidence(
             parameters=("tagged", "tagged"),
@@ -685,6 +719,76 @@ class CfgCrossCheckTest(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             _validate_cfg_cross_check(oracle, cfg)
+
+
+class ExceptionHandlerEvidenceTest(unittest.TestCase):
+    name = "package:dartplant_fixture/semantic_probe.dart_::_semanticThrow"
+    log = f"""Code for optimized function '{name}' (RegularFunction) {{
+0x1000    d503201f    nop
+0x1004    94000100    bl stub
+0x1008    d65f03c0    ret
+0x100c    d503201f    nop
+0x1010    d65f03c0    ret
+}}
+PC Descriptors for function '{name}' {{
+0x1008    other    0  0  1  -1
+0x100c    other    0  0  0  -1
+}}
+StackMaps for function '{name}' {{
+0x100c: 000
+0x1010: 000
+}}
+Exception Handlers for function '{name}' {{
+0 => 0x1010  (1 types) (outer -1) (needs stack trace) (generated)
+  0. Type: dynamic
+1 => 0x100c  (1 types) (outer 0) (needs stack trace)
+  0. Type: Object
+}}
+Entry points for function '{name}' {{
+  [code+0x07] 1004 kNormal
+  [code+0x0f] 1000 kMonomorphic
+  [code+0x17] 1004 kUnchecked
+  [code+0x1f] 1000 kMonomorphicUnchecked
+}}
+"""
+    # Final BL displacement differs from the diagnostic compilation.
+    payload = bytes.fromhex("1f2003d523010094c0035fd61f2003d5c0035fd6")
+
+    def generate(self, log: str, copies: int = 1) -> str:
+        code = self.payload * copies
+        identity = ElfIdentity("build", "snapshot", (LoadSegment(0, 0x2000, len(code), 1),))
+        with patch("hook_plan_sites.oracle._parse_elf64", return_value=identity):
+            return build_handlers(log, code)
+
+    def test_uses_normal_entry_and_final_elf_fingerprint(self) -> None:
+        header = self.generate(self.log)
+        self.assertIn("kSemanticHandlerOffsets[] = {8, 12}", header)
+        self.assertIn('"build", "snapshot"', header)
+        self.assertIn('"Global", "semanticThrow", 8196, 16', header)
+        self.assertIn(f'"{_fnv1a64(self.payload[4:])}", kSemanticHandlerOffsets, 2', header)
+
+    def test_rejects_missing_ambiguous_and_inconsistent_evidence(self) -> None:
+        for log in (
+            self.log.replace("semantic_probe.dart", "other.dart"),
+            self.log.replace("RegularFunction", "ImplicitClosureFunction"),
+            self.log.replace("1004 kNormal", "1002 kNormal"),
+            self.log.replace("0x1008    d65f03c0", "0x1018    d65f03c0"),
+            self.log.replace("1004 kNormal", "1014 kNormal"),
+            self.log.replace("Exception Handlers", "Unrelated"),
+            self.log.replace("1 => 0x100c", "1 => 0x1010"),
+            self.log.replace("1 => 0x100c", "1 => 0x100e"),
+            self.log.replace("1 => 0x100c", "1 => 0x1014"),
+            self.log.replace("1 => 0x100c", "1 => 0x1008"),
+            self.log.replace("1 => 0x100c", "2 => 0x100c"),
+            self.log.replace("outer 0", "outer 1"),
+            self.log.replace("0x1008    other", "ignored"),
+            self.log.replace("0x100c: 000", "0x1008: 000"),
+            self.log + self.log,
+        ):
+            with self.subTest(log=log), self.assertRaises(ValueError):
+                self.generate(log)
+        with self.assertRaises(ValueError):
+            self.generate(self.log, copies=2)
 
 
 class ExecutableCodeLocatorTest(unittest.TestCase):

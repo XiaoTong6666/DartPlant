@@ -14,7 +14,10 @@ from typing import Iterable
 try:
     from .capability_registry import mask as capability_mask
     from .capability_registry import required_event_capabilities
+    from . import hook_plan_evidence as hook_plan
     from .common import (
+        AOT_SCENARIOS,
+        HOOK_PLAN_SCENARIOS,
         METHOD_SCENARIOS,
         RUNTIME_SCENARIOS,
         FixtureRunWindow,
@@ -25,7 +28,10 @@ try:
 except ImportError:
     from capability_registry import mask as capability_mask
     from capability_registry import required_event_capabilities
+    import hook_plan_evidence as hook_plan
     from common import (
+        AOT_SCENARIOS,
+        HOOK_PLAN_SCENARIOS,
         METHOD_SCENARIOS,
         RUNTIME_SCENARIOS,
         FixtureRunWindow,
@@ -82,6 +88,10 @@ class FixtureCoverageReceipt:
     requested_scope_verified: bool
     full_scenario_set_verified: bool
     semantic_function_coverage: str = "not_established"
+    required_dart_oracles: int = 0
+    verified_dart_oracles: int = 0
+    required_hook_plan_scenarios: int = 0
+    verified_hook_plan_scenarios: int = 0
 
 
 @dataclass(frozen=True)
@@ -105,6 +115,45 @@ class Analysis:
     crash_hits: tuple[str, ...]
     fixture_phase: FixturePhaseReceipt | None = None
     fixture_run: FixtureRunWindow | None = None
+    mode: str = "unknown"
+    android_api: str = "unknown"
+    emulator: bool | None = None
+    native_receipts: hook_plan.NativeReceipts | None = None
+    scenario_receipts: dict[str, dict | None] | None = None
+    aot_native: dict[str, list[str]] | None = None
+
+    @property
+    def hook_plan_coverage(self) -> dict:
+        # Keep raw receipts even on failure. Only a complete, attributed run
+        # can verify behavior, and only within the requested fixture scope.
+        verified = self.fixture_coverage.requested_scope_verified
+        passed = {check.name for check in self.checks if check.passed}
+        result = {}
+        if self.native_receipts is not None:
+            native = self.native_receipts
+            result.update(asdict(native))
+            result["hook_plan_scenario_passed"] = "Scenario hook_plan" in passed
+            result["entry_pair"] = {
+                name: ("unknown" if native.installed_targets is None else
+                       "not_exercised" if native.installed_targets != targets else
+                       "verified" if verified else "not_verified")
+                for name, targets in (("same_address", 1), ("distinct_targets", 2))
+            }
+            for site in result["sites"].values():
+                site["behavior_verified"] = verified
+            result["eliminated_inline_boundary"] = "unsupported"
+        if self.scenario_receipts:
+            result["scenarios"] = {
+                name: {
+                    "receipt": receipt,
+                    "native": (self.aot_native or {}).get(name),
+                    "scenario_passed": f"Scenario {name}" in passed,
+                    "behavior_verified": verified,
+                }
+                for name, receipt in self.scenario_receipts.items()
+            }
+            result.update(hook_plan.path_coverage(result["scenarios"]))
+        return result
 
     @property
     def passed(self) -> bool:
@@ -114,6 +163,8 @@ class Analysis:
     def fixture_coverage(self) -> FixtureCoverageReceipt:
         required = required_scenarios(self.test)
         scenario_names = {f"Scenario {name}" for name in required}
+        dart_names = {f"Scenario {name}" for name in METHOD_SCENARIOS}
+        plan_names = {f"Scenario {name}" for name in HOOK_PLAN_SCENARIOS}
         passed_names = {
             check.name
             for check in self.checks
@@ -136,6 +187,10 @@ class Analysis:
             verified_scenarios=len(passed_names),
             requested_scope_verified=scope_verified,
             full_scenario_set_verified=scope_verified and self.test == "all",
+            required_dart_oracles=len(scenario_names & dart_names),
+            verified_dart_oracles=len(passed_names & dart_names),
+            required_hook_plan_scenarios=len(scenario_names & plan_names),
+            verified_hook_plan_scenarios=len(passed_names & plan_names),
         )
 
 
@@ -154,6 +209,12 @@ def _int(value: object) -> int:
 
 
 def parse_events(log_text: str) -> tuple[list[dict[str, object]], list[str]]:
+    def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("duplicate event field")
+        return result
+
     events: list[dict[str, object]] = []
     malformed: list[str] = []
     for line in log_text.splitlines():
@@ -162,7 +223,7 @@ def parse_events(log_text: str) -> tuple[list[dict[str, object]], list[str]]:
             continue
         payload = line[position + len(CI_PREFIX) :].strip()
         try:
-            event = json.loads(payload)
+            event = json.loads(payload, object_pairs_hook=unique_fields)
             if not isinstance(event, dict) or not isinstance(event.get("event"), str):
                 raise ValueError("event payload must be a JSON object with an event name")
         except (json.JSONDecodeError, ValueError) as error:
@@ -192,7 +253,8 @@ def _capability_event_detail(event: dict[str, object]) -> str:
 
 
 def _check_runtime(
-    events: list[dict[str, object]], expected_flutter: str, expected_dart: str
+    events: list[dict[str, object]], expected_flutter: str, expected_dart: str,
+    expected_mode: str | None,
 ) -> Check:
     runtime = _event_group(events, "runtime")
     matching = [
@@ -201,15 +263,18 @@ def _check_runtime(
         if event.get("flutter") == expected_flutter
         and event.get("dart") == expected_dart
         and event.get("dart_runtime") == expected_dart
+        and event.get("mode") in ("release", "profile", None)
+        and (expected_mode is None or event.get("mode") == expected_mode)
         and event.get("abi") == "arm64-v8a"
         and event.get("dart_ffi_abi") == "android_arm64"
     ]
     mismatching = [event for event in runtime if event not in matching]
+    consistent_mode = all(event.get("mode") == runtime[0].get("mode") for event in runtime)
     return Check(
         "Runtime provenance",
-        bool(runtime) and len(matching) == len(runtime),
+        bool(runtime) and len(matching) == len(runtime) and consistent_mode,
         f"events={len(runtime)} matching={len(matching)} mismatching={len(mismatching)} "
-        f"expected={expected_flutter}/{expected_dart}/arm64-v8a/android_arm64",
+        f"expected={expected_flutter}/{expected_dart}/arm64-v8a/android_arm64 mode={expected_mode or 'any'}",
     )
 
 
@@ -228,7 +293,8 @@ def _check_device(metadata: dict[str, object], runtime_tier: str) -> Check:
             "guest_uname_m"
         ) in {"x86_64", "aarch64"}
         label = "Translated smoke provenance"
-    passed = metadata.get("runner_state") == "suite_seen" and guest_ok and apk_ok
+    tier_matches = metadata.get("runtime_tier", runtime_tier) == runtime_tier
+    passed = metadata.get("runner_state") == "suite_seen" and guest_ok and apk_ok and tier_matches
     runner_error = str(metadata.get("runner_error", "")).replace("\n", " ").strip()
     if len(runner_error) > 300:
         runner_error = runner_error[:297] + "..."
@@ -236,11 +302,12 @@ def _check_device(metadata: dict[str, object], runtime_tier: str) -> Check:
     return Check(
         label,
         passed,
-        "runner_state={} guest={}/{} apk={}{}".format(
+        "runner_state={} guest={}/{} apk={} tier={}{}".format(
             metadata.get("runner_state"),
             metadata.get("guest_abi"),
             metadata.get("guest_uname_m"),
             "AArch64" if apk_ok else "invalid",
+            metadata.get("runtime_tier", runtime_tier),
             error_detail,
         ),
     )
@@ -402,7 +469,8 @@ def _check_capabilities(
 
 
 def _check_scenarios(
-    events: list[dict[str, object]], expected_test: str
+    events: list[dict[str, object]], expected_test: str, plan_receipts: hook_plan.NativeReceipts | None,
+    aot_native: dict[str, list[str]],
 ) -> list[Check]:
     scenarios = _event_group(events, "scenario")
     checks: list[Check] = []
@@ -416,8 +484,14 @@ def _check_scenarios(
                         and "error" not in event and isinstance(proof, dict)
                         and set(proof) == set(METHOD_SCENARIOS[name])
                         and all(value is True for value in proof.values()))
+            if name in HOOK_PLAN_SCENARIOS and (len(named) != 1 or "error" in event):
+                return False
+            if name in AOT_SCENARIOS:
+                return hook_plan.aot_passed(name, event, aot_native.get(name, []))
+            if name == "hook_plan_async":
+                return hook_plan.async_passed(event, aot_native.get(name, []))
             if name == "hook_plan":
-                if len(named) != 1 or "error" in event:
+                if plan_receipts is None or not plan_receipts.matches(event):
                     return False
                 results = ("baseline", "library_identity", "after_rollback",
                            "rollback_passthrough", "entry_only_coverage", "original_results",
@@ -428,13 +502,9 @@ def _check_scenarios(
                           "positive_prepare", "positive_callbacks", "positive_unhook")
                 positive_results = ("positive_results", "positive_no_callbacks_after_unhook",
                                     "member_baseline", "member_install", "member_calls",
-                                    "member_unhook", "member_restored", "suspendable_observed", "cooperative_lifecycle",
+                                    "member_unhook", "member_restored", "suspendable_rewritten", "cooperative_lifecycle",
                                     "entry_pair_calls", "entry_pair_restored")
-                targets = event.get("entry_pair_targets")
-                if type(targets) is not int or targets not in (1, 2):
-                    return False
-                counts = {"leaf_calls": 32, "inline_entry_calls": 0, "direct_calls": 16,
-                          "inline_leaf_calls": 16, "table_dispatch": 32, "dynamic_dispatch": 32}
+                counts = {"leaf_calls": 32, "inline_entry_calls": 0}
                 return all(event.get(key) is True for key in results) and all(
                     event.get(key) is True for key in positive_results
                 ) and all(
@@ -467,23 +537,29 @@ def _check_scenarios(
                 }
                 return isinstance(proof, dict) and all(proof.get(key) is True for key in required_proofs)
             return True
-        checks.append(
-            Check(
-                f"Scenario {name}",
-                bool(named) and all(event.get("state") == "pass" and scenario_receipt(event)
-                                    for event in named),
-                f"events={len(named)} states={[event.get('state') for event in named]}",
-            )
+        passed = bool(named) and all(
+            event.get("state") == "pass" and scenario_receipt(event) for event in named
         )
+        detail = f"events={len(named)} states={[event.get('state') for event in named]}"
+        if name in AOT_SCENARIOS and len(named) == 1:
+            case = named[0]
+            detail += (f" mode={case.get('mode')} observed={case.get('observed')} "
+                       f"leaves={case.get('leaves')} exceptions={case.get('exceptions')}")
+            if name == "aot_returns":
+                detail += f" source_branch_identity={case.get('source_branch_identity')}"
+        if not passed and name in HOOK_PLAN_SCENARIOS and named:
+            detail += f" receipt={json.dumps(named[0], sort_keys=True)}"
+            if name in AOT_SCENARIOS or name == "hook_plan_async":
+                detail += f" native={aot_native.get(name, [])}"
+        checks.append(Check(f"Scenario {name}", passed, detail))
     suites = _event_group(events, "suite")
     checks.append(
         Check(
             "Suite completion",
-            any(
-                event.get("state") == "pass" and event.get("test") == expected_test
-                and (not is_method_test(expected_test) or event.get("scope") == "dart_semantics")
-                for event in suites
-            ),
+            len(suites) == 1
+            and suites[0].get("state") == "pass"
+            and suites[0].get("test") == expected_test
+            and (not is_method_test(expected_test) or suites[0].get("scope") == "dart_semantics"),
             f"events={len(suites)}",
         )
     )
@@ -705,6 +781,7 @@ def analyze(
     expected_flutter: str,
     expected_dart: str,
     expected_test: str = "all",
+    expected_mode: str | None = None,
     runtime_tier: str = "native",
 ) -> Analysis:
     fixture_run = None
@@ -726,8 +803,26 @@ def analyze(
                 )
                 + "\n"
             )
-    events, malformed = parse_events(log_text)
-    fixture_phase = _fixture_phase_receipt(log_text, events)
+    # With a system-wide capture another process cannot provide missing evidence.
+    pid = str(metadata.get("pid") or "").split()
+    evidence_log = "\n".join(
+        line for line in log_text.splitlines()
+        if not pid or not (source := _THREADTIME_PID_RE.match(line)) or source[1] == pid[0]
+    )
+    events, malformed = parse_events(evidence_log)
+    runtime = _event_group(events, "runtime")
+    mode = runtime[0].get("mode") if runtime else None
+    if mode not in ("release", "profile") or any(event.get("mode") != mode for event in runtime):
+        mode = "unknown"
+    required = required_scenarios(expected_test)
+    native = hook_plan.native_receipts(evidence_log) if "hook_plan" in required else None
+    aot_native = hook_plan.aot_native_receipts(evidence_log)
+    receipts = {}
+    for name in HOOK_PLAN_SCENARIOS:
+        if name in required and name != "hook_plan":
+            matches = [event for event in events if event["event"] == "scenario" and event.get("name") == name]
+            receipts[name] = matches[0] if len(matches) == 1 else None
+    fixture_phase = _fixture_phase_receipt(evidence_log, events)
     checks: list[Check] = [
         Check(
             "Structured event syntax",
@@ -735,7 +830,7 @@ def analyze(
             f"events={len(events)} malformed={len(malformed)}",
         ),
         _check_device(metadata, runtime_tier),
-        _check_runtime(events, expected_flutter, expected_dart),
+        _check_runtime(events, expected_flutter, expected_dart, expected_mode),
     ]
     if not is_method_test(expected_test):
         checks.append(_check_core_binding(events))
@@ -750,37 +845,15 @@ def analyze(
     if metadata.get("host_exit_required") is True:
         checks.append(Check("Fixture host exit", metadata.get("host_exit_observed") is True,
                             "normal Activity/Engine exit observed for the requested run"))
-    if runtime_tier == "translated-smoke" or is_method_test(expected_test):
-        checks.extend(_check_scenarios(events, expected_test))
-        crash_hits = _crash_hits(log_text, metadata)
-        checks.append(
-            Check(
-                "Crash/anomaly scan",
-                not crash_hits,
-                "no process-scoped fatal markers" if not crash_hits else crash_hits[0],
-            )
-        )
-        return Analysis(
-            flutter=expected_flutter,
-            dart=expected_dart,
-            test=expected_test,
-            runtime_tier=runtime_tier,
-            checks=tuple(checks),
-            malformed_events=tuple(malformed),
-            crash_hits=tuple(crash_hits),
-            fixture_phase=fixture_phase,
-            fixture_run=fixture_run,
-        )
-    lifecycle_check, generation, isolate_generation = _select_lifecycle(events)
-    checks.append(lifecycle_check)
-    checks.extend(
-        _check_capabilities(events, generation, isolate_generation, expected_test)
-    )
-    checks.extend(_check_scenarios(events, expected_test))
-    if expected_test in {"all", "generic_gc"}:
-        checks.append(_check_generic_gc(events))
-    checks.extend(_check_legacy_proofs(log_text, expected_test))
-    checks.append(_check_code_identity_semantics(log_text))
+    if runtime_tier == "native" and not is_method_test(expected_test):
+        lifecycle_check, generation, isolate_generation = _select_lifecycle(events)
+        checks.append(lifecycle_check)
+        checks.extend(_check_capabilities(events, generation, isolate_generation, expected_test))
+        if expected_test in {"all", "generic_gc"}:
+            checks.append(_check_generic_gc(events))
+        checks.extend(_check_legacy_proofs(evidence_log, expected_test))
+        checks.append(_check_code_identity_semantics(evidence_log))
+    checks.extend(_check_scenarios(events, expected_test, native, aot_native))
     crash_hits = _crash_hits(log_text, metadata)
     checks.append(
         Check(
@@ -799,6 +872,12 @@ def analyze(
         crash_hits=tuple(crash_hits),
         fixture_phase=fixture_phase,
         fixture_run=fixture_run,
+        mode=mode,
+        android_api=str(metadata.get("android_api", "unknown")),
+        emulator={"0": False, "1": True}.get(str(metadata.get("guest_qemu"))),
+        native_receipts=native,
+        scenario_receipts=receipts,
+        aot_native=aot_native,
     )
 
 
@@ -809,6 +888,10 @@ def _write_json(path: Path, analysis: Analysis) -> None:
         "dart": analysis.dart,
         "test": analysis.test,
         "runtime_tier": analysis.runtime_tier,
+        "mode": analysis.mode,
+        "android_api": analysis.android_api,
+        "emulator": analysis.emulator,
+        "hook_plan_coverage": analysis.hook_plan_coverage,
         "result": "PASS" if analysis.passed else "FAIL",
         "fixture_coverage": asdict(analysis.fixture_coverage),
         "checks": [asdict(check) for check in analysis.checks],
@@ -828,7 +911,8 @@ def _markdown(analysis: Analysis) -> str:
         "native ARM64" if analysis.runtime_tier == "native" else "translated ARM smoke"
     )
     lines = [
-        f"## DartPlant {tier_label} — Flutter {analysis.flutter} / Dart {analysis.dart}",
+        f"## DartPlant {tier_label} — Flutter {analysis.flutter} / Dart {analysis.dart} "
+        f"({analysis.mode}, API {analysis.android_api})",
         "",
         "| Check | Result | Detail |",
         "| --- | --- | --- |",
@@ -848,10 +932,70 @@ def _markdown(analysis: Analysis) -> str:
                 f"full scenario set for this run verified: "
                 f"{'yes' if receipt.full_scenario_set_verified else 'no'}."
             ),
+            f"Pure Dart oracles passed {receipt.verified_dart_oracles}/{receipt.required_dart_oracles}. "
+            f"Embedded HookPlan scenarios passed {receipt.verified_hook_plan_scenarios}/"
+            f"{receipt.required_hook_plan_scenarios}.",
             "Semantic function coverage: not established by this fixture report.",
             "",
         ]
     )
+    coverage = analysis.hook_plan_coverage
+    if "p1_a" in coverage:
+        lines.extend([
+            "### P1-A · Return and exception behavior", "",
+            "| Scenario | Behavior | Result |", "| --- | --- | --- |",
+        ])
+        for scenario, paths in coverage["p1_a"].items():
+            for behavior, status in paths.items():
+                lines.append(f"| {scenario} | {behavior} | {status} |")
+        lines.append("")
+    if "p1_b" in coverage:
+        levels = coverage["p1_b"]
+        lines.extend([
+            "### P1-B · Async behavior", "",
+            "| Level | Behavior | Result |", "| --- | --- | --- |",
+        ])
+        for level, description in hook_plan.ASYNC_LEVELS.items():
+            lines.append(f"| {level} | {description} | {levels[level]} |")
+        lines.extend(["", "| Dart control | Result |", "| --- | --- |"])
+        for control, status in levels["dart_controls"].items():
+            lines.append(f"| {control} | {status} |")
+        lines.append("")
+    if analysis.native_receipts is not None:
+        pair = coverage["entry_pair"]
+        lines.extend([
+            "### EntryPair.take",
+            "",
+            "| Same address | Two targets | Default callbacks | Unchecked callbacks | Leaves |",
+            "| --- | --- | --- | --- | --- |",
+            f"| {pair['same_address']} | {pair['distinct_targets']} | {coverage['normal']} "
+            f"| {coverage['unchecked']} | {coverage['leaves']} |",
+            "",
+            "### Caller and dispatch observations",
+            "",
+            "| Site | Entry source | Relation | Installed | Observed | Installed after unhook | Behavior verified |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for name, _ in hook_plan.SITES:
+            site = coverage["sites"].get(name)
+            mask = coverage["relation_evidence"].get(name, 0)
+            source = {2: "live", 4: "artifact", 6: "live + artifact"}.get(mask & 6, "unknown")
+            relation = {0x80: "direct", 0x180: "inline leaf", 0x200: "dispatch filter"}.get(
+                mask & 0x380, "unknown"
+            )
+            if site is None:
+                lines.append(f"| {name} | {source} | {relation} | unknown | unknown | unknown | False |")
+            else:
+                lines.append(
+                    f"| {name} | {source} | {relation} | {site['installed']} | {site['observed']} | "
+                    f"{site['installed_after_unhook']} | {site['behavior_verified']} |"
+                )
+        lines.extend([
+            "",
+            "The inline leaf witnesses a surviving call. "
+            "The compiler-eliminated wrapper boundary remains unsupported.",
+            "",
+        ])
     if analysis.fixture_phase is not None:
         lines.extend(
             [
@@ -900,6 +1044,7 @@ def main() -> int:
     parser.add_argument("--metadata", type=Path, required=True)
     parser.add_argument("--flutter", required=True)
     parser.add_argument("--dart", required=True)
+    parser.add_argument("--mode", choices=("release", "profile"))
     parser.add_argument("--test", default="all", choices=("all", "method_all", *RUNTIME_SCENARIOS))
     parser.add_argument(
         "--runtime-tier", default="native", choices=("native", "translated-smoke")
@@ -918,6 +1063,7 @@ def main() -> int:
         metadata,
         expected_flutter=args.flutter,
         expected_dart=args.dart,
+        expected_mode=args.mode,
         expected_test=args.test,
         runtime_tier=args.runtime_tier,
     )
@@ -925,6 +1071,7 @@ def main() -> int:
     summary = _markdown(analysis)
     args.summary_md.parent.mkdir(parents=True, exist_ok=True)
     args.summary_md.write_text(summary)
+    _write_junit(args.junit, analysis)
     sys.stdout.write(summary)
     return 0 if analysis.passed else 1
 

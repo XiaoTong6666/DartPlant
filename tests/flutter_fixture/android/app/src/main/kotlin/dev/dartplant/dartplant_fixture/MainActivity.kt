@@ -133,6 +133,7 @@ class MainActivity : FlutterActivity() {
                             "ordinaryInstall" to ExternalModuleProbe.ordinaryInstallEntry(),
                             "ordinaryMarkShared" to ExternalModuleProbe.ordinaryMarkSharedEntry(),
                             "ordinaryProbe" to ExternalModuleProbe.ordinaryProbeEntry(),
+                            "asyncProbe" to ExternalModuleProbe.asyncProbeEntry(),
                         ),
                     )
                 "multiOwnerStart" -> startSecondaryEngine(call.argument<Int>("slot") ?: 0, result)

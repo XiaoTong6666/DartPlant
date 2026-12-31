@@ -2,14 +2,21 @@ from __future__ import annotations
 
 import copy
 import json
+import io
+import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 import analyze_logcat
+import aggregate_runtime_reports
+import hook_plan_evidence
 from capability_registry import mask as capability_mask
 from capability_registry import required_event_capabilities
-from common import COMMON_RUNTIME_SCENARIOS, METHOD_SCENARIOS, RUNTIME_SCENARIOS
+from common import AOT_SCENARIOS, COMMON_RUNTIME_SCENARIOS, METHOD_SCENARIOS, RUNTIME_SCENARIOS
 
 
 def _event(**fields: object) -> str:
@@ -57,6 +64,7 @@ def _passing_lines() -> list[str]:
             flutter="3.22.3",
             dart="3.4.4",
             dart_runtime="3.4.4",
+            mode="release",
             abi="arm64-v8a",
             dart_ffi_abi="android_arm64",
         ),
@@ -111,7 +119,51 @@ def _passing_lines() -> list[str]:
         fields: dict[str, object] = {}
         if name in METHOD_SCENARIOS:
             fields = {"scope": "dart_semantics", "checks": dict.fromkeys(METHOD_SCENARIOS[name], True)}
+        elif name in AOT_SCENARIOS:
+            aot = AOT_SCENARIOS[name]
+            key = f"DartPlantSemantic: target_id={tuple(AOT_SCENARIOS).index(name)}"
+            symbol = aot.target.split(".", 1)[1]
+            lines.extend([
+                f"{key} target={aot.target} plan=0 evidence=4 entry_status=0 targets=1",
+                f"{key} target={symbol} install=0 handle=1",
+                f"{key} target={symbol} removed_mask=0 observed={aot.observed} "
+                f"leaves={aot.observed - aot.exceptions} exceptions={aot.exceptions} valid=1",
+            ])
+            fields = dict(scope="aot_hook_plan", mode=aot.mode, observed=aot.observed,
+                          leaves=aot.observed - aot.exceptions, exceptions=aot.exceptions,
+                          checks=dict.fromkeys(hook_plan_evidence.AOT_CHECKS, True),
+                          **dict.fromkeys(aot.controls, True))
+            if name == "aot_returns":
+                fields["source_branch_identity"] = "unknown"
+        elif name == "hook_plan_async":
+            fields = dict.fromkeys(hook_plan_evidence.ASYNC_CHECKS, True)
+            lines.extend(f"DartPlantHookPlan: op={receipt}" for receipt in (
+                "50 pass=1 status=0 requested=f proven=3",
+                "51 pass=1 status=0",
+                "52 pass=1 status=0",
+                "53 control=wrong_handle_ticket pass=1",
+                "53 control=duplicate_completion pass=1",
+                "54 control=stream_paused pass=1",
+                "55 pass=1 status=0",
+                "56 control=unhook_pending pass=1",
+                "57 control=stale_ticket pass=1",
+                "58 pass=1 status=0",
+            ))
         elif name == "hook_plan":
+            lines.extend([
+                f"DartPlantHookPlan: relation={index} evidence={(251, 507, 635, 635)[index]} stale_rejected=1 bound=1\n"
+                f"DartPlantHookPlan: site={caller} kind={index} status=0 coverage=5"
+                for index, caller in enumerate(hook_plan_evidence.CALLERS)
+            ])
+            lines.extend([
+                f"DartPlantHookPlan: semantic site={index} installed=1 before=0 observed={count} "
+                f"after=0 inline_attributed={int(index == 1)} boundary_supported=0"
+                for index, count in enumerate((16, 16, 32, 32))
+            ])
+            lines.extend([
+                "DartPlantHookPlan: EntryPair.take status=0 targets=1 indices=0/0 installed=3 error=",
+                "DartPlantHookPlan: EntryPair.take targets=1 normal=32 unchecked=0 leaves=32 restored=1",
+            ])
             fields = dict(baseline=True, prepare=1, rollback=1, after_rollback=True,
                           library_identity=True, inactive_recovery_handle=1,
                           rollback_passthrough=True, rollback_retry=1,
@@ -125,7 +177,7 @@ def _passing_lines() -> list[str]:
                           positive_callbacks=1, positive_unhook=1,
                           positive_no_callbacks_after_unhook=True, member_baseline=True,
                           member_install=True, member_calls=True, member_unhook=True,
-                          member_restored=True, suspendable_observed=True,
+                          member_restored=True, suspendable_rewritten=True,
                           entry_pair_targets=1, entry_pair_calls=True, entry_pair_restored=True)
         elif name == "loader_lifecycle":
             fields = {"receipt": 255}
@@ -194,6 +246,8 @@ class AnalyzeLogcatTest(unittest.TestCase):
         self.assertEqual(receipt.runtime_tier, "native")
         self.assertEqual(receipt.required_scenarios, len(COMMON_RUNTIME_SCENARIOS + RUNTIME_SCENARIOS))
         self.assertEqual(receipt.verified_scenarios, receipt.required_scenarios)
+        self.assertEqual(receipt.verified_dart_oracles, len(METHOD_SCENARIOS))
+        self.assertEqual(receipt.verified_hook_plan_scenarios, len(AOT_SCENARIOS) + 2)
         self.assertEqual(receipt.semantic_function_coverage, "not_established")
 
     def test_method_suite_has_its_own_evidence_scope(self) -> None:
@@ -204,6 +258,8 @@ class AnalyzeLogcatTest(unittest.TestCase):
         report = self._analyze(lines, expected_test="method_all")
         self.assertTrue(report.passed)
         self.assertEqual(report.fixture_coverage.verified_scenarios, len(METHOD_SCENARIOS))
+        self.assertEqual(report.fixture_coverage.required_hook_plan_scenarios, 0)
+        self.assertEqual(report.hook_plan_coverage, {})
         self.assertFalse(report.fixture_coverage.full_scenario_set_verified)
         self.assertEqual(report.fixture_coverage.semantic_function_coverage, "not_established")
         self.assertFalse(self._analyze(lines).passed)
@@ -234,11 +290,226 @@ class AnalyzeLogcatTest(unittest.TestCase):
                     self.assertFalse(self._analyze(before + [_event(**bad)] + after, expected_test=name).passed)
             self.assertFalse(self._analyze(before + [_event(**event)] * 2 + after, expected_test=name).passed)
     def test_scenario_pass_label_requires_receipts(self) -> None:
-        for name in ("hook_plan", "multi_isolate_group", "loader_lifecycle", "host_teardown"):
+        for name in ("hook_plan", "hook_plan_async", *AOT_SCENARIOS,
+                     "multi_isolate_group", "loader_lifecycle", "host_teardown"):
             with self.subTest(name=name):
                 lines = [_event(event="scenario", name=name, state="pass")
                          if f'"name":"{name}"' in line else line for line in _passing_lines()]
                 self.assertFalse(self._analyze(lines).passed)
+
+    def test_relation_requires_source_correct_kind_and_stale_control(self):
+        for valid, invalid in (("evidence=251", "evidence=249"), ("evidence=507", "evidence=251"),
+                               ("evidence=635", "evidence=251"), ("stale_rejected=1", "stale_rejected=0"),
+                               ("bound=1", "bound=0"), ("relation=1", "relation=0")):
+            with self.subTest(field=valid):
+                report = self._analyze([line.replace(valid, invalid) for line in _passing_lines()])
+                self.assertFalse(report.passed)
+                self.assertEqual(report.hook_plan_coverage["sites"]["direct_calls"]["observed"], 16)
+
+    def test_pair_alias_and_two_targets_are_exclusive(self) -> None:
+        lines = _passing_lines()
+        aliased = self._analyze(lines).hook_plan_coverage
+        self.assertEqual(aliased["entry_pair"],
+                         {"same_address": "verified", "distinct_targets": "not_exercised"})
+        self.assertEqual((aliased["normal"], aliased["unchecked"]), (32, 0))
+        split = [line.replace("targets=1", "targets=2").replace("indices=0/0", "indices=0/1")
+                 .replace("normal=32 unchecked=0", "normal=16 unchecked=16")
+                 .replace('"entry_pair_targets":1', '"entry_pair_targets":2')
+                 if "EntryPair.take" in line or '"name":"hook_plan"' in line else line
+                 for line in lines]
+        report = self._analyze(split)
+        self.assertTrue(report.passed)
+        self.assertEqual(report.hook_plan_coverage["entry_pair"],
+                         {"same_address": "not_exercised", "distinct_targets": "verified"})
+        for valid, invalid in (("normal=16 unchecked=16", "normal=32 unchecked=0"),
+                               ("indices=0/1", "indices=0/0"), ("installed=3", "installed=1"),
+                               ("leaves=32", "leaves=33"), ("restored=1", "restored=0"),
+                               ('"entry_pair_targets":2', '"entry_pair_targets":1')):
+            with self.subTest(field=valid):
+                bad = [line.replace(valid, invalid) for line in split]
+                self.assertFalse(self._analyze(bad).passed)
+
+    def test_receipt_preserves_install_without_observation_or_verification(self) -> None:
+        partial = self._analyze([line for line in _passing_lines() if "semantic site=" not in line])
+        self.assertFalse(partial.passed)
+        missing = partial.hook_plan_coverage["sites"]["inline_leaf_calls"]
+        self.assertTrue(missing["installed"])
+        self.assertIsNone(missing["observed"])
+        self.assertIsNone(missing["installed_after_unhook"])
+        lines = [line.replace("observed=16", "observed=0")
+                 for line in _passing_lines() if "EntryPair.take targets=" not in line]
+        report = self._analyze(lines)
+        self.assertFalse(report.passed)
+        coverage = report.hook_plan_coverage
+        self.assertEqual(coverage["entry_pair"]["same_address"], "not_verified")
+        self.assertEqual(coverage["installed_targets"], 1)
+        self.assertIsNone(coverage["normal"])
+        site = coverage["sites"]["direct_calls"]
+        self.assertTrue(site["installed"])
+        self.assertEqual(site["observed"], 0)
+        self.assertFalse(site["behavior_verified"])
+
+    def test_sites_cannot_prove_eliminated_boundary(self) -> None:
+        lines = _passing_lines()
+        report = self._analyze(lines)
+        coverage = report.hook_plan_coverage
+        self.assertEqual(coverage["eliminated_inline_boundary"], "unsupported")
+        inline = coverage["sites"]["inline_leaf_calls"]
+        self.assertTrue(inline["inline_attributed"])
+        self.assertTrue(inline["behavior_verified"])
+        self.assertFalse(inline["boundary_supported"])
+        self.assertFalse(inline["installed_after_unhook"])
+        self.assertIn("compiler-eliminated wrapper", analyze_logcat._markdown(report))
+        for valid, invalid in (("installed=1", "installed=0"), ("before=0", "before=1"),
+                               ("observed=16", "observed=17"), ("after=0", "after=1"),
+                               ("inline_attributed=1", "inline_attributed=0"),
+                               ("boundary_supported=0", "boundary_supported=1")):
+            with self.subTest(field=valid):
+                self.assertFalse(self._analyze([line.replace(valid, invalid) for line in lines]).passed)
+        for index, line in enumerate(lines):
+            if "DartPlantHookPlan:" in line:
+                self.assertFalse(self._analyze(lines + [line]).passed)
+                missing = lines[:index] + lines[index + 1:]
+                self.assertFalse(self._analyze(missing).passed)
+                foreign = f"12-31 12:15:00.306 11111 11111 I {line}"
+                self.assertFalse(self._analyze(missing + [foreign]).passed)
+
+    def test_hook_plan_cases_have_independent_selectors_and_strict_receipts(self) -> None:
+        lines = [line for line in _passing_lines() if '"event":"suite"' not in line]
+        scenarios = ("hook_plan", "hook_plan_async", *AOT_SCENARIOS)
+        base = [line for line in lines if not any(f'"name":"{name}"' in line for name in scenarios)]
+        for name in scenarios:
+            line = next(line for line in lines if f'"name":"{name}"' in line)
+            case = base + [_event(event="suite", state="pass", test=name)]
+            result = self._analyze(case + [line], expected_test=name)
+            self.assertTrue(result.passed, name)
+            self.assertFalse(result.fixture_coverage.full_scenario_set_verified)
+            if name == "hook_plan":
+                continue
+            self.assertEqual(set(result.hook_plan_coverage["scenarios"]), {name})
+            self.assertNotIn("entry_pair", result.hook_plan_coverage)
+            self.assertFalse(self._analyze(case + [line, line], expected_test=name).passed)
+            event = json.loads(line.split(analyze_logcat.CI_PREFIX, 1)[1])
+            for key in event.keys() - {"name", "event", "state"}:
+                with self.subTest(scenario=name, field=key):
+                    bad = {**event, key: True if type(event[key]) is int else 1}
+                    self.assertFalse(self._analyze(case + [_event(**bad)], expected_test=name).passed)
+            for key in event.get("checks", {}):
+                with self.subTest(scenario=name, check=key):
+                    bad = {**event, "checks": {**event["checks"], key: False}}
+                    self.assertFalse(self._analyze(case + [_event(**bad)], expected_test=name).passed)
+
+    def test_path_evidence_respects_fixture_scope_and_observability(self) -> None:
+        lines = _passing_lines()
+        analysis = self._analyze(lines)
+        paths = analysis.hook_plan_coverage["p1_a"]
+        for case in ("aot_full", "aot_artifact"):
+            self.assertEqual(paths[case], {"call_original_result": "verified",
+                                           "skip_original_result": "verified"})
+        self.assertEqual(paths["aot_returns"]["equal_results"], "verified")
+        self.assertEqual(paths["aot_returns"]["distinct_results"], "verified")
+        self.assertEqual(paths["aot_returns"]["source_branch_identity"], "unknown")
+        self.assertEqual(paths["aot_returns"]["distinct_return_sites"], "unknown")
+        self.assertEqual(paths["aot_exception"]["rethrow_identity"], "verified")
+        self.assertEqual(paths["aot_recursive"]["callback_pairing"], "verified")
+        levels = analysis.hook_plan_coverage["p1_b"]
+        for level in ("A0", "A1", "A2", "A3"):
+            self.assertEqual(levels[level], "verified")
+        for level in ("A4", "A5"):
+            self.assertEqual(levels[level], "unsupported")
+        controls = levels["dart_controls"]
+        for key in ("wrong_handle_ticket", "stale_ticket", "duplicate_completion", "stream_cancel"):
+            self.assertEqual(controls[key], "verified")
+        self.assertEqual(controls["cross_owner_ticket"], "not_exercised")
+        summary = analyze_logcat._markdown(analysis)
+        self.assertIn("| aot_returns | source_branch_identity | unknown |", summary)
+        self.assertIn("| A3 | Cooperative int64 completion and yield rewrite | verified |", summary)
+        self.assertIn("| cross_owner_ticket | not_exercised |", summary)
+
+        # Extra logs from other cases must not expand a single selector's scope.
+        for name in ("aot_returns", "aot_consumer", "hook_plan_async"):
+            subset = [line.replace('"test":"all"', f'"test":"{name}"') for line in lines]
+            selected = self._analyze(subset, expected_test=name)
+            self.assertTrue(selected.passed)
+            report = selected.hook_plan_coverage
+            self.assertEqual(set(report.get("p1_a", {})), {name} if name == "aot_returns" else set())
+            self.assertEqual("p1_b" in report, name == "hook_plan_async")
+
+    def test_async_controls_require_distinct_ordered_native_results(self) -> None:
+        lines = _passing_lines()
+        indices = [i for i, line in enumerate(lines) if " control=" in line]
+        self.assertEqual(len(indices), 5)
+        for i in indices:
+            for replacement in (lines[i].replace("pass=1", "pass=0"), lines[i] + " pass=0",
+                                lines[i].replace("control=", "control=unknown_")):
+                with self.subTest(receipt=replacement):
+                    report = self._analyze(lines[:i] + [replacement] + lines[i + 1:])
+                    self.assertFalse(report.passed)
+                    case = report.hook_plan_coverage["scenarios"]["hook_plan_async"]
+                    self.assertIn(replacement.partition("op=")[2], case["native"])
+                    self.assertFalse(case["scenario_passed"])
+        first, second = indices[:2]
+        swapped = lines.copy()
+        swapped[first], swapped[second] = lines[second], lines[first]
+        self.assertFalse(self._analyze(swapped).passed)
+        self.assertFalse(self._analyze([line for line in lines if " control=" not in line]).passed)
+
+    def test_path_evidence_rejects_contradictions_and_incomplete_runs(self) -> None:
+        for valid, invalid in (
+            ('"source_branch_identity":"unknown"', '"source_branch_identity":"verified"'),
+            ('"source_branch_identity":"unknown"', '"source_branch_identity":"unknown","distinct_return_sites":true'),
+            ('"handlers_bound":true', '"handlers_bound":false'),
+            ('"invalid_tickets":true', '"invalid_tickets":false'),
+            ('"unhook_pending":true', '"unhook_pending":true,"cross_owner_ticket":true'),
+            ("observed=7 leaves=3 exceptions=4", "observed=7 leaves=4 exceptions=3"),
+            ("op=58 pass=1 status=0", "op=58 pass=0 status=0"),
+            ('"event":"suite"', '"event":"incomplete"'),
+        ):
+            with self.subTest(invalid=invalid):
+                analysis = self._analyze([line.replace(valid, invalid) for line in _passing_lines()])
+                self.assertFalse(analysis.passed)
+                report = analysis.hook_plan_coverage
+                self.assertEqual(report["p1_a"]["aot_exception"]["finally_order"], "not_verified")
+                self.assertEqual(report["p1_a"]["aot_returns"]["source_branch_identity"], "unknown")
+                self.assertEqual(report["p1_b"]["A0"], "not_verified")
+                self.assertEqual(report["p1_b"]["dart_controls"]["stale_ticket"], "not_verified")
+
+    def test_aot_requires_unique_matching_native_plan_install_and_removal(self) -> None:
+        lines = _passing_lines()
+        partial = self._analyze([line for line in lines if '"name":"aot_live"' not in line])
+        live = partial.hook_plan_coverage["scenarios"]["aot_live"]
+        self.assertIsNone(live["receipt"])
+        self.assertFalse(live["behavior_verified"])
+        self.assertIn("target=evaluate install=0 handle=1", live["native"])
+        for valid, invalid in (
+            ("target_id=2 ", "target_id=3 "),  # Same Function as consumer, different plan.
+            ("target=MethodSubject.evaluate", "target=StaticSubject.evaluate"),
+            ("evidence=4", "evidence=2"),
+            ("install=0 handle=1", "install=0 handle=0"),
+            ("removed_mask=0", "removed_mask=1"),
+            ("observed=7 leaves=3 exceptions=4", "observed=7 leaves=4 exceptions=3"),
+            ("op=55 pass=1 status=0", "op=55 pass=0 status=0"),
+        ):
+            with self.subTest(field=valid):
+                invalid_logs = [line.replace(valid, invalid) for line in lines]
+                self.assertFalse(self._analyze(invalid_logs).passed)
+        for index, line in enumerate(lines):
+            if "DartPlantSemantic: target_id=0 " in line:
+                self.assertFalse(self._analyze(lines[:index] + lines[index + 1:]).passed)
+                self.assertFalse(self._analyze(lines + [line]).passed)
+
+    def test_mode_and_runtime_tier_provenance_gate_verification(self) -> None:
+        lines = _passing_lines()
+        metadata = {**_metadata(), "android_api": "37", "guest_qemu": "1", "runtime_tier": "native"}
+        report = self._analyze(lines, metadata)
+        self.assertEqual((report.android_api, report.mode, report.emulator), ("37", "release", True))
+        for mode, tier in (("profile", "native"), ("release", "translated-smoke")):
+            report = analyze_logcat.analyze(
+                "\n".join(lines), metadata, expected_flutter="3.22.3", expected_dart="3.4.4",
+                expected_mode=mode, runtime_tier=tier,
+            )
+            self.assertFalse(report.passed)
+            self.assertFalse(report.hook_plan_coverage["sites"]["dynamic_dispatch"]["behavior_verified"])
 
     def test_hook_plan_requires_callback_and_rollback_proofs(self) -> None:
         for invalid in ('"rollback":0', '"exact_callback_counts":0',
@@ -259,7 +530,7 @@ class AnalyzeLogcatTest(unittest.TestCase):
                              ("positive_no_callbacks_after_unhook", False),
                              ("member_baseline", False), ("member_install", False),
                              ("member_calls", 1), ("member_unhook", False),
-                             ("member_restored", False), ("suspendable_observed", False),
+                             ("member_restored", False), ("suspendable_rewritten", False),
                              ("cooperative_lifecycle", 1), ("inline_leaf_calls", 0),
                              ("direct_calls", 32), ("dynamic_dispatch", 31), ("table_dispatch", 33),
                              ("entry_pair_targets", True), ("entry_pair_targets", 0),
@@ -301,6 +572,10 @@ class AnalyzeLogcatTest(unittest.TestCase):
         self.assertEqual(receipt.verified_scenarios, receipt.required_scenarios)
         self.assertFalse(receipt.requested_scope_verified)
         self.assertFalse(receipt.full_scenario_set_verified)
+        plan = analysis.hook_plan_coverage
+        self.assertTrue(plan["hook_plan_scenario_passed"])
+        self.assertTrue(plan["scenarios"]["aot_consumer"]["scenario_passed"])
+        self.assertFalse(plan["scenarios"]["aot_consumer"]["behavior_verified"])
 
     def test_fixture_receipt_missing_scenario_is_not_verified(self) -> None:
         lines = [
@@ -319,10 +594,43 @@ class AnalyzeLogcatTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary) / "report.json"
             analyze_logcat._write_json(output, analysis)
-            receipt = json.loads(output.read_text())["fixture_coverage"]
+            document = json.loads(output.read_text())
+            receipt = document["fixture_coverage"]
         self.assertTrue(receipt["full_scenario_set_verified"])
         self.assertEqual(receipt["semantic_function_coverage"], "not_established")
         self.assertIn("Semantic function coverage: not established", analyze_logcat._markdown(analysis))
+        plan = document["hook_plan_coverage"]
+        self.assertTrue(plan["scenarios"]["aot_consumer"]["behavior_verified"])
+        self.assertEqual(plan["scenarios"]["aot_recursive"]["receipt"]["exceptions"], 4)
+        self.assertEqual(plan["sites"]["dynamic_dispatch"]["observed"], 32)
+        self.assertEqual(plan["entry_pair"]["distinct_targets"], "not_exercised")
+        summary = aggregate_runtime_reports._summary("Matrix", [document])
+        self.assertIn("verified | not_exercised", summary)
+        self.assertIn("Embedded AOT HookPlan", summary)
+        self.assertIn("Pure Dart semantics", summary)
+        subset = aggregate_runtime_reports._summary("Matrix", [{**document, "test": "method_all",
+            "mode": "profile", "emulator": True, "runtime_tier": "translated-smoke", "android_api": "37",
+            "hook_plan_coverage": {}}])
+        self.assertIn("profile | translated-smoke | 37 | yes | method_all", subset)
+        self.assertIn("Pure Dart semantics", subset)
+        self.assertNotIn("Embedded AOT HookPlan", subset)
+
+    def test_cli_writes_failure_evidence_for_duplicate_nested_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lines = [line.replace('"negative":true', '"negative":false,"negative":true')
+                     if '"name":"aot_live"' in line else line for line in _passing_lines()]
+            (root / "log").write_text("\n".join(lines))
+            (root / "meta").write_text(json.dumps(_metadata()))
+            args = ["analyze_logcat.py", "--log", str(root / "log"), "--metadata", str(root / "meta"),
+                    "--flutter", "3.22.3", "--dart", "3.4.4", "--mode", "release",
+                    "--junit", str(root / "junit.xml"), "--report-json", str(root / "report.json"),
+                    "--summary-md", str(root / "report.md")]
+            with patch.object(sys, "argv", args), redirect_stdout(io.StringIO()):
+                self.assertEqual(analyze_logcat.main(), 1)
+            xml = ET.parse(root / "junit.xml")
+            self.assertIsNotNone(xml.find("./testcase[@name='Scenario aot_live']/failure"))
+            self.assertIn("duplicate event field", (root / "report.json").read_text())
 
     def test_fixture_phase_success_does_not_replace_missing_artifact_event(self) -> None:
         lines = [

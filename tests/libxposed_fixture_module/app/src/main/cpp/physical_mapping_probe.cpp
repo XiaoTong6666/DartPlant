@@ -138,8 +138,19 @@ dartplant_module_physical_mapping_control() {
     const bool distinct_inode =
         fstat(first_fd, &first_stat) == 0 && fstat(second_fd, &second_stat) == 0 &&
         (first_stat.st_dev != second_stat.st_dev || first_stat.st_ino != second_stat.st_ino);
-    void* first = mmap(nullptr, page_size, PROT_READ | PROT_EXEC, MAP_PRIVATE, first_fd, 0);
+    // Leave guard pages on both sides. Otherwise a concurrent loader or
+    // translator allocation can immediately reuse the newly unmapped edge
+    // of the address space before mincore observes the gap.
+    void* span = mmap(nullptr, 3 * page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* first = MAP_FAILED;
+    if (span != MAP_FAILED) {
+        // Replace only the middle page of our own reservation. The second
+        // image still requires a proved hole and MAP_FIXED_NOREPLACE.
+        first = mmap(static_cast<char*>(span) + page_size, page_size, PROT_READ | PROT_EXEC,
+                     MAP_PRIVATE | MAP_FIXED, first_fd, 0);
+    }
     if (first == MAP_FAILED) {
+        if (span != MAP_FAILED) munmap(span, 3 * page_size);
         Record(false, "first_rx_map", 0, false, false, distinct_inode);
         close(first_fd);
         close(second_fd);
@@ -167,6 +178,8 @@ dartplant_module_physical_mapping_control() {
     Record(passed, passed ? "complete" : "remap_or_fingerprint", address, removed, same_va,
            distinct_inode, owner_reconciled);
     if (second != MAP_FAILED) munmap(second, page_size);
+    munmap(span, page_size);
+    munmap(static_cast<char*>(span) + 2 * page_size, page_size);
     close(first_fd);
     close(second_fd);
     return passed ? 1 : 0;

@@ -743,9 +743,15 @@ std::optional<SnapshotIndex> BuildSnapshotIndex(const DartPlantSnapshotIndexInfo
         }
         uint32_t function_kind = 0;
         bool closure_call_entry_only = false;
+        bool is_suspendable = false;
         if (function.struct_size >= kSnapshotFunctionV3Size) {
             function_kind = function.function_kind;
             closure_call_entry_only = function.closure_call_entry_only != 0;
+            if (function.reserved_function_flags[0] > 1) {
+                if (error) *error = "invalid suspendable Function flag";
+                return std::nullopt;
+            }
+            is_suspendable = function.reserved_function_flags[0] != 0;
         }
         uint64_t code_payload_va = 0;
         uint32_t code_instructions_length = 0;
@@ -790,6 +796,7 @@ std::optional<SnapshotIndex> BuildSnapshotIndex(const DartPlantSnapshotIndexInfo
             .code_identity_proof = identity_proof,
             .function_kind = function_kind,
             .closure_call_entry_only = closure_call_entry_only,
+            .is_suspendable = is_suspendable,
         });
     }
     return index;

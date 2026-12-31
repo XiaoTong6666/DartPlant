@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 struct DartPlantRuntime;
-uint64_t RunHookPlanProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_t expected);
+uint64_t RunHookPlanProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_t expected,
+                          int64_t value);
 
 #endif

@@ -58,7 +58,7 @@ the external module's behavior gate. Retirement requires zero rewrite failures.
 Argument rewriting is a separate ABI gate: the observed legacy x1/x2
 locations do not currently decode to the expected Smi arguments in this
 external AOT path. Do not write into unverified locations or claim that this
-fixture tests argument rewriting.
+fixture tests argument rewriting on `instrumentedAdd`.
 The independent external null/bool hooks must match the built-in fixture's
 semantic results: a canonical null passthrough, a second object call overridden
 to null, and two bool results flipped back to their runtime-provided inputs.
@@ -83,13 +83,67 @@ V4 object bridge the callback must fail closed when asked for exception and
 stacktrace objects. This does not replace the embedded P6 exception bridge
 lifetime/object-read tests.
 
-The current external runner reports `dobby_parity_complete=false`. It
-accepts this narrower subset only when every implemented external scenario
-and its native evidence pass; it must never describe the whole embedded
-Dobby corpus as passed. Pending independent external coverage includes
-the original Function's verified argument rewrite, TypeArguments generated
-root relocation, closure/generic and P6 ABI corpus, full exception bridge
-lifetime/object access, and deferred image refresh.
+## External DEFAULT HookPlan
+
+The external suite checks `verifiedAbiDouble` independently of the Smi probe.
+Its exact compiler layout supports a double argument rewrite and a double
+result rewrite on DEFAULT. The primary listener uses a strict HookPlan.
+A second listener exercises the existing method-handle API. The module checks
+current owner evidence and a single proven target before installation.
+
+| Phase | Expected result |
+| --- | --- |
+| Baseline | The app obtains 4.625 for (1.25, 2.5). |
+| Installed | The typed subscription is active with zero hits. |
+| Observed | The first argument increases by 1, the result increases by 10, and the app obtains 16.125. Both listeners see one call. |
+| Shared | After removing the observer, a test alias makes Code ownership ambiguous. The primary stays active with no attributable entry or typed layout. The app obtains 6.25 for (2, 3). |
+| Removed | The inactive handle retains one hit and one leave. Replaying (1.25, 2.5) gives 4.625. |
+
+The runner requires the ordered native receipts and the Dart
+`external_hook_plan` result in the same run window. Inspect
+`hook_plan_coverage.ordinary_default` in the JSON report. The external
+scenario runs as part of the module suite and shares its bootstrap.
+The separate embedded `aot_consumer` uses the app's own host.
+
+Full Dobby parity and whole-function coverage remain open. This probe covers
+one physical target. It provides no independent external evidence for a
+second entry, site filtering, the eliminated inline boundary or suspendable
+entry backup lifetime. Record Native API v2 and translated Dobby separately.
+
+## External async HookPlan
+
+The module suite runs `external_hook_plan_async` through callback ABI 4.
+Build the module with `DARTPLANT_BUILD_DOBBY_ADAPTER=ON` and the vendored
+transactional backend. Native API v2 remains the synchronous host. Its ABI
+provides no guarantee that a backup survives unhook. Entry-only observers
+and suspendable entry callbacks use a private, strict Dobby binding published
+together with the primary host. Translated guests already use that strict
+backend as primary. A module without a retaining host rejects these callbacks.
+
+Strict publication means the original is available before commit. Instruction
+synchronization is recorded separately. The module requests concurrent-safe
+installation first. On older ARM64 kernels lacking SYNC_CORE, only the
+resident entry binding can use a validated, aligned four-byte near branch
+with cache synchronization. This mode requires a resident image and quiescent
+installation and removal. It provides no cross-core pipeline guarantee.
+Retired gates keep their original backup. The public Dobby host retains its
+concurrent-safe requirement.
+
+The fixture checks each of the three physical bindings for both installations.
+A dedicated module function exercises the same backend twice. Its first backup
+must work after removal, during the next installation and after the second
+removal. The app checks read-only observation, argument changes, interleaved
+Futures, errors on both sides of await, repeated traversal, pause, resume,
+cancellation, ticket rejection, pending unhook and restored execution.
+The report requires both binding records, the ten ordered native operations
+and the independent Dart outcome in one window. See
+`hook_plan_coverage.async_entry`. Its `module_backup_lifetime` records the
+replay result independently of `native_v2_backup_lifetime`. The separate
+`resident_entry_sync` field describes the private backend's prepare records.
+Translated guests use the primary backend and report `not_observed` here.
+A2 and A3 use Dart cooperation.
+A4, A5 and unloading executable images during outstanding calls remain outside
+the scope of this test.
 
 Build the external Flutter fixture **before** its module APK: the fixture
 builder emits `external_root_sidecar.h` after the exact `libapp.so` and

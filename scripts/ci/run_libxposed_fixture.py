@@ -4,6 +4,7 @@
 Translated x86_64 Vector provides Java lifecycle injection; its native loader
 cannot see ARM64 guest dlopen, so the guest physical backend is strict Dobby.
 Native ARM64 hosts must instead prove a real Native API v2 initialization.
+The suspendable probes use the module's strict bundled Dobby binding on all hosts.
 """
 
 import argparse
@@ -13,7 +14,8 @@ import time
 import uuid
 from pathlib import Path
 
-from common import COMMON_RUNTIME_SCENARIOS, RUNTIME_SCENARIOS, select_fixture_run_window
+from common import COMMON_RUNTIME_SCENARIOS, HOOK_PLAN_SCENARIOS, RUNTIME_SCENARIOS, select_fixture_run_window
+from hook_plan_evidence import ASYNC_RECEIPTS, aot_native_receipts, async_passed, path_coverage
 from run_flutter_device import _launch_command
 
 TARGET = "dev.dartplant.dartplant_fixture"
@@ -49,6 +51,110 @@ def extract_scenario(logs: str, name: str = "external_module") -> dict | None:
         if event.get("event") == "scenario" and event.get("name") == name:
             events.append(event)
     return events[-1] if events else None
+
+
+def external_hook_plan_evidence(logs: str) -> dict:
+    """Cross-check one DEFAULT subscription inside the selected run window."""
+    native = []
+    outcomes = []
+    for line in logs.splitlines():
+        _, marker, record = line.partition("DARTPLANT_HOST ")
+        if marker and record.startswith(("{event=ordinary_plan", "{event=ordinary_receipt")):
+            native.append(record.rstrip())
+        elif "DARTPLANT_CI " in line:
+            outcome = extract_scenario(line, "external_hook_plan")
+            if outcome is not None:
+                outcomes.append(outcome)
+                native.append("external_hook_plan")
+
+    # The subscription remains active when a late alias suppresses typed
+    # access. Unhook must preserve the original hit and paired exit.
+    plan = "{event=ordinary_plan, state=pass, requested=1, proven=1, targets=1, owner=1}"
+    expected = [plan]
+    for phase, active, installed, ambiguous, hits in (
+        ("installed", 1, 1, 0, 0),
+        ("observed", 1, 1, 0, 1),
+        ("shared", 1, 0, 1, 1),
+        ("removed", 0, 0, 1, 1),
+    ):
+        expected.append(
+            f"{{event=ordinary_receipt, phase={phase}, state=pass, active={active}, "
+            f"installed={installed}, typed={installed}, ambiguous={ambiguous}, "
+            f"hits={hits}, leaves={hits}, exceptions=0}}"
+        )
+    outcome = outcomes[0] if len(outcomes) == 1 else None
+    behavior = (
+        outcome is not None and outcome.get("state") == "pass"
+        and outcome.get("baseline") == 4.625 and outcome.get("modified") == 16.125
+        and outcome.get("shared") == 6.25 and outcome.get("restored") == 4.625
+        and type(outcome.get("probe")) is int and outcome["probe"] == 1
+    )
+    receipts = [record for record in native if record != "external_hook_plan"]
+    return {
+        "entry": "DEFAULT",
+        "receipts": receipts,
+        "receipts_verified": receipts == expected,
+        "application": outcome,
+        "application_verified": behavior,
+        "verified": behavior and native == [*expected, "external_hook_plan"],
+    }
+
+
+def external_async_hook_plan_evidence(logs: str) -> dict:
+    """Verify the two retained bindings, ordered probe operations and final Dart oracle."""
+    bindings = []
+    receipts = []
+    outcomes = []
+    prepares = []
+    for line in logs.splitlines():
+        _, tag, prepare = line.partition("DartPlant: resident entry prepare ")
+        if tag:
+            prepares.append(prepare.rstrip())
+        _, marker, record = line.partition("DARTPLANT_HOST ")
+        if marker and record.startswith("{event=async_binding"):
+            bindings.append((len(receipts), record.rstrip()))
+        elif "DartPlantHookPlan: op=" in line:
+            receipts.extend(aot_native_receipts(line).get("hook_plan_async", []))
+        elif "DARTPLANT_CI " in line:
+            outcome = extract_scenario(line, "external_hook_plan_async")
+            if outcome is not None:
+                outcomes.append((len(receipts), outcome))
+
+    # Each install must have its own proof immediately before its status.
+    bindings_verified = bindings == [
+        (index, f"{{event=async_binding, op={op}, state=pass, targets=3, "
+                "retained=1, strict=1, primary_unchanged=1, backup_replayed=1}")
+        for index, op in ((0, 50), (2, 52))
+    ]
+    outcome = outcomes[0][1] if len(outcomes) == 1 else None
+    verified = (
+        bindings_verified and outcome is not None and outcome.get("state") == "pass"
+        and outcomes[0][0] == len(receipts) and async_passed(outcome, receipts)
+    )
+    # Each installation covers three Dart targets and two native replay cycles.
+    # The translated primary does not run the private resident prepare path.
+    sync = "not_observed"
+    if prepares:
+        sync = "incomplete_or_mixed"
+        for mode, name in ((1, "cache_only"), (2, "sync_core")):
+            if prepares == [f"status=0 sync={mode} bytes=4"] * 10:
+                sync = name
+    return {
+        "backend": "module_strict_bundled_dobby",
+        "module_backup_lifetime": (
+            "verified_after_unhook_and_reinstall" if bindings_verified else "not_verified"
+        ),
+        "resident_entry_sync": sync,
+        "resident_prepare_count": len(prepares),
+        "native_v2_backup_lifetime": "unproven",
+        "bindings": [record for _, record in bindings],
+        "bindings_verified": bindings_verified,
+        "receipts": receipts,
+        "receipts_verified": tuple(receipts) == ASYNC_RECEIPTS,
+        "application": outcome,
+        "verified": verified,
+        **path_coverage({"hook_plan_async": {"behavior_verified": verified}}),
+    }
 
 
 def lifecycle_evidence(logs: str) -> dict[str, bool]:
@@ -215,6 +321,8 @@ def main() -> int:
     closure_receiver = extract_scenario(logs, "external_closure_receiver")
     ordinary_aot = extract_scenario(logs, "external_ordinary_aot")
     late_shared = extract_scenario(logs, "external_late_shared")
+    ordinary_plan = external_hook_plan_evidence(logs)
+    async_plan = external_async_hook_plan_evidence(logs)
     p6_scenario = extract_scenario(logs, "external_p6_abi")
     exception_scenario = extract_scenario(logs, "external_exception")
     object_root_scenario = extract_scenario(logs, "external_object_root_gc")
@@ -300,6 +408,7 @@ def main() -> int:
         and ordinary_aot.get("state") == "pass"
         and ordinary_aot.get("install") == 0
         and ordinary_aot.get("direct") == 16.125
+        and ordinary_aot.get("shared_transition") == 1
         and ordinary_aot.get("after_shared") == 6.25
         and ordinary_aot.get("probe") == 1
         and "event=ordinary_probe, state=pass, enter=1, leave=1, observer=1, failures=0, cleanup=1"
@@ -329,6 +438,7 @@ def main() -> int:
         "closure": closure_verified,
         "advanced_ordinary": ordinary_verified,
         "ordinary_aot": ordinary_verified,
+        "hook_plan_async": async_plan["verified"],
         "live_vm_startup": live_vm_startup_verified,
         "exception": exception_verified_for_runtime,
         "transition": "event=transition, state=pass" in logs,
@@ -408,7 +518,20 @@ def main() -> int:
         "dobby_parity_covered": parity_covered,
         "dobby_parity_missing": parity_missing,
         "dobby_parity_complete": not parity_missing,
+        "hook_plan_coverage": {
+            "consumer": "external_module",
+            "backend": args.expect_backend,
+            "backend_verified": backend_marker in startup_logs,
+            "ordinary_default": ordinary_plan,
+            "async_entry": async_plan,
+            "semantic_function_coverage": "not_established",
+            "scenarios_without_independent_evidence": [
+                name for name in HOOK_PLAN_SCENARIOS if name in parity_missing
+            ],
+        },
         "parity_limitations": [
+            "Suspendable entries rely on module-local bundled Dobby. Native API v2 has no retention contract. "
+            "Cache-only synchronization requires quiescent installation and removal.",
             "external owner-thread argument ABI remains unverified",
             "ordinary strong-result object root relocation and TypeArguments generated-root relocation have separate evidence",
             "basic external exception unwind and P6 exception object access are ported; bridge self-unhook lifetime is not",
@@ -448,7 +571,7 @@ def main() -> int:
         ),
         "java_module_loaded": "event=module_loaded, native_ready=true" in startup_logs,
         "callback_abi_verified": (
-            "event=package_ready, hook=installed, bootstrap=registered, callback_abi=3"
+            "event=package_ready, hook=installed, bootstrap=registered, callback_abi=4"
             in startup_logs
         ),
         "process_alive": TARGET in adb(args.serial, "shell", "ps", "-A", check=False),
@@ -510,6 +633,10 @@ def main() -> int:
             and generic_gc_verified
             and arguments_descriptor_verified
             and p6_verified
+            and ordinary_verified
+            and independent_parity["late_shared"]
+            and ordinary_plan["verified"]
+            and async_plan["verified"]
             and exception_scenario is not None
             and exception_scenario.get("state") == "pass"
             and exception_scenario.get("caught") == 2

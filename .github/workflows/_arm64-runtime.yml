@@ -138,6 +138,7 @@ jobs:
               --metadata "build/ci/runner/$key.json" \
               --flutter "$flutter" \
               --dart "$dart" \
+              --mode "$mode" \
               --test all \
               --runtime-tier native \
               --report-json "build/ci/reports/$key.json" \

@@ -12,6 +12,9 @@
 #include <mutex>
 
 #include "core/internal.h"
+#if defined(DARTPLANT_LSPOSED_BUNDLED_DOBBY)
+const DartPlantHostApi* DartPlantResidentEntryHost();
+#endif
 #include "dartplant/adapters/lsposed_native_api.h"
 #include "dartplant/host_api.h"
 #include "runtime/runtime_internal.h"
@@ -117,7 +120,14 @@ void InstallLsposedHostApi() {
         .unhook = HostUnhook,
         .hook_with_publication = nullptr,
     };
-    dartplant::InstallHostApi(&host_api, dartplant::HostPublicationPolicy::kLocalGate);
+    // Native API v2 makes no post-unhook promise. Keep synchronous hooks on
+    // v2 and publish a separate, module-resident strict binding for entry-only
+    // tail calls. Never toggle the process default around a plan installation.
+    const DartPlantHostApi* suspendable = nullptr;
+#if defined(DARTPLANT_LSPOSED_BUNDLED_DOBBY)
+    suspendable = DartPlantResidentEntryHost();
+#endif
+    dartplant::InstallHostApi(&host_api, dartplant::HostPublicationPolicy::kLocalGate, suspendable);
 }
 
 #if defined(DARTPLANT_FIXED_VM_FAMILY)

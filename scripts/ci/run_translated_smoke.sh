@@ -55,6 +55,7 @@ for manifest in "${manifests[@]}"; do
       --metadata "$output_dir/runner/$key.json" \
       --flutter "$flutter" \
       --dart "$dart" \
+      --mode "$mode" \
       --test normal \
       --runtime-tier translated-smoke \
       --report-json "$output_dir/reports/$key.json" \

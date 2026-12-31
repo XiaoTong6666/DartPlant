@@ -294,6 +294,12 @@ def main() -> int:
                 "guest_abi": guest_abi,
                 "guest_abilist": guest_abilist,
                 "guest_uname_m": guest_uname,
+                "android_api": _capture(
+                    _adb(serial, "shell", "getprop", "ro.build.version.sdk")
+                ).strip(),
+                "guest_qemu": _capture(
+                    _adb(serial, "shell", "getprop", "ro.kernel.qemu")
+                ).strip(),
             }
         )
         if args.runtime_tier == "native" and (

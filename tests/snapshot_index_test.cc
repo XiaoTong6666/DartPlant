@@ -222,6 +222,13 @@ TEST_CASE(SnapshotIndexCopiesExternalRecords) {
     EXPECT_EQ(std::string(fingerprint), copied->fingerprint);
     EXPECT_EQ(DARTPLANT_CODE_IDENTITY_UNIQUE, copied->code_identity_proof);
     EXPECT_EQ(1U, copied->physical_entry_alias_count);
+    EXPECT_FALSE(copied->is_suspendable);
+    function.reserved_function_flags[0] = 1;
+    const auto suspendable = dartplant::BuildSnapshotIndex(source, &error);
+    EXPECT_TRUE(suspendable.has_value());
+    EXPECT_TRUE(suspendable->functions.front().is_suspendable);
+    function.reserved_function_flags[0] = 2;
+    EXPECT_FALSE(dartplant::BuildSnapshotIndex(source, &error).has_value());
 }
 
 TEST_CASE(SnapshotIndexDoesNotInferUniqueIdentityFromOneRecord) {

@@ -50,6 +50,8 @@ typedef struct DartPlantSnapshotFunctionInfo {
     // cached Closure.entry_point (the Function normal entry).
     uint32_t function_kind;
     uint8_t closure_call_entry_only;
+    // Byte 0 is 1 for compiler-proven suspendable Functions. They require
+    // a matching live Function. All other bytes stay zero.
     uint8_t reserved_function_flags[3];
     // V3 append-only Code-payload identity. entry_va/code_size describe the
     // selected entry suffix, while these fields identify the complete Dart

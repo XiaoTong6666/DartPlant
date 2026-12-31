@@ -283,13 +283,124 @@ typedef struct DartPlantCallSite {
     uint32_t offset;
     uint64_t target_va;  // Direct calls only. Dispatch uses the resolved plan target.
 } DartPlantCallSite;
+
+// Independent checks completed before rejection or success. Source bits
+// describe the proven entries. CALLER_IMAGE checks build ID and snapshot
+// hash. The compiler supplies the caller name and inline attribution.
+typedef enum DartPlantCallRelationEvidence {
+    DARTPLANT_RELATION_CURRENT_OWNER = 1u << 0,
+    DARTPLANT_RELATION_LIVE_ENTRY = 1u << 1,
+    DARTPLANT_RELATION_ARTIFACT_ENTRY = 1u << 2,
+    DARTPLANT_RELATION_CALLER_IMAGE = 1u << 3,
+    DARTPLANT_RELATION_CALLER_RANGE = 1u << 4,
+    DARTPLANT_RELATION_CALLER_FINGERPRINT = 1u << 5,
+    DARTPLANT_RELATION_CALL_INSTRUCTION = 1u << 6,
+    DARTPLANT_RELATION_DIRECT_TARGET = 1u << 7,
+    DARTPLANT_RELATION_INLINE_ATTRIBUTION = 1u << 8,
+    // An indirect call can be filtered by return PC at the selected entry.
+    // This proves neither a static destination nor a receiver identity.
+    DARTPLANT_RELATION_DISPATCH_FILTER = 1u << 9,
+} DartPlantCallRelationEvidence;
+
+typedef struct DartPlantCallRelationDiagnostics {
+    uint32_t struct_size;
+    DartPlantResolveStage stage;
+    DartPlantResolveRejectReason reject_reason;
+    DartPlantStatus status;
+    uint32_t evidence_mask;
+    // The plan's owner. Check CURRENT_OWNER before treating it as current.
+    uint64_t runtime_generation;
+    uint64_t engine_incarnation_epoch;
+    uint64_t isolate_group_incarnation_epoch;
+    uint64_t image_id;
+    uint64_t image_incarnation_epoch;
+    uint32_t requested_entry_mask;
+    uint32_t proven_entry_mask;
+    uint32_t ambiguous_entry_mask;
+    uint32_t physical_target_count;
+    uint8_t has_site;
+    DartPlantCallSiteKind site_kind;
+    DartPlantEntryCoverage eliminated_boundary_coverage;
+} DartPlantCallRelationDiagnostics;
+
+// Set struct_size before calling. Pass NULL for site to inspect the existing
+// method or site plan, or pass a candidate site with a method plan. A valid
+// output receives diagnostics even on rejection. OK means there is current,
+// unambiguous entry evidence for the relation. Inspect the entry receipt for
+// absent or unsupported siblings. No lookup, installation or hit is implied.
+DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_diagnose_call_relation(
+    DartPlantRuntime* runtime, const DartPlantHookPlan* plan, const DartPlantCallSite* site,
+    DartPlantCallRelationDiagnostics* out_diagnostics);
+
 // Derive an independent site-scoped plan. The parent plan stays unchanged.
 DARTPLANT_EXPORT DartPlantStatus
 dartplant_runtime_build_site_hook_plan(DartPlantRuntime* runtime, const DartPlantHookPlan* parent,
                                        const DartPlantCallSite* site, DartPlantHookPlan** out_plan);
+// HOOKED reports installation only. Query the semantic receipt for actual hits.
 DARTPLANT_EXPORT DartPlantStatus dartplant_hook_handle_get_site_coverage(
     const DartPlantHookHandle* handle, DartPlantCallSiteKind* kind,
     DartPlantEntryCoverage* coverage);
+
+// Exact compiler exception table for one unique, synchronous DEFAULT entry.
+// Offsets are relative to the normal entry. Supply the entire handler table
+// from the same build. The runtime checks identity, range and fingerprint,
+// but cannot reconstruct the compiler's exception table from raw code.
+typedef struct DartPlantExceptionHandlerEvidence {
+    uint32_t struct_size;
+    const char* build_id;
+    const char* snapshot_hash;
+    const char* library_uri;
+    const char* class_name;
+    const char* function_name;
+    uint64_t entry_va;
+    uint32_t code_size;
+    const char* fingerprint;
+    const uint32_t* offsets;
+    uint32_t offset_count;
+} DartPlantExceptionHandlerEvidence;
+
+// Configure once before installation. Handler-only return paths require
+// additional CFG roots. An existing trampoline cannot be upgraded in place.
+DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_bind_hook_plan_exception_handlers(
+    DartPlantRuntime* runtime, DartPlantHookPlan* plan,
+    const DartPlantExceptionHandlerEvidence* evidence);
+
+// Per-subscription runtime evidence. Set struct_size before querying. Evidence
+// fields never contain HOOKED. Target masks and hits use target_indices from
+// the entry receipt, so an aliased address cannot prove which kind was used.
+// The independent consumer verifies application behavior against its own
+// expectations. No callback count or coverage flag certifies that behavior.
+typedef struct DartPlantSemanticCoverageReceipt {
+    uint32_t struct_size;
+    DartPlantEntryCoverage entry_evidence[DARTPLANT_ENTRY_KIND_COUNT];
+    uint32_t installed_entry_mask;
+    // Active targets with a bound call layout. Individual argument/return
+    // representations and invocation phases still gate typed operations.
+    uint32_t typed_layout_target_mask;
+    uint64_t target_hits[DARTPLANT_ENTRY_KIND_COUNT];
+    // Logical exits include skipped originals. No source branch is inferred.
+    uint64_t leave_count;
+    uint64_t exception_count;
+    uint64_t continuation_events[DARTPLANT_CONTINUATION_CANCEL + 1];
+    uint64_t transformed_values;
+    // site_kind is meaningful only for a site plan. A dispatch hit identifies
+    // the selected caller and target, not the identity of a receiver object.
+    uint8_t has_site;
+    DartPlantCallSiteKind site_kind;
+    DartPlantEntryCoverage site_evidence;
+    uint8_t site_installed;
+    uint64_t site_hits;
+    // INLINE_LEAF attribution comes from the compiler descriptor. site_hits
+    // counts surviving calls. A removed wrapper cannot itself be observed.
+    DartPlantEntryCoverage inline_attribution;
+    DartPlantEntryCoverage eliminated_boundary_coverage;
+} DartPlantSemanticCoverageReceipt;
+
+// Counts are cumulative through quiescent unhook, including after retirement.
+// Serialize queries with handle mutation/release. During concurrent calls the
+// counters are individually sampled. Query at idle for paired totals.
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_handle_get_semantic_coverage(
+    const DartPlantHookHandle* handle, DartPlantSemanticCoverageReceipt* out_receipt);
 
 DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_install_hook_plan(
     DartPlantRuntime* runtime, const DartPlantHookPlan* plan, const DartPlantHookOptions* options,

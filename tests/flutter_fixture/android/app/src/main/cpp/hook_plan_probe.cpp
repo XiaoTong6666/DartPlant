@@ -14,6 +14,7 @@
 #include "dartplant/runtime.h"
 #include "fixture_host.h"
 #include "hook_plan_sites.h"
+#include "member_probe.h"
 
 namespace {
 
@@ -265,26 +266,30 @@ void ReleasePlans() {
 }
 
 DartPlantStatus Build(DartPlantRuntime* runtime, const char* cls, const char* name,
-                      DartPlantHookPlan** output) {
+                      DartPlantHookPlan** output, bool default_only = false) {
     const DartPlantMethodQuery query = {
         sizeof(query),          "package:dartplant_fixture/main.dart", cls, name, "",
         DARTPLANT_ENTRY_DEFAULT};
     DartPlantMethod* method = nullptr;
     auto status = dartplant_runtime_find_method(runtime, &query, &method);
-    if (status == DARTPLANT_OK) {
-        status =
-            dartplant_runtime_build_hook_plan(runtime, method, DARTPLANT_ENTRY_MASK_ALL, output);
-    }
+    if (status == DARTPLANT_OK)
+        status = dartplant_runtime_build_hook_plan(
+            runtime, method,
+            default_only ? 1u << DARTPLANT_ENTRY_DEFAULT : DARTPLANT_ENTRY_MASK_ALL, output);
     dartplant_release_method(method);
     return status;
 }
 
 DartPlantStatus InstallPositive(DartPlantRuntime* runtime, const char* name,
                                 DartPlantHookHandle** output, bool use_vm_adapter = false) {
+    // Typed callbacks consume compiler layouts certified for DEFAULT.
+    // Profile can expose three more aliases at the same address. Their
+    // entry identities do not inherit that certificate. EntryPair exercises
+    // alias deduplication separately.
     DartPlantHookPlan* positive_plan = nullptr;
-    DartPlantStatus status =
-        Build(runtime, std::strcmp(name, "compute") == 0 ? "HookPlanSubject" : "Global", name,
-              &positive_plan);
+    const bool typed = std::strcmp(name, "compute") != 0;
+    DartPlantStatus status = Build(runtime, typed ? "Global" : "HookPlanSubject", name,
+                                   &positive_plan, /*default_only=*/typed);
     if (status != DARTPLANT_OK) {
         __android_log_print(ANDROID_LOG_ERROR, "DartPlantHookPlan",
                             "positive resolve name=%s status=%d error=%s", name, status,
@@ -298,8 +303,9 @@ DartPlantStatus InstallPositive(DartPlantRuntime* runtime, const char* name,
     }
     const DartPlantHookOptions options = {
         sizeof(DartPlantHookOptions), 0, PositiveEnter, PositiveLeave, nullptr, adapter};
-    status = dartplant_runtime_install_hook_plan(runtime, positive_plan, &options,
-                                                 DARTPLANT_HOOK_ALLOW_PARTIAL_COVERAGE, output);
+    const auto policy =
+        typed ? DARTPLANT_HOOK_REQUIRE_ALL_PROVEN : DARTPLANT_HOOK_ALLOW_PARTIAL_COVERAGE;
+    status = dartplant_runtime_install_hook_plan(runtime, positive_plan, &options, policy, output);
     __android_log_print(ANDROID_LOG_INFO, "DartPlantHookPlan",
                         "positive install name=%s status=%d error=%s", name, status,
                         dartplant_last_error());
@@ -313,9 +319,35 @@ struct SiteProbe {
 };
 SiteProbe sites[4];
 
+bool CheckSite(const SiteProbe& probe, unsigned kind, bool installed) {
+    DartPlantSemanticCoverageReceipt receipt{};
+    receipt.struct_size = sizeof(receipt);
+    return dartplant_hook_handle_get_semantic_coverage(probe.handle, &receipt) == DARTPLANT_OK &&
+           receipt.has_site && receipt.site_kind == kind &&
+           receipt.site_evidence == DARTPLANT_COVERAGE_PROVEN &&
+           receipt.site_installed == installed && receipt.site_hits == probe.calls.load() &&
+           receipt.leave_count == receipt.site_hits &&
+           receipt.inline_attribution == (kind == DARTPLANT_SITE_INLINE_LEAF
+                                              ? DARTPLANT_COVERAGE_PROVEN
+                                              : DARTPLANT_COVERAGE_UNKNOWN) &&
+           receipt.eliminated_boundary_coverage == DARTPLANT_COVERAGE_UNSUPPORTED;
+}
+
 bool RemoveSites() {
     bool ok = true;
-    for (auto it = std::rbegin(sites); it != std::rend(sites); ++it) ok = Remove(&it->handle) && ok;
+    for (unsigned i = std::size(sites); i-- > 0;) {
+        auto& probe = sites[i];
+        if (!probe.handle) continue;
+        const bool active = CheckSite(probe, i, true);
+        const bool stopped =
+            dartplant_unhook_handle(probe.handle) == DARTPLANT_OK && CheckSite(probe, i, false);
+        if (active && stopped)
+            __android_log_print(ANDROID_LOG_INFO, "DartPlantHookPlan",
+                                "semantic site=%u installed=1 before=0 observed=%u after=0 "
+                                "inline_attributed=%u boundary_supported=0",
+                                i, probe.calls.load(), unsigned(i == DARTPLANT_SITE_INLINE_LEAF));
+        ok = Remove(&probe.handle) && active && stopped && ok;
+    }
     return ok;
 }
 
@@ -330,13 +362,48 @@ bool InstallSites(DartPlantRuntime* runtime) {
         DartPlantHookPlan* selected = nullptr;
         auto bad = proof;
         bad.fingerprint = "stale";
-        if (dartplant_runtime_build_site_hook_plan(runtime, parent, &bad, &selected) !=
+        DartPlantCallRelationDiagnostics preflight{};
+        preflight.struct_size = sizeof(preflight);
+        if (dartplant_runtime_diagnose_call_relation(runtime, parent, &bad, &preflight) !=
+                DARTPLANT_FINGERPRINT_MISMATCH ||
+            preflight.reject_reason != DARTPLANT_REJECT_ARTIFACT_MISMATCH ||
+            !(preflight.evidence_mask & DARTPLANT_RELATION_CALLER_RANGE) ||
+            (preflight.evidence_mask & DARTPLANT_RELATION_CALLER_FINGERPRINT) ||
+            dartplant_runtime_build_site_hook_plan(runtime, parent, &bad, &selected) !=
                 DARTPLANT_FINGERPRINT_MISMATCH ||
             selected) {
             dartplant_release_hook_plan(selected);
             return false;
         }
+        const bool direct =
+            proof.kind == DARTPLANT_SITE_DIRECT || proof.kind == DARTPLANT_SITE_INLINE_LEAF;
+        const uint32_t required =
+            DARTPLANT_RELATION_CURRENT_OWNER | DARTPLANT_RELATION_CALLER_IMAGE |
+            DARTPLANT_RELATION_CALLER_RANGE | DARTPLANT_RELATION_CALLER_FINGERPRINT |
+            DARTPLANT_RELATION_CALL_INSTRUCTION |
+            (direct ? DARTPLANT_RELATION_DIRECT_TARGET : DARTPLANT_RELATION_DISPATCH_FILTER) |
+            (proof.kind == DARTPLANT_SITE_INLINE_LEAF ? DARTPLANT_RELATION_INLINE_ATTRIBUTION : 0u);
+        constexpr uint32_t sources =
+            DARTPLANT_RELATION_LIVE_ENTRY | DARTPLANT_RELATION_ARTIFACT_ENTRY;
+        if (dartplant_runtime_diagnose_call_relation(runtime, parent, &proof, &preflight) !=
+                DARTPLANT_OK ||
+            !(preflight.evidence_mask & sources) ||
+            (preflight.evidence_mask & ~sources) != required)
+            return false;
         auto status = dartplant_runtime_build_site_hook_plan(runtime, parent, &proof, &selected);
+        DartPlantCallRelationDiagnostics bound{};
+        bound.struct_size = sizeof(bound);
+        if (status == DARTPLANT_OK &&
+            (dartplant_runtime_diagnose_call_relation(runtime, selected, nullptr, &bound) !=
+                 DARTPLANT_OK ||
+             bound.evidence_mask != preflight.evidence_mask || !bound.has_site ||
+             bound.site_kind != proof.kind || bound.physical_target_count != 1 ||
+             bound.eliminated_boundary_coverage != DARTPLANT_COVERAGE_UNSUPPORTED))
+            status = DARTPLANT_PROFILE_MISMATCH;
+        if (status == DARTPLANT_OK)
+            __android_log_print(ANDROID_LOG_INFO, "DartPlantHookPlan",
+                                "relation=%u evidence=%u stale_rejected=1 bound=1",
+                                unsigned(proof.kind), bound.evidence_mask);
         const DartPlantHookOptions options = {
             sizeof(options),
             0,
@@ -355,7 +422,8 @@ bool InstallSites(DartPlantRuntime* runtime) {
         __android_log_print(ANDROID_LOG_INFO, "DartPlantHookPlan",
                             "site=%s kind=%u status=%d coverage=%d", proof.caller, kind, status,
                             coverage);
-        if (status != DARTPLANT_OK || coverage != DARTPLANT_COVERAGE_HOOKED || kind != proof.kind)
+        if (status != DARTPLANT_OK || coverage != DARTPLANT_COVERAGE_HOOKED || kind != proof.kind ||
+            probe.calls != 0 || !CheckSite(probe, kind, true))
             return false;
     }
     return true;
@@ -363,62 +431,6 @@ bool InstallSites(DartPlantRuntime* runtime) {
     (void) runtime;
     return false;
 #endif
-}
-
-struct MemberProbe {
-    const char* cls;
-    const char* name;
-    unsigned first_step;
-    unsigned executions = 1;
-    bool observe = false;
-    std::array<unsigned, 5> events{};
-    DartPlantHookHandle* handle = nullptr;
-    std::atomic_uint32_t calls{0};
-};
-
-MemberProbe members[] = {
-    {"HookPlanMember", "HookPlanMember.seed", 1},
-    {"HookPlanMember", "get:amount", 2},
-    {"HookPlanMember", "set:amount", 3},
-    {"HookPlanMember", "+", 4},
-    {"Global", "hookPlanValue", 5},
-    {"Global", "hookPlanFfi", 8},
-    {"Global", "hookPlanAsync", 5, 2, true},
-    {"Global", "hookPlanSyncStar", 6, 1, true},
-    {"Global", "hookPlanAsyncStar", 7, 2, true},
-};
-
-void MemberEnter(DartPlantInvocation* invocation, void* data) {
-    auto& probe = *static_cast<MemberProbe*>(data);
-    const auto* method = dartplant_invocation_requested_method(invocation);
-    if (!IsPositiveMethod(method, probe.name) || method->record.class_name != probe.cls) {
-        PositiveFailure(probe.name);
-        return;
-    }
-    if (probe.observe != method->function->is_suspendable) PositiveFailure(probe.name);
-    if (probe.observe &&
-        (dartplant_invocation_phase(invocation) != DARTPLANT_INVOCATION_OBSERVE_ENTRY ||
-         dartplant_invocation_skip_original(invocation) != DARTPLANT_INVALID_INVOCATION_PHASE ||
-         dartplant_invocation_call_original(invocation) != DARTPLANT_INVALID_INVOCATION_PHASE ||
-         dartplant_invocation_set_gp_register(invocation, 0, 0) !=
-             DARTPLANT_INVALID_INVOCATION_PHASE)) {
-        PositiveFailure("suspendable observer must be read-only");
-    }
-    ++probe.calls;
-}
-
-bool RemoveMembers() {
-    bool ok = true;
-    for (auto it = std::rbegin(members); it != std::rend(members); ++it) {
-        if (!it->handle) continue;
-        const bool idle = dartplant_hook_handle_is_idle(it->handle);
-        const bool removed = Remove(&it->handle);
-        __android_log_print(removed ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "DartPlantHookPlan",
-                            "remove member=%s calls=%u idle=%d removed=%d error=%s", it->name,
-                            it->calls.load(), idle, removed, removed ? "" : dartplant_last_error());
-        ok = removed && ok;
-    }
-    return ok;
 }
 
 constexpr char kPairUri[] = "package:dartplant_fixture/method_counterexamples.dart";
@@ -446,6 +458,17 @@ void PairEnter(DartPlantInvocation* invocation, void*) {
 }
 
 void PairLeave(DartPlantInvocation*, void*) { ++pair_probe.leaves; }
+
+bool PairReceiptMatches(bool installed) {
+    DartPlantSemanticCoverageReceipt receipt{};
+    receipt.struct_size = sizeof(receipt);
+    return dartplant_hook_handle_get_semantic_coverage(pair_probe.handle, &receipt) ==
+               DARTPLANT_OK &&
+           receipt.installed_entry_mask == (installed ? 3u : 0u) &&
+           receipt.target_hits[0] == pair_probe.normal &&
+           receipt.target_hits[1] == pair_probe.unchecked &&
+           receipt.leave_count == pair_probe.leaves && !receipt.has_site;
+}
 
 uint32_t InstallEntryPair(DartPlantRuntime* runtime) {
     if (pair_probe.handle) return 0;
@@ -476,7 +499,7 @@ uint32_t InstallEntryPair(DartPlantRuntime* runtime) {
     if (status == DARTPLANT_OK && pair_probe.handle)
         status = dartplant_hook_handle_get_coverage(pair_probe.handle, &receipt);
     const bool ok = planned_ok && status == DARTPLANT_OK && pair_probe.handle &&
-                    receipt.installed_entry_mask == mask &&
+                    PairReceiptMatches(true) && receipt.installed_entry_mask == mask &&
                     receipt.physical_target_count == count && receipt.requested_coverage_complete &&
                     !receipt.all_entries_covered;
     __android_log_print(ok ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "DartPlantHookPlan",
@@ -496,80 +519,6 @@ bool CheckEntryPair(uint64_t calls) {
     const auto unchecked = p.targets == 2 ? calls / 2 : 0;
     return p.valid && p.normal == calls - unchecked && p.unchecked == unchecked &&
            p.leaves == calls;
-}
-
-bool InstallMembers(DartPlantRuntime* runtime) {
-    for (auto& probe : members)
-        if (probe.handle != nullptr) return false;
-    for (auto& probe : members) {
-        probe.calls = 0;
-        DartPlantHookPlan* member_plan = nullptr;
-        auto status = Build(runtime, probe.cls, probe.name, &member_plan);
-        DartPlantHookOptions options = {sizeof(options), 0, MemberEnter, nullptr, &probe, nullptr};
-        if (probe.observe && status == DARTPLANT_OK) {
-            const auto rejected = dartplant_runtime_install_hook_plan(
-                runtime, member_plan, &options, DARTPLANT_HOOK_ALLOW_PARTIAL_COVERAGE,
-                &probe.handle);
-            if (rejected != DARTPLANT_UNSUPPORTED_ABI || probe.handle) {
-                dartplant_release_hook_plan(member_plan);
-                RemoveMembers();
-                return false;
-            }
-            options.flags = DARTPLANT_HOOK_OBSERVE_ENTRY;
-            probe.events = {};
-            status = dartplant_hook_plan_observe_continuations(
-                member_plan,
-                [](uint64_t, DartPlantContinuationEvent event, void* data) {
-                    ++static_cast<MemberProbe*>(data)->events[event];
-                },
-                &probe);
-        }
-        if (status == DARTPLANT_OK)
-            status = dartplant_runtime_install_hook_plan(runtime, member_plan, &options,
-                                                         DARTPLANT_HOOK_ALLOW_PARTIAL_COVERAGE,
-                                                         &probe.handle);
-        dartplant_release_hook_plan(member_plan);
-        DartPlantHookCoverageReceipt receipt{};
-        receipt.struct_size = sizeof(receipt);
-        if (status == DARTPLANT_OK)
-            status = dartplant_hook_handle_get_coverage(probe.handle, &receipt);
-        const bool ok = status == DARTPLANT_OK && (receipt.installed_entry_mask & 1u) &&
-                        (!probe.observe || dartplant_hook_handle_set_exception_callback(
-                                               probe.handle, PositiveException, nullptr) ==
-                                               DARTPLANT_UNSUPPORTED_ABI) &&
-                        receipt.installed_entry_mask == receipt.proven_entry_mask;
-        __android_log_print(ok ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, "DartPlantHookPlan",
-                            "member=%s.%s status=%d proven=%x installed=%x targets=%u error=%s",
-                            probe.cls, probe.name, status, receipt.proven_entry_mask,
-                            receipt.installed_entry_mask, receipt.physical_target_count,
-                            ok ? "" : dartplant_last_error());
-        if (!ok) {
-            RemoveMembers();
-            return false;
-        }
-    }
-    return true;
-}
-
-bool CheckMembers(uint64_t step, bool removed) {
-    // Two futures, two traversals, a full Stream and an early cancellation.
-    constexpr unsigned value_calls[] = {0, 0, 0, 0, 0, 1, 3, 4, 4};
-    if (step == 0 || step >= std::size(value_calls)) return false;
-    bool ok = Positive().failures == 0;
-    for (const auto& probe : members) {
-        const auto calls = probe.calls.load();
-        const unsigned expected = std::string_view(probe.name) == "hookPlanValue"
-                                      ? value_calls[step]
-                                      : (step >= probe.first_step ? probe.executions : 0);
-        if (calls != expected || removed != (probe.handle == nullptr) ||
-            (!removed && !dartplant_hook_handle_is_idle(probe.handle))) {
-            __android_log_print(ANDROID_LOG_ERROR, "DartPlantHookPlan",
-                                "member=%s step=%llu calls=%u expected=%u removed=%d", probe.name,
-                                static_cast<unsigned long long>(step), calls, expected, removed);
-            ok = false;
-        }
-    }
-    return ok;
 }
 
 bool RemovePositive() {
@@ -629,9 +578,16 @@ bool EntryOnly(DartPlantHookHandle* handle, uint32_t mask) {
 
 }  // namespace
 
-uint64_t RunHookPlanProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_t expected) {
+uint64_t RunHookPlanProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_t expected,
+                          int64_t value) {
     bool ok = false;
     DartPlantStatus status = DARTPLANT_OK;
+    if (IsMemberOperation(operation)) {
+        if ((operation == 50 || operation == 52) &&
+            dartplant_fixture::InstallLocalGateHost() != DARTPLANT_OK)
+            return 0;
+        return RunMemberProbe(runtime, operation, expected, value, nullptr);
+    }
     const auto primary_options = Options(&enters, true);
     switch (operation) {
     case 0: {
@@ -831,7 +787,11 @@ uint64_t RunHookPlanProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_
     case 24:
         return pair_probe.handle && CheckEntryPair(expected);
     case 25:
-        ok = Remove(&pair_probe.handle);
+        ok = PairReceiptMatches(true);
+        if (dartplant_unhook_handle(pair_probe.handle) != DARTPLANT_OK ||
+            !PairReceiptMatches(false))
+            ok = false;
+        ok = Remove(&pair_probe.handle) && ok;
         break;
     case 26:
         ok = !pair_probe.handle && CheckEntryPair(32);
@@ -840,47 +800,6 @@ uint64_t RunHookPlanProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_
             "EntryPair.take targets=%u normal=%u unchecked=%u leaves=%u restored=%d",
             pair_probe.targets, pair_probe.normal, pair_probe.unchecked, pair_probe.leaves, ok);
         break;
-    case 27: {
-        constexpr std::array<unsigned, 5> counts[] = {
-            {2, 2, 1, 1, 0}, {4, 4, 2, 0, 0}, {4, 3, 1, 0, 1}};
-        for (const auto& probe : members) {
-            if (!probe.observe) continue;
-            const auto& e = probe.events;
-            __android_log_print(
-                ANDROID_LOG_INFO, "DartPlantHookPlan",
-                "continuation=%s suspend=%u resume=%u complete=%u error=%u cancel=%u", probe.name,
-                e[0], e[1], e[2], e[3], e[4]);
-            if (e != counts[probe.first_step - 5] || !probe.handle ||
-                !probe.handle->suspended.empty())
-                return 0;
-        }
-        return 1;
-    }
-    case 28:
-    case 29:
-    case 30: {
-        for (auto& probe : members) {
-            if (!probe.observe || probe.first_step != operation - 23 || !probe.handle) continue;
-            uint64_t ticket = 0;
-            if (!probe.calls ||
-                dartplant_hook_handle_begin_continuation(probe.handle, &ticket) != DARTPLANT_OK)
-                return 0;
-            return ticket;
-        }
-        return 0;
-    }
-    case 31:
-    case 32:
-    case 33:
-    case 34:
-    case 35:
-        for (auto& probe : members) {
-            if (probe.observe && probe.handle && probe.handle->suspended.contains(expected))
-                return dartplant_hook_handle_report_continuation(
-                           probe.handle, expected,
-                           static_cast<DartPlantContinuationEvent>(operation - 31)) == DARTPLANT_OK;
-        }
-        return 0;
     case 36:
     case 37:
     case 38:
@@ -888,29 +807,6 @@ uint64_t RunHookPlanProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_
         __android_log_print(ANDROID_LOG_INFO, "DartPlantHookPlan", "site=%u calls=%u",
                             operation - 36, sites[operation - 36].calls.load());
         return sites[operation - 36].calls;
-    case 22: {
-        unsigned observed = 0;
-        for (const auto& probe : members) {
-            if (!probe.observe) continue;
-            if (!probe.handle || !dartplant_hook_handle_is_active(probe.handle) ||
-                probe.calls != probe.executions || !dartplant_hook_handle_is_idle(probe.handle))
-                return 0;
-            ++observed;
-        }
-        return observed;
-    }
-    case 18:
-        ok = InstallMembers(runtime);
-        break;
-    case 19:
-        ok = CheckMembers(expected, false);
-        break;
-    case 20:
-        ok = RemoveMembers();
-        break;
-    case 21:
-        ok = CheckMembers(8, true);
-        break;
     case 3:
         ok = enters == expected && leaves == expected && observes == expected &&
              aliases == expected / 8 && failures == 0 && default_identities == expected &&

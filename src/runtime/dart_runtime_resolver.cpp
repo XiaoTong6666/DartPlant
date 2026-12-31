@@ -755,6 +755,10 @@ DartPlantStatus ResolveArtifactIndexedRuntimeMethod(
         SetLastError("Dart method was not found in the artifact snapshot index");
         return DARTPLANT_METHOD_NOT_FOUND;
     }
+    if (record->is_suspendable) {
+        SetLastError("suspendable artifact requires a matching live Function");
+        return DARTPLANT_RUNTIME_NOT_READY;
+    }
     if (record->runtime_entry == 0 || record->code_size == 0 || record->fingerprint.empty()) {
         SetLastError("artifact snapshot index record is not runtime-bound");
         return DARTPLANT_PROFILE_MISMATCH;
@@ -855,6 +859,10 @@ DartPlantStatus MergeValidatedArtifactIdentityIntoLiveMethod(const SnapshotIndex
     // Most live Functions do not have a compiler sidecar. Their VM identity
     // remains usable, but no artifact Code-identity claim is synthesized.
     if (artifact == nullptr) return DARTPLANT_OK;
+    if (artifact->is_suspendable && !live_method->function->is_suspendable) {
+        SetLastError("suspendable compiler evidence contradicts the live Function");
+        return DARTPLANT_PROFILE_MISMATCH;
+    }
 
     const uintptr_t live_entry = MethodTarget(live_method);
     const uint32_t live_code_size = MethodCodeSize(live_method);

@@ -32,6 +32,17 @@ void StoreGateState(HostPublicationGate* gate, HostPublicationGateState state) {
     }
 }
 
+// A resident-only entry may have been fetched before restoration. Route
+// that late fetch through its own retained backup, even if the target has
+// since been reinstalled by another owner.
+void BypassRestoredEntry(PublishedHostHook* published) {
+    const auto* host = published->binding;
+    const bool retained = host && host->resident_entry_only && host->retains_backup &&
+                          published->gate.backup && published->ever_published;
+    StoreGateState(&published->gate, retained ? HostPublicationGateState::kBypassBackup
+                                              : HostPublicationGateState::kBypassTarget);
+}
+
 }  // namespace
 
 bool HostBindingSupportsPublishedHooks(const HostApiBinding* binding) {
@@ -129,7 +140,7 @@ DartPlantStatus InstallPublishedHostHook(PublishedHostHook* published, void** ou
                    status == DARTPLANT_HOST_HOOK_FAILED_AFTER_PUBLISHED) {
             published->ever_published = true;
             published->backend_installed = false;
-            StoreGateState(&published->gate, HostPublicationGateState::kBypassTarget);
+            BypassRestoredEntry(published);
         } else {
             StoreGateState(&published->gate, HostPublicationGateState::kFailed);
         }
@@ -225,7 +236,7 @@ uint32_t PublishedHostHookEntrantCount(const PublishedHostHook* published) {
 DartPlantStatus UninstallPublishedHostHook(PublishedHostHook* published) {
     if (published == nullptr) return DARTPLANT_INVALID_ARGUMENT;
     if (!published->backend_installed) {
-        StoreGateState(&published->gate, HostPublicationGateState::kBypassTarget);
+        BypassRestoredEntry(published);
         return DARTPLANT_OK;
     }
     if (!PublishedHostHookEntrantsIdle(published)) {
@@ -244,7 +255,7 @@ DartPlantStatus UninstallPublishedHostHook(PublishedHostHook* published) {
         return DARTPLANT_UNHOOK_FAILED;
     }
     published->backend_installed = false;
-    StoreGateState(&published->gate, HostPublicationGateState::kBypassTarget);
+    BypassRestoredEntry(published);
     return DARTPLANT_OK;
 }
 

@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <dobby.h>
+#if defined(__ANDROID__)
+#include <android/log.h>
+#endif
 
 #include <mutex>
 #include <unordered_map>
@@ -24,7 +27,7 @@ std::unordered_map<void*, OwnedTransaction> g_owned_hooks;
 // recovered by the host's original unhook callback rather than calling a
 // foreign registry entry at this address.
 int Install(void* target, void* replacement, void** backup,
-            const DartPlantHostHookTransaction* publication) {
+            const DartPlantHostHookTransaction* publication, bool resident_entry = false) {
     if (backup != nullptr) *backup = nullptr;
     if (target == nullptr || replacement == nullptr ||
         (publication != nullptr && (publication->struct_size < sizeof(*publication) ||
@@ -50,8 +53,37 @@ int Install(void* target, void* replacement, void** backup,
     };
     DobbyHookResult result{};
     result.struct_size = sizeof(result);
-    if (DobbyPrepareHook(&options, &result) != RS_SUCCESS)
-        return DARTPLANT_HOST_HOOK_FAILED_NEVER_PUBLISHED;
+    int prepared = DobbyPrepareHook(&options, &result);
+#if defined(__ANDROID__) && defined(__aarch64__) && defined(DARTPLANT_BUNDLED_DOBBY)
+    // A resident entry is a single aligned branch. Its closed gate, callable
+    // backup and original target all outlive any stale instruction fetch.
+    // Older kernels may lack expedited SYNC_CORE. Only accept the bundled
+    // backend's single-word transaction for this narrower execution contract.
+    // No retry of a published mutation, ownership conflict or failed commit.
+    if (resident_entry && prepared != RS_SUCCESS && result.status == DOBBY_HOOK_SYNC_UNAVAILABLE &&
+        !result.handle && !result.ever_published && !result.target_may_be_patched) {
+        options.flags = DOBBY_HOOK_VALIDATE_BACKUP;
+        prepared = DobbyPrepareHook(&options, &result);
+    }
+    if (resident_entry) {
+        __android_log_print(prepared == RS_SUCCESS ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR,
+                            "DartPlant", "resident entry prepare status=%u sync=%u bytes=%u",
+                            result.status, unsigned(result.sync_mode), result.patch_size);
+        if (prepared == RS_SUCCESS &&
+            (result.patch_size != sizeof(uint32_t) ||
+             result.selected_branch != DOBBY_BRANCH_REQUIRE_NEAR ||
+             (reinterpret_cast<uintptr_t>(target) & 3u) != 0 ||
+             (result.sync_mode != DOBBY_SYNC_CORE && result.sync_mode != DOBBY_SYNC_CACHE_ONLY))) {
+            DobbyHookResult aborted{};
+            aborted.struct_size = sizeof(aborted);
+            (void) DobbyAbortHook(result.handle, &aborted);
+            return DARTPLANT_HOST_HOOK_FAILED_NEVER_PUBLISHED;
+        }
+    }
+#else
+    (void) resident_entry;
+#endif
+    if (prepared != RS_SUCCESS) return DARTPLANT_HOST_HOOK_FAILED_NEVER_PUBLISHED;
 
     const DobbyHookHandle ticket = result.handle;
     if (ticket == 0 || result.original == nullptr) {
@@ -173,3 +205,20 @@ const DartPlantHostApi kDobbyHostApi = {
 }  // namespace
 
 extern "C" const DartPlantHostApi* dartplant_dobby_host_api(void) { return &kDobbyHostApi; }
+
+#if defined(__ANDROID__) && defined(__aarch64__) && defined(DARTPLANT_BUNDLED_DOBBY) &&            \
+    defined(DOBBY_HOOK_TRANSACTION_API_VERSION)
+// Internal to the resident LSPosed module. The public adapter retains its
+// process-wide concurrent synchronization requirement.
+const DartPlantHostApi* DartPlantResidentEntryHost() {
+    static const DartPlantHostApi api = [] {
+        auto value = kDobbyHostApi;
+        value.hook_with_publication = [](void*, void* target, void* replacement,
+                                         DartPlantHostHookTransaction* tx) {
+            return Install(target, replacement, nullptr, tx, true);
+        };
+        return value;
+    }();
+    return &api;
+}
+#endif

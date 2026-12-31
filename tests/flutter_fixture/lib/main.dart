@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart' show debugPrintDone;
+import 'package:flutter/foundation.dart'
+    show debugPrintDone, kProfileMode, kReleaseMode;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:ffi';
@@ -10,6 +11,7 @@ import 'dartplant_native.dart';
 import 'external_module_native.dart';
 import 'hook_plan_decoy.dart' as decoy;
 import 'method_counterexamples.dart';
+import 'semantic_probe.dart';
 import 'deferred_probe.dart' deferred as deferred_probe;
 import 'package:flutter/services.dart';
 
@@ -31,6 +33,8 @@ const _ciTargetAbi = String.fromEnvironment(
 const _externalModule = bool.fromEnvironment('DARTPLANT_EXTERNAL_MODULE');
 const _ciRuntimeTests = <String, String>{
   ...methodCounterexampleLabels,
+  ...semanticProbeLabels,
+  'hook_plan_async': 'HookPlan · 异步入口、协作事件与结果 A0–A3',
   'hook_plan': 'HookPlan · 方法、异步边界、FFI、派发与回滚',
   'normal': 'instrumentedAdd · ABI 与共享代码',
   'arguments_descriptor': '参数描述符',
@@ -212,29 +216,70 @@ class HookPlanMember {
 // Keep this entry distinct from instrumentedAdd under AOT code deduplication.
 int hookPlanValue(int seed, int delta) => seed + delta * 17 - 51;
 
-// The VM entry observer hands the fixture a numeric ticket. Only this
+// Each execution gets a numeric ticket from its HookPlan. Only this
 // ticket crosses await/yield, never a native invocation or a Dart object.
 enum _Phase { suspend, resume, complete, error, cancel }
 
+// Keep the external callback scoped to this run, including the generator
+// bodies and Future continuations. Never fall back to the embedded library.
+final _asyncProbeKey = Object();
+
+int _asyncProbe(int operation, [int expected = 0, int value = 0]) {
+  if (_externalModule) {
+    final probe = Zone.current[_asyncProbeKey] as int Function(int, int, int);
+    return probe(operation, expected, value);
+  }
+  return DartPlantNative.hookPlanProbe(operation, expected, value);
+}
+
 void _phase(int ticket, _Phase phase) {
-  if (ticket != 0 &&
-      DartPlantNative.hookPlanProbe(31 + phase.index, ticket) != 1) {
+  if (ticket != 0 && _asyncProbe(31 + phase.index, ticket) != 1) {
     throw StateError('HookPlan rejected $phase');
   }
 }
 
+int _emit(int ticket, int value, {bool complete = false}) =>
+    ticket == 0 ? value : _asyncProbe(complete ? 40 : 41, ticket, value);
+
+// The test owns the order in which Futures resume. Keep the target's
+// single-Smi entry ABI unchanged across SDKs.
+class _AsyncGate {
+  final release = Completer<void>();
+  int ticket = 0;
+  bool detached = false;
+
+  Future<int> start(int seed) {
+    _nextGate = this;
+    return hookPlanAsync(seed);
+  }
+}
+
+_AsyncGate? _nextGate;
+
 @pragma('vm:entry-point')
 @pragma('vm:never-inline')
 Future<int> hookPlanAsync(int seed) async {
-  final ticket = DartPlantNative.hookPlanProbe(28);
-  _phase(ticket, _Phase.suspend);
+  final gate = _nextGate;
+  _nextGate = null;
+  final ticket = _asyncProbe(28);
+  gate?.ticket = ticket;
   try {
-    await Future<void>.value();
+    if (seed < -10) throw ArgumentError.value(seed, 'before');
+    _phase(ticket, _Phase.suspend);
+    await (gate?.release.future ?? Future<void>.value());
+    if (gate != null && gate.detached) {
+      // The entry rewrite already happened. An expired ticket must no
+      // longer transform the result, even if the producer still has it.
+      final result = hookPlanValue(seed, 13);
+      if (_asyncProbe(57, ticket, result) != 1) {
+        throw StateError('HookPlan admitted a retired ticket');
+      }
+      return result;
+    }
     _phase(ticket, _Phase.resume);
-    if (seed < 0) throw ArgumentError.value(seed);
+    if (seed < 0) throw ArgumentError.value(seed, 'after');
     final result = hookPlanValue(seed, 13);
-    _phase(ticket, _Phase.complete);
-    return result;
+    return _emit(ticket, result, complete: true);
   } catch (_) {
     _phase(ticket, _Phase.error);
     rethrow;
@@ -245,13 +290,11 @@ Future<int> hookPlanAsync(int seed) async {
 @pragma('vm:never-inline')
 Iterable<int> hookPlanSyncStar(int seed) sync* {
   // A new execution begins on each traversal of the same Iterable.
-  final ticket = DartPlantNative.hookPlanProbe(29);
-  _phase(ticket, _Phase.suspend);
-  yield seed;
+  final ticket = _asyncProbe(29);
+  yield _emit(ticket, seed);
   _phase(ticket, _Phase.resume);
   final next = hookPlanValue(seed, 2);
-  _phase(ticket, _Phase.suspend);
-  yield next;
+  yield _emit(ticket, next);
   _phase(ticket, _Phase.resume);
   _phase(ticket, _Phase.complete);
 }
@@ -259,22 +302,135 @@ Iterable<int> hookPlanSyncStar(int seed) sync* {
 @pragma('vm:entry-point')
 @pragma('vm:never-inline')
 Stream<int> hookPlanAsyncStar(int seed) async* {
-  final ticket = DartPlantNative.hookPlanProbe(30);
-  var completed = false;
+  final ticket = _asyncProbe(30);
+  var terminal = _Phase.cancel;
   try {
-    _phase(ticket, _Phase.suspend);
-    yield seed;
+    yield _emit(ticket, seed);
     _phase(ticket, _Phase.resume);
+    if (seed < 0) throw ArgumentError.value(seed, 'stream');
     _phase(ticket, _Phase.suspend);
     await Future<void>.value();
     _phase(ticket, _Phase.resume);
     final next = hookPlanValue(seed, 5);
-    _phase(ticket, _Phase.suspend);
-    yield next;
+    yield _emit(ticket, next);
     _phase(ticket, _Phase.resume);
-    completed = true;
+    terminal = _Phase.complete;
+  } catch (_) {
+    terminal = _Phase.error;
+    rethrow;
   } finally {
-    _phase(ticket, completed ? _Phase.complete : _Phase.cancel);
+    _phase(ticket, terminal);
+  }
+}
+
+Future<bool> _plainAsyncResults() async {
+  final result = await hookPlanAsync(5);
+  final iterable = hookPlanSyncStar(40).join(',');
+  final stream = await hookPlanAsyncStar(50).join(',');
+  return result == 175 && iterable == '40,23' && stream == '50,84';
+}
+
+Future<bool> _futureError(int seed, int expected, String phase) async {
+  try {
+    await hookPlanAsync(seed);
+    return false;
+  } on ArgumentError catch (error) {
+    return error.name == phase && error.invalidValue == expected;
+  }
+}
+
+Future<bool> _pausedStream() async {
+  // StreamIterator pauses the subscription between successful moveNext
+  // calls. Check the producer has not reported RESUME while paused.
+  final iterator = StreamIterator(hookPlanAsyncStar(50));
+  try {
+    if (!await iterator.moveNext() || iterator.current != 81) return false;
+    await Future<void>.delayed(Duration.zero);
+    final paused = _asyncProbe(54) == 1;
+    final second = await iterator.moveNext() && iterator.current == 115;
+    return !await iterator.moveNext() && second && paused;
+  } finally {
+    await iterator.cancel();
+  }
+}
+
+Future<bool> _streamError() async {
+  final yielded = <int>[];
+  try {
+    await for (final value in hookPlanAsyncStar(-2)) {
+      yielded.add(value);
+    }
+    return false;
+  } on ArgumentError catch (error) {
+    return yielded.join(',') == '29' &&
+        error.name == 'stream' &&
+        error.invalidValue == -1;
+  }
+}
+
+Future<void> _runHookPlanAsyncProof() async {
+  final checks = <String, bool>{};
+  try {
+    checks['baseline'] = await _plainAsyncResults();
+    if (_asyncProbe(50) != 1) {
+      checks['observe_only'] = false;
+      return;
+    }
+    try {
+      checks['observe_only'] =
+          await _plainAsyncResults() && _asyncProbe(51) == 1;
+    } finally {
+      if (_asyncProbe(20) != 1) {
+        checks['observe_only'] = false;
+      }
+    }
+    checks['install'] = _asyncProbe(52) == 1;
+    if (!checks['install']!) return;
+    try {
+      final first = _AsyncGate(), second = _AsyncGate();
+      final slow = first.start(10);
+      final fast = second.start(20);
+      final foreign = _asyncProbe(53, first.ticket) == 1;
+      second.release.complete();
+      final fastResult = await fast;
+      final duplicate = _asyncProbe(53, second.ticket, 1) == 1;
+      first.release.complete();
+      final slowResult = await slow;
+      checks['invalid_tickets'] = foreign && duplicate;
+      checks['interleaved'] = first.ticket != 0 &&
+          second.ticket != 0 &&
+          first.ticket != second.ticket &&
+          slowResult == 191 &&
+          fastResult == 201;
+      checks['before_await_error'] = await _futureError(-21, -20, 'before');
+      checks['after_await_error'] = await _futureError(-1, -2, 'after');
+      final values = hookPlanSyncStar(40);
+      final firstPass = values.join(','), secondPass = values.join(',');
+      checks['repeated_iterable'] =
+          firstPass == '61,44' && secondPass == '61,44';
+      checks['stream_pause_resume'] = await _pausedStream();
+      checks['stream_cancel'] = await hookPlanAsyncStar(60).first == 91;
+      checks['stream_error'] = await _streamError();
+      checks['event_counts'] = _asyncProbe(55) == 1;
+      final pending = _AsyncGate();
+      final result = pending.start(70);
+      pending.detached = _asyncProbe(56, pending.ticket) == 1;
+      pending.release.complete();
+      checks['unhook_pending'] = await result == 241 && pending.detached;
+    } finally {
+      if (_asyncProbe(20) != 1) {
+        checks['unhook_pending'] = false;
+      }
+    }
+    checks['restored'] = await _plainAsyncResults() && _asyncProbe(58) == 1;
+  } catch (error) {
+    debugPrint('HookPlan async failed: $error');
+    checks['unexpected_error'] = false;
+  } finally {
+    _ciScenario(
+        _externalModule ? 'external_hook_plan_async' : 'hook_plan_async',
+        checks.containsKey('restored') && checks.values.every((ok) => ok),
+        checks);
   }
 }
 
@@ -283,8 +439,8 @@ Stream<int> hookPlanAsyncStar(int seed) async* {
 int hookPlanFfi(int seed) => seed * 11 + 1;
 
 Future<bool> _memberCalls({bool trace = false}) async {
-  // Observe the method once on entry. Resumption and repeated iteration
-  // must only affect the counts of the synchronous work inside the body.
+  // One native argument rewrite per entry. Each traversal transforms
+  // its own yields, including the first value before cancellation.
   bool checkpoint(int n) => !trace || DartPlantNative.hookPlanProbe(19, n) == 1;
   final member = HookPlanMember.seed(4);
   var ok = checkpoint(1);
@@ -299,19 +455,21 @@ Future<bool> _memberCalls({bool trace = false}) async {
     await hookPlanAsync(-1);
     return false;
   } on ArgumentError catch (error) {
-    ok = error.invalidValue == -1 && ok;
+    ok = error.invalidValue == (trace ? -2 : -1) && ok;
   }
   final result = await pending;
-  ok = checkpoint(5) && result == 202 && ok;
+  ok = checkpoint(5) && result == (trace ? 213 : 202) && ok;
   final values = hookPlanSyncStar(result);
-  ok = values.join(',') == '202,185' &&
-      values.last == 185 &&
+  ok = values.join(',') == (trace ? '234,217' : '202,185') &&
+      values.last == (trace ? 217 : 185) &&
       checkpoint(6) &&
       ok;
   final stream = await hookPlanAsyncStar(result).toList();
-  ok = await hookPlanAsyncStar(result).first == result && ok;
-  ok = stream.join(',') == '202,236' && checkpoint(7) && ok;
-  final callback = Pointer.fromFunction<Int64 Function(Int64)>(hookPlanFfi, -1);
+  ok = await hookPlanAsyncStar(result).first == (trace ? 244 : 202) && ok;
+  ok = stream.join(',') == (trace ? '244,278' : '202,236') &&
+      checkpoint(7) &&
+      ok;
+  final callback = Pointer.fromFunction<Int64 Function(Int64)>(hookPlanFfi, 0);
   final ffi = callback.asFunction<int Function(int)>()(4);
   return checkpoint(8) && ffi == 45 && ok;
 }
@@ -386,14 +544,14 @@ Future<void> _runHookPlanProof() async {
   final memberBaseline = await _memberCalls();
   final memberInstall =
       memberBaseline && DartPlantNative.hookPlanProbe(18) == 1;
-  var suspendObserved = false;
+  var suspendRewritten = false;
   var lifecycle = false;
   var memberCalls = false;
   var memberUnhook = false;
   if (memberInstall) {
     try {
       memberCalls = await _memberCalls(trace: true);
-      suspendObserved = DartPlantNative.hookPlanProbe(22) == 3;
+      suspendRewritten = DartPlantNative.hookPlanProbe(22) == 3;
       lifecycle = DartPlantNative.hookPlanProbe(27) == 1;
     } finally {
       memberUnhook = DartPlantNative.hookPlanProbe(20) == 1;
@@ -443,7 +601,7 @@ Future<void> _runHookPlanProof() async {
           positiveCallbacks == 1 &&
           positiveUnhook == 1 &&
           positiveNoCallbacks &&
-          suspendObserved &&
+          suspendRewritten &&
           memberCalls &&
           memberRestored &&
           pairCalls &&
@@ -477,7 +635,7 @@ Future<void> _runHookPlanProof() async {
         'positive_no_callbacks_after_unhook': positiveNoCallbacks,
         'member_baseline': memberBaseline,
         'member_install': memberInstall,
-        'suspendable_observed': suspendObserved,
+        'suspendable_rewritten': suspendRewritten,
         'member_calls': memberCalls,
         'member_unhook': memberUnhook,
         'member_restored': memberRestored,
@@ -1445,6 +1603,7 @@ Future<void> main() async {
       final ordinaryMarkSharedEntry =
           report?['ordinaryMarkShared'] as int? ?? 0;
       final ordinaryProbeEntry = report?['ordinaryProbe'] as int? ?? 0;
+      final asyncProbeEntry = report?['asyncProbe'] as int? ?? 0;
       final externalExceptionBaseline =
           entry != 0 ? externalThrowingProbe(1) : -1;
       final bootstrap = entry == 0 ? 0 : ExternalModuleNative.bootstrap(entry);
@@ -1592,6 +1751,7 @@ Future<void> main() async {
             'probe': externalClosureProbe,
           });
 
+      final externalBaseline = verifiedAbiDouble(1.25, 2.5);
       final externalOrdinaryInstall =
           bootstrap == 1 && ordinaryInstallEntry != 0
               ? ExternalModuleNative.ordinaryInstall(ordinaryInstallEntry)
@@ -1608,11 +1768,25 @@ Future<void> main() async {
           externalOrdinaryShared == 1 && ordinaryProbeEntry != 0
               ? ExternalModuleNative.ordinaryProbe(ordinaryProbeEntry)
               : 0;
+      final externalRestored =
+          externalOrdinaryProbe == 1 ? verifiedAbiDouble(1.25, 2.5) : 0.0;
       final externalOrdinaryPassed = externalOrdinaryInstall == 0 &&
           externalOrdinaryDirect == 16.125 &&
           externalOrdinaryShared == 1 &&
           externalOrdinaryAfterShared == 6.25 &&
           externalOrdinaryProbe == 1;
+      _ciScenario(
+          'external_hook_plan',
+          externalOrdinaryPassed &&
+              externalBaseline == 4.625 &&
+              externalRestored == externalBaseline,
+          {
+            'baseline': externalBaseline,
+            'modified': externalOrdinaryDirect,
+            'shared': externalOrdinaryAfterShared,
+            'restored': externalRestored,
+            'probe': externalOrdinaryProbe,
+          });
       _ciScenario('external_ordinary_aot', externalOrdinaryPassed, {
         'install': externalOrdinaryInstall,
         'direct': externalOrdinaryDirect,
@@ -1624,6 +1798,13 @@ Future<void> main() async {
         'transition': externalOrdinaryShared,
         'typed_after_shared': externalOrdinaryAfterShared,
       });
+      if (bootstrap == 1 && asyncProbeEntry != 0) {
+        await runZoned(_runHookPlanAsyncProof, zoneValues: {
+          _asyncProbeKey: ExternalModuleNative.asyncProbe(asyncProbeEntry),
+        });
+      } else {
+        _ciScenario('external_hook_plan_async', false, {'baseline': false});
+      }
       final p6BaselineInt64 =
           bootstrap == 1 ? verifiedAbiInt64(100000000, 7) : 0;
       final p6BaselineStack =
@@ -1988,6 +2169,8 @@ Future<void> main() async {
                 _ciScenarioResults['external_generic_closure'] == true &&
                 _ciScenarioResults['external_generic_gc'] == true &&
                 _ciScenarioResults['external_closure_receiver'] == true &&
+                _ciScenarioResults['external_hook_plan'] == true &&
+                _ciScenarioResults['external_hook_plan_async'] == true &&
                 _ciScenarioResults['external_ordinary_aot'] == true &&
                 _ciScenarioResults['external_late_shared'] == true &&
                 _ciScenarioResults['external_p6_abi'] == true &&
@@ -2016,6 +2199,7 @@ Future<void> main() async {
     'dart_runtime': Platform.version.split(' ').first,
     'abi': _ciTargetAbi,
     'dart_ffi_abi': Abi.current().toString(),
+    'mode': kProfileMode ? 'profile' : (kReleaseMode ? 'release' : 'debug'),
   });
 
   // Top-level tear-offs are lazily initialized. Force this generic implicit
@@ -2146,6 +2330,10 @@ Future<void> main() async {
     });
 
     if (wants('hook_plan')) await _runHookPlanProof();
+    if (wants('hook_plan_async')) await _runHookPlanAsyncProof();
+    for (final name in semanticProbeLabels.keys) {
+      if (wants(name)) runSemanticProbe(name, _ciScenario);
+    }
 
     final p6BaselineInt64 = verifiedAbiInt64(100000000, 7);
     final p6BaselineStack = verifiedAbiEntryStack(1, 2, 3, 4, 5, 6, 7, 8);

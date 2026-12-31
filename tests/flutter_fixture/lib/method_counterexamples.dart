@@ -243,8 +243,10 @@ class MethodMembers {
   @pragma('vm:entry-point')
   MethodMembers(this._value);
   @pragma('vm:entry-point')
+  @pragma('vm:never-inline')
   MethodMembers.named(int value) : this(value + 10);
   @pragma('vm:entry-point')
+  @pragma('vm:never-inline')
   factory MethodMembers.checked(int value) {
     if (value < 0) throw ArgumentError.value(value);
     return MethodMembers.named(value);
@@ -254,12 +256,14 @@ class MethodMembers {
   int writes = 0;
 
   @pragma('vm:entry-point')
+  @pragma('vm:never-inline')
   int get value {
     ++reads;
     return _value;
   }
 
   @pragma('vm:entry-point')
+  @pragma('vm:never-inline')
   set value(int next) {
     ++writes;
     _value = next;
@@ -270,10 +274,12 @@ class MethodMembers {
   @pragma('vm:entry-point')
   void operator []=(int index, int value) => this.value = value - index;
   @pragma('vm:entry-point')
+  @pragma('vm:never-inline')
   int operator +(MethodMembers other) => _value + other._value;
   @pragma('vm:entry-point')
   int operator -() => -_value;
   @pragma('vm:entry-point')
+  @pragma('vm:never-inline')
   int call(int value) => _value * value;
 }
 
@@ -373,6 +379,7 @@ class MethodGeneric<T extends num> {
   }
 
   @pragma('vm:entry-point')
+  @pragma('vm:never-inline')
   (T, U) pair<U>(U other) => (value, other);
 }
 

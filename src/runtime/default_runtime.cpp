@@ -259,7 +259,8 @@ bool SameSnapshotFunction(const DartPlantSnapshotFunctionInfo& left,
            left.code_identity_proof == right.code_identity_proof &&
            left.physical_entry_alias_count == right.physical_entry_alias_count &&
            left.function_kind == right.function_kind &&
-           left.closure_call_entry_only == right.closure_call_entry_only;
+           left.closure_call_entry_only == right.closure_call_entry_only &&
+           left.reserved_function_flags[0] == right.reserved_function_flags[0];
 }
 
 bool SameSnapshotIndex(const DartPlantSnapshotIndexInfo* left,
@@ -432,7 +433,8 @@ DartPlantStatus BindArtifactIndexIfReady(DartPlantRuntime* runtime,
                 current.code_identity_proof != function.code_identity_proof ||
                 current.physical_entry_alias_count != function.physical_entry_alias_count ||
                 current.function_kind != function.function_kind ||
-                current.closure_call_entry_only != function.closure_call_entry_only) {
+                current.closure_call_entry_only != function.closure_call_entry_only ||
+                current.reserved_function_flags[0] != function.reserved_function_flags[0]) {
                 SetLastError(
                     "embedded artifact bundles disagree about one logical Function identity");
                 return DARTPLANT_METADATA_INVALID;
@@ -831,8 +833,7 @@ DartPlantStatus dartplant_hook_handle_set_exception_callback(DartPlantHookHandle
     if (handle == nullptr || handle->listeners.empty() || handle->removed) {
         return DARTPLANT_INVALID_ARGUMENT;
     }
-    if (callback &&
-        handle->listeners.front()->record->options.flags == DARTPLANT_HOOK_OBSERVE_ENTRY)
+    if (callback && dartplant::IsSuspendableEntry(handle->listeners.front()->record->options.flags))
         return DARTPLANT_UNSUPPORTED_ABI;
     for (auto* listener : handle->listeners) {
         listener->record->exception_user_data.store(user_data, std::memory_order_release);

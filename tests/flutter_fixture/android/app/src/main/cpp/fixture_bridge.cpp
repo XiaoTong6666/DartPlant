@@ -25,6 +25,7 @@
 #include "runtime/flutter_snapshot_internal.h"
 #include "runtime/runtime_internal.h"
 #include "runtime/snapshot_index.h"
+#include "semantic_probe.h"
 #include "simple_facade_consumer.h"
 #include "vm/abi/resolver.h"
 #include "vm/live_vm_internal.h"
@@ -3210,8 +3211,13 @@ dartplant_fixture_simple_facade_stage2() {
 }
 
 extern "C" __attribute__((visibility("default"))) uint64_t
-dartplant_fixture_hook_plan_probe(uint32_t operation, uint64_t expected) {
-    return RunHookPlanProbe(g_runtime, operation, expected);
+dartplant_fixture_hook_plan_probe(uint32_t operation, uint64_t expected, int64_t value) {
+    return RunHookPlanProbe(g_runtime, operation, expected, value);
+}
+
+extern "C" __attribute__((visibility("default"))) uint64_t
+dartplant_fixture_semantic_probe(uint32_t operation, uint32_t target) {
+    return RunSemanticProbe(g_runtime, operation, target);
 }
 
 extern "C" __attribute__((visibility("default"))) int32_t

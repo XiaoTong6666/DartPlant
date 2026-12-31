@@ -37,6 +37,8 @@ typedef enum DartPlantHookCoveragePolicy {
     DARTPLANT_HOOK_ALLOW_PARTIAL_COVERAGE,
 } DartPlantHookCoveragePolicy;
 
+// Legacy entry/install receipt. HOOKED means subscribed. Neither completion
+// flag implies a callback ran, or that an application-level result was verified.
 typedef struct DartPlantHookCoverageReceipt {
     uint32_t struct_size;
     uint32_t requested_entry_mask;
@@ -75,6 +77,18 @@ dartplant_hook_handle_begin_continuation(DartPlantHookHandle* handle, uint64_t* 
 DARTPLANT_EXPORT DartPlantStatus dartplant_hook_handle_report_continuation(
     DartPlantHookHandle* handle, uint64_t ticket, DartPlantContinuationEvent event);
 
+// Optional value hook for a cooperating Dart producer. Configure after
+// observe_continuations, before installation. Uses the same user_data.
+// A yielded value suspends the ticket. A completed Future consumes it.
+// Only the scalar crosses this API. Failures leave *value unchanged.
+typedef int64_t (*DartPlantContinuationInt64Callback)(uint64_t ticket,
+                                                      DartPlantContinuationEvent event,
+                                                      int64_t value, void* user_data);
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_plan_transform_continuation_int64(
+    DartPlantHookPlan* plan, DartPlantContinuationInt64Callback callback);
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_handle_report_continuation_int64(
+    DartPlantHookHandle* handle, uint64_t ticket, DartPlantContinuationEvent event, int64_t* value);
+
 typedef void (*DartPlantInvocationCallback)(DartPlantInvocation* invocation, void* user_data);
 typedef void (*DartPlantExceptionCallback)(DartPlantInvocation* invocation, void* user_data);
 
@@ -88,6 +102,11 @@ typedef enum DartPlantHookFlags {
     // VM adapter, skip or call_original. Resume is not a new invocation.
     // Requires DARTPLANT_HOST_RETAINS_BACKUP and a resident target image.
     DARTPLANT_HOOK_OBSERVE_ENTRY = 1u << 1,
+    // Live suspendable Function with a verified call layout and retained
+    // backup. on_enter can rewrite scalar arguments. The original runs once
+    // after on_enter. Use continuation events for yields, completion and errors.
+    // No synchronous leave, skip, call_original, VM adapter or raw writes.
+    DARTPLANT_HOOK_SUSPENDABLE_ENTRY = 1u << 2,
 } DartPlantHookFlags;
 
 typedef struct DartPlantHookOptions {

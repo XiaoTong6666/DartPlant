@@ -130,6 +130,26 @@ TEST_CASE(Arm64ReturnGraphDoesNotClaimUnreachableSiblingRet) {
     EXPECT_EQ(0x100cULL, static_cast<unsigned long long>(returns[0].address));
 }
 
+TEST_CASE(Arm64ReturnGraphRequiresProvenHandlerRootsAndDeduplicatesExits) {
+    // Normal return, unrelated sibling, then a handler with a shared exit
+    // and a handler-only exit.
+    const std::array<uint32_t, 4> code = {0xd65f03c0U, 0xd65f03c0U, 0x54ffffc0U, 0xd65f03c0U};
+    std::vector<dartplant::Arm64ReturnPatch> returns;
+    const auto collect = [&](std::initializer_list<uint32_t> roots) {
+        return dartplant::CollectReachableArm64Returns(
+            reinterpret_cast<const uint8_t*>(code.data()), sizeof(code), 0x1000, &returns, roots);
+    };
+    EXPECT_TRUE(collect({}));
+    EXPECT_EQ(1U, returns.size());
+    EXPECT_TRUE(collect({8, 8}));
+    EXPECT_EQ(2U, returns.size());
+    EXPECT_EQ(0x1000U, returns[0].address);
+    EXPECT_EQ(0x100cU, returns[1].address);
+    EXPECT_FALSE(collect({0}));
+    EXPECT_FALSE(collect({9}));
+    EXPECT_FALSE(collect({16}));
+}
+
 TEST_CASE(Arm64ReturnGraphKeepsSharedBodyRetWhenReachable) {
     // A conditional entry can legitimately converge with another entry/body.
     // Both reachable return paths belong to this invocation and must be patched.
@@ -876,4 +896,90 @@ TEST_CASE(AddressHookRejectsNonExecutableRange) {
     EXPECT_EQ(DARTPLANT_ADDRESS_OUTSIDE_EXECUTABLE,
               dartplant_hook_address(&query, reinterpret_cast<void*>(Replacement), &backup, &hook));
     EXPECT_EQ(0, g_hook_calls);
+}
+TEST_CASE(SuspendableBindingRequiresStrictRetentionAndStaysWithItsPrimary) {
+    using namespace dartplant;
+    ContextHostState first, second;
+    const DartPlantHostApi primary{sizeof(DartPlantHostApi),
+                                   DARTPLANT_HOST_API_VERSION,
+                                   &first,
+                                   ContextHook,
+                                   ContextUnhook,
+                                   nullptr};
+    const auto publish = [](void*, void*, void*, DartPlantHostHookTransaction*) { return -1; };
+    DartPlantHostApi alternate{sizeof(DartPlantHostApi),
+                               DARTPLANT_HOST_API_VERSION,
+                               &second,
+                               ContextHook,
+                               ContextUnhook,
+                               publish,
+                               DARTPLANT_HOST_RETAINS_BACKUP};
+    for (auto invalid : {0, 1, 2, 3}) {
+        auto incomplete = alternate;
+        if (invalid == 0) incomplete.flags = 0;
+        if (invalid == 1) incomplete.struct_size = DARTPLANT_HOST_API_LEGACY_SIZE;
+        if (invalid == 2) incomplete.hook_with_publication = nullptr;
+        if (invalid == 3) incomplete.unhook = nullptr;
+        InstallHostApi(&primary, HostPublicationPolicy::kLocalGate, &incomplete);
+        const auto* host = State().host.binding.load();
+        EXPECT_EQ(host, SelectCallbackHost(host, DARTPLANT_HOOK_OBSERVE_ENTRY));
+        EXPECT_FALSE(host->retains_backup);
+    }
+
+    InstallHostApi(&primary, HostPublicationPolicy::kLocalGate, &alternate);
+    const auto* current = State().host.binding.load();
+    EXPECT_EQ(current, SelectCallbackHost(current, 0));
+    EXPECT_EQ(current, SelectCallbackHost(current, DARTPLANT_HOOK_ALLOW_SHARED_CODE));
+    const auto* saved = SelectCallbackHost(current, DARTPLANT_HOOK_SUSPENDABLE_ENTRY);
+    EXPECT_TRUE(saved && saved != current);
+    EXPECT_EQ(saved, SelectCallbackHost(current, DARTPLANT_HOOK_OBSERVE_ENTRY));
+    EXPECT_TRUE(saved->retains_backup && saved->resident_entry_only);
+    EXPECT_TRUE(saved->publication_policy == HostPublicationPolicy::kStrict);
+    EXPECT_FALSE(current->retains_backup);
+    alternate.user_data = &first;
+    InstallHostApi(&primary);
+    const auto* next = State().host.binding.load();
+    EXPECT_EQ(next, SelectCallbackHost(next, DARTPLANT_HOOK_SUSPENDABLE_ENTRY));
+    ClearHostApi(current);
+    EXPECT_EQ(next, State().host.binding.load());
+    EXPECT_EQ(0, saved->unhook(saved->user_data, &first));
+    EXPECT_EQ(0, first.unhook_calls);
+    EXPECT_EQ(1, second.unhook_calls);
+    ClearHostApi(next);
+    EXPECT_EQ(nullptr,
+              SelectCallbackHost(State().host.binding.load(), DARTPLANT_HOOK_OBSERVE_ENTRY));
+}
+
+TEST_CASE(RetiredResidentEntryUsesItsOwnRetainedBackupForLateFetch) {
+    using namespace dartplant;
+    for (bool resident : {false, true}) {
+        ContextHostState state;
+        HostApiBinding binding{};
+        binding.user_data = &state;
+        binding.publication_policy = HostPublicationPolicy::kStrict;
+        binding.retains_backup = true;
+        binding.resident_entry_only = resident;
+        binding.unhook = ContextUnhook;
+        binding.hook_with_publication = [](void*, void*, void*, DartPlantHostHookTransaction* tx) {
+            tx->backup_ready(tx->user_data, reinterpret_cast<void*>(Replacement));
+            return 0;
+        };
+        PublishedHostHook hook;
+        void* target = &state;
+        EXPECT_EQ(DARTPLANT_OK,
+                  PreparePublishedHostHook(&hook, &binding, reinterpret_cast<uintptr_t>(target),
+                                           &hook, true, &binding));
+        void* backup = nullptr;
+        EXPECT_EQ(DARTPLANT_OK, InstallPublishedHostHook(&hook, &backup));
+        ArmPublishedHostHook(&hook);
+        BeginDrainPublishedHostHook(&hook);
+        for (int i = 0; i < 2; ++i) {
+            EXPECT_EQ(DARTPLANT_OK, UninstallPublishedHostHook(&hook));
+            bool pinned = false;
+            EXPECT_EQ(resident ? backup : target,
+                      AcquirePublishedHostHookRouteForTesting(&hook, &pinned));
+            EXPECT_FALSE(pinned);
+        }
+        EXPECT_EQ(1, state.unhook_calls);
+    }
 }

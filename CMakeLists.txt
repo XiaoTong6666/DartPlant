@@ -146,8 +146,13 @@ if(DARTPLANT_BUILD_DOBBY_ADAPTER)
     add_library(dartplant_adapter_dobby STATIC adapters/dobby/dobby_host.cpp)
     target_compile_features(dartplant_adapter_dobby PUBLIC cxx_std_20)
     get_target_property(dartplant_dobby_source dobby SOURCE_DIR)
-    if(dartplant_dobby_source STREQUAL "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dobby")
+    file(REAL_PATH "${dartplant_dobby_source}" dartplant_dobby_source)
+    file(REAL_PATH "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dobby" dartplant_bundled_dobby)
+    if(dartplant_dobby_source STREQUAL dartplant_bundled_dobby)
         target_compile_definitions(dartplant_adapter_dobby PRIVATE DARTPLANT_BUNDLED_DOBBY=1)
+        if(ANDROID)
+            target_link_libraries(dartplant_adapter_dobby PRIVATE log)
+        endif()
     endif()
     target_compile_options(dartplant_adapter_dobby PRIVATE -Wall -Wextra -Werror)
     target_include_directories(
@@ -291,14 +296,22 @@ if(ANDROID)
             target_compile_definitions(dartplant PRIVATE
                 DARTPLANT_FIXED_VM_FAMILY="${DARTPLANT_MODULE_VM_ADAPTER_FAMILY}")
             target_link_libraries(dartplant PRIVATE
-                dartplant_adapter_flutter_vm_${DARTPLANT_MODULE_VM_ADAPTER_SUFFIX}
-                dartplant_adapter_dobby)
+                dartplant_adapter_flutter_vm_${DARTPLANT_MODULE_VM_ADAPTER_SUFFIX})
+            target_include_directories(dartplant PRIVATE tests/flutter_fixture/android/app/src/main/cpp)
             target_sources(dartplant PRIVATE
+                tests/flutter_fixture/android/app/src/main/cpp/member_probe.cpp
+                tests/libxposed_fixture_module/app/src/main/cpp/async_probe.cpp
                 tests/libxposed_fixture_module/app/src/main/cpp/module_probe.cpp
                 tests/libxposed_fixture_module/app/src/main/cpp/physical_mapping_probe.cpp)
+        endif()
+        if(TARGET dartplant_adapter_dobby)
+            target_link_libraries(dartplant PRIVATE dartplant_adapter_dobby)
+            if(dartplant_dobby_source STREQUAL dartplant_bundled_dobby)
+                target_compile_definitions(dartplant PRIVATE DARTPLANT_LSPOSED_BUNDLED_DOBBY=1)
+            endif()
             # Native API v2 hooks run in the framework's own Dobby registry.
-            # This module also embeds a private Dobby fallback for translated
-            # guests. Exporting DobbyHook/DobbyDestroy from our .so lets the
+            # This module also embeds a private Dobby for suspendable
+            # callbacks and translated guests. Exporting DobbyHook/DobbyDestroy from our .so lets the
             # dynamic linker bind a lazily-resolved framework unhook PLT to
             # our *different* registry after the module is loaded.
             # Keep the backend callable within this .so but never interpose

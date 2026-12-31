@@ -103,6 +103,11 @@ final class ExternalModuleNative {
         address,
       ).asFunction<int Function()>()();
 
+  static int Function(int, int, int) asyncProbe(int address) => Pointer<
+          NativeFunction<Uint64 Function(Uint32, Uint64, Int64)>>.fromAddress(
+        address,
+      ).asFunction<int Function(int, int, int)>();
+
   static int exception(int address) =>
       Pointer<NativeFunction<Uint64 Function()>>.fromAddress(
         address,

@@ -6,7 +6,53 @@ import argparse
 import json
 from pathlib import Path
 
-from common import RUNTIME_SCENARIOS
+from common import HOOK_PLAN_SCENARIOS, METHOD_SCENARIOS, RUNTIME_SCENARIOS, required_scenarios
+
+
+def _summary(title: str, rows: list[dict]) -> str:
+    lines = [f"## {title}", ""]
+    if not rows:
+        return "\n".join([*lines, "No runtime reports were produced.", ""])
+
+    headers = ("Flutter", "Dart", "Mode", "Runtime", "API", "Emulator", "Scope",
+               "Same address", "Two targets", "Result")
+    lines.extend(["| " + " | ".join(headers) + " |", "|" + " --- |" * len(headers)])
+    for row in rows:
+        pair = row.get("hook_plan_coverage", {}).get("entry_pair", {})
+        emulator = {True: "yes", False: "no"}.get(row.get("emulator"), "unknown")
+        lines.append(
+            f"| {row.get('flutter', '?')} | {row.get('dart', '?')} | {row.get('mode', '?')} "
+            f"| {row.get('runtime_tier', '?')} | {row.get('android_api', '?')} | {emulator} "
+            f"| {row.get('test', 'all')} | {pair.get('same_address', '—')} "
+            f"| {pair.get('distinct_targets', '—')} | {row.get('result', 'FAIL')} |"
+        )
+    lines.extend(["", "The two entry results apply to EntryPair.take only. "
+                  "Full function semantics remain unverified."])
+
+    groups = {
+        "Runtime": tuple(name for name in RUNTIME_SCENARIOS
+                         if name not in HOOK_PLAN_SCENARIOS and name not in METHOD_SCENARIOS),
+        "Embedded AOT HookPlan": HOOK_PLAN_SCENARIOS,
+        "Pure Dart semantics": tuple(METHOD_SCENARIOS),
+    }
+    for label, scenarios in groups.items():
+        selected = [row for row in rows if set(required_scenarios(row.get("test", "all"))).intersection(scenarios)]
+        if not selected:
+            continue
+        lines.extend(["", f"### {label}", "",
+                      "| Dart | Mode | Runtime | API | " + " | ".join(scenarios) + " |",
+                      "|" + " --- |" * (len(scenarios) + 4)])
+        for row in selected:
+            required = required_scenarios(row.get("test", "all"))
+            passed = {item["name"] for item in row.get("checks", [])
+                      if isinstance(item, dict) and "name" in item and item.get("passed") is True}
+            cells = ["—" if name not in required else "✅" if f"Scenario {name}" in passed else "❌"
+                     for name in scenarios]
+            lines.append(
+                f"| {row.get('dart', '?')} | {row.get('mode', '?')} | {row.get('runtime_tier', '?')} "
+                f"| {row.get('android_api', '?')} | " + " | ".join(cells) + " |"
+            )
+    return "\n".join(lines) + "\n"
 
 
 def main() -> int:
@@ -16,51 +62,9 @@ def main() -> int:
     parser.add_argument("--title", default="DartPlant Flutter runtime matrix")
     args = parser.parse_args()
 
-    rows: list[dict[str, object]] = []
-    for path in sorted(args.reports.glob("*.json")):
-        document = json.loads(path.read_text())
-        checks = {
-            check["name"]: bool(check["passed"])
-            for check in document.get("checks", [])
-            if isinstance(check, dict) and "name" in check
-        }
-        rows.append(
-            {
-                "flutter": document.get("flutter", "?"),
-                "dart": document.get("dart", "?"),
-                "result": document.get("result", "FAIL"),
-                "test": document.get("test", "all"),
-                "checks": checks,
-            }
-        )
-
+    rows = [json.loads(path.read_text()) for path in sorted(args.reports.glob("*.json"))]
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    lines = [
-        f"## {args.title}",
-        "",
-        "| Flutter | Dart | "
-        + " | ".join(RUNTIME_SCENARIOS)
-        + " | Result |",
-        "| --- | --- | " + " | ".join("---" for _ in RUNTIME_SCENARIOS) + " | --- |",
-    ]
-    for row in rows:
-        checks = row["checks"]
-        assert isinstance(checks, dict)
-        expected_test = row["test"]
-        scenario_cells = []
-        for scenario in RUNTIME_SCENARIOS:
-            if expected_test != "all" and expected_test != scenario:
-                scenario_cells.append("—")
-            else:
-                scenario_cells.append("✅" if checks.get(f"Scenario {scenario}") else "❌")
-        lines.append(
-            f"| {row['flutter']} | {row['dart']} | "
-            + " | ".join(scenario_cells)
-            + f" | {row['result']} |"
-        )
-    if not rows:
-        lines.extend(["", "No runtime reports were produced."])
-    args.output.write_text("\n".join(lines) + "\n")
+    args.output.write_text(_summary(args.title, rows))
     return 0
 
 

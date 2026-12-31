@@ -52,6 +52,8 @@ typedef enum DartPlantInvocationPhase {
     DARTPLANT_INVOCATION_LEAVE,
     DARTPLANT_INVOCATION_EXCEPTION,
     DARTPLANT_INVOCATION_OBSERVE_ENTRY,
+    // set_argument accepts verified, same-kind Smi, bool, int64 and double values.
+    DARTPLANT_INVOCATION_SUSPENDABLE_ENTER,
 } DartPlantInvocationPhase;
 
 typedef struct DartPlantMethodIdentityInfo {

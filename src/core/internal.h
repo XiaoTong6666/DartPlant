@@ -206,6 +206,7 @@ enum class HookRecordState {
 };
 
 struct BoundCallSite;
+struct DispatchTargetMemberBinding;
 struct DartPlantListenerRecord {
     struct SiteCounter {
         std::atomic_uintptr_t pc{0};
@@ -231,6 +232,7 @@ struct DartPlantListenerRecord {
     }
     // Set before release-publication of the plan admission bit.
     uintptr_t required_return_pc = 0;
+    std::shared_ptr<const DispatchTargetMemberBinding> dispatch_member;
     std::atomic_uint64_t entry_hits{0};
     std::atomic_uint64_t leave_count{0};
     std::atomic_uint64_t exception_count{0};
@@ -290,6 +292,12 @@ std::optional<ModuleImage> FindModule(const std::vector<ModuleImage>& modules,
                                       const std::string& name);
 std::string FingerprintCode(const void* address, size_t size);
 std::string FingerprintCodeWithManagedPatches(const void* address, size_t size);
+// Copy one coherent executable snapshot, normalizing only DartPlant-owned
+// mutations. The caller must first prove the current owner and readable range.
+bool ReadCodeWithManagedPatches(const void* address, size_t size, std::vector<uint8_t>* out_bytes);
+// State().mutex must be held. A physical terminal-graph proof never normalizes
+// another hook's mutations or relies on bytes inside its managed payload.
+bool Arm64ProofRangeHasManagedCodeLocked(uintptr_t address, size_t size);
 
 void InstallHostApi(const DartPlantHostApi* api,
                     HostPublicationPolicy policy = HostPublicationPolicy::kConservative,
@@ -341,9 +349,28 @@ bool BeginInvocation(DartPlantHook* hook,
 void* CreateArm64CallbackStub(DartPlantHook* hook, uintptr_t target, size_t* out_size);
 void* CreateArm64PayloadReturnStub(DartCodePayload* payload, uintptr_t target, size_t* out_size);
 void DestroyArm64CallbackStub(void* entry, size_t size);
+// Nonreturning call targets require independent owner-bound proof. Matching
+// direct BL edges terminate; all unproven calls still fall through.
 bool CollectReachableArm64Returns(const uint8_t* code, size_t size, uintptr_t logical_start,
                                   std::vector<Arm64ReturnPatch>* out_returns,
-                                  std::span<const uint32_t> handler_offsets = {});
+                                  std::span<const uint32_t> handler_offsets = {},
+                                  std::span<const uintptr_t> nonreturning_call_targets = {});
+// This bounded physical proof requires a reachable trap and rejects every RET,
+// unknown register transfer, external branch, and path falling out of the span.
+// Calls conservatively return to their next instruction. It does not establish
+// a callee's semantic identity or bind its bytes to a current runtime owner.
+bool ProveArm64NonReturningGraph(const uint8_t* code, size_t size, uintptr_t logical_start);
+// State().mutex must be held. Prepare uses exact payload bytes and, only when
+// needed, bounded same-image terminal graphs. Validation rechecks the immutable
+// image/owner receipt and every physical window before executable publication.
+bool PrepareArm64ReturnGraph(DartPlantHook* hook, std::vector<Arm64ReturnPatch>* out_returns);
+bool ValidateArm64ReturnGraphProofs(const DartPlantHook* hook);
+// Collect BL instruction PCs using the same bounded CFG as return ownership.
+// Nonempty entry_offsets supplies all roots; otherwise offset zero is used.
+// Unsupported register/tail transfers or incomplete paths clear the output.
+bool CollectReachableArm64DirectCalls(const uint8_t* code, size_t size, uintptr_t logical_start,
+                                      std::vector<uintptr_t>* out_calls,
+                                      std::span<const uint32_t> entry_offsets = {});
 DartPlantStatus InstallArm64ReturnInterception(DartPlantHook* hook);
 bool RestoreArm64ReturnInterception(DartPlantHook* hook);
 void RegisterArm64ExceptionBridgeConsumer(DartPlantHook* hook);
@@ -389,11 +416,41 @@ void* CreateArm64HostPublicationGateStub(HostPublicationGate* gate, uintptr_t ta
 
 }  // namespace dartplant
 
+namespace dartplant {
+
+// Issued only from a source-proven, active RuntimeImage during production
+// method resolution. Copies and derived HookPlans retain the same immutable
+// instruction namespace; neither a ModuleImage nor an address can create it.
+struct RuntimeInstructionImageReceipt {
+    DartRuntimeOwnerIdentity owner;
+    uintptr_t start = 0;
+    size_t size = 0;
+
+    bool Contains(uintptr_t address, size_t length) const {
+        return start != 0 && size != 0 && start <= UINTPTR_MAX - size && length != 0 &&
+               address >= start && address < start + size && length <= start + size - address;
+    }
+};
+
+// This window proves only physical termination from one decoded BL target.
+// It does not claim a Function/Code boundary and is never patched by this proof.
+struct Arm64NonReturningCallReceipt {
+    std::shared_ptr<const RuntimeInstructionImageReceipt> image;
+    uintptr_t call_pc = 0;
+    uint32_t call_instruction = 0;
+    uintptr_t target = 0;
+    std::vector<uint8_t> bytes;
+    std::string fingerprint;
+};
+
+}  // namespace dartplant
+
 struct DartPlantMethod {
     dartplant::MethodRecord record;
     // Private copy on a single-entry plan. Never written to a shared target.
     std::vector<uint32_t> handler_offsets;
     dartplant::ModuleImage module;
+    std::shared_ptr<const dartplant::RuntimeInstructionImageReceipt> instruction_image;
     std::shared_ptr<dartplant::DartFunctionHandle> function;
     std::shared_ptr<std::atomic_uint64_t> runtime_generation;
     uint64_t expected_runtime_generation = 0;
@@ -467,6 +524,7 @@ struct DartPlantHook {
     bool payload_return_consumer = false;
     std::vector<uintptr_t> payload_return_sites;
     std::vector<dartplant::ManagedCodePatch> managed_backend_patches;
+    std::vector<dartplant::Arm64NonReturningCallReceipt> nonreturning_call_receipts;
     bool exception_bridge_consumer = false;
     dartplant::DartPlantListenerRecord::ExceptionBridgeBinding exception_bridge_binding;
     bool vm_adapter_retained = false;
@@ -478,6 +536,9 @@ struct DartPlantListener {
 };
 
 struct DartPlantHookHandle {
+    std::vector<std::shared_ptr<const dartplant::DispatchTargetMemberBinding>> dispatch_members;
+    std::vector<size_t> dispatch_member_indices;
+    size_t dispatch_physical_target_count = 0;
     std::shared_ptr<const dartplant::BoundCallSite> site;
     DartPlantContinuationCallback continuation = nullptr;
     void* continuation_data = nullptr;

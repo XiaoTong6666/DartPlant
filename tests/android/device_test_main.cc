@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -109,6 +110,14 @@ extern "C" int DartPlantFixtureAdd(int left, int right);
 extern "C" int DartPlantDevicePlanDefault(int, int);
 extern "C" int DartPlantDevicePlanUnchecked(int, int);
 extern "C" const uint8_t DartPlantDevicePlanEnd[];
+extern "C" int DartPlantDeviceDirectDefault(int, int);
+extern "C" int DartPlantDeviceDirectUnchecked(int, int);
+extern "C" int DartPlantDeviceDirectOther(int, int);
+extern "C" int DartPlantDeviceDirectUnmatched(int, int);
+extern "C" const uint8_t DartPlantDeviceDirectDefaultSite[];
+extern "C" const uint8_t DartPlantDeviceDirectUncheckedSite[];
+extern "C" const uint8_t DartPlantDeviceDirectUnmatchedSite[];
+extern "C" const uint8_t DartPlantDeviceDirectEnd[];
 
 int Fail(const char* message);
 
@@ -574,6 +583,567 @@ int LegacyDobbyHostHook(void*, void* target, void* replacement, void** backup) {
 }
 
 int LegacyDobbyHostUnhook(void*, void* target) { return DobbyDestroy(target); }
+
+// This executable is not a Dart VM. Seed an explicitly synthetic immutable
+// Function directory over real ARM64 code, with the same complete owner/image
+// receipts consumed by production method and direct-site resolution. The
+// resolver's temporary live-directory handles are marked synthetic during
+// fixture creation solely to select the AAPCS64 callback ABI for native code.
+struct NativeDirectSiteFixture {
+    DartPlantRuntime* runtime = nullptr;
+    DartPlantMethod* method = nullptr;
+    DartPlantHookPlan* parent = nullptr;
+    DartPlantHookPlan* selected = nullptr;
+    DartPlantHookHandle* handle = nullptr;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(DartPlantDevicePlanDefault);
+    const uintptr_t payload_end = reinterpret_cast<uintptr_t>(DartPlantDevicePlanEnd);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(DartPlantDeviceDirectEnd);
+    std::string pristine;
+    std::string site_fingerprint;
+
+    bool Init(const DartPlantRuntimeProfile& profile, uint32_t mask = 3, bool all_alias = false,
+              bool distinct_monomorphic = false) {
+        const auto modules = dartplant::EnumerateModules();
+        const dartplant::ModuleImage* module = nullptr;
+        for (const auto& candidate : modules)
+            if (candidate.ContainsExecutable(start, end - start)) module = &candidate;
+        if (!module || module->build_id.empty()) return false;
+        auto native_profile = profile;
+        native_profile.app_module_name = native_profile.runtime_module_name = module->name.c_str();
+        if (dartplant_runtime_create(&native_profile, &runtime) != DARTPLANT_OK) return false;
+        auto& engine = dartplant::RuntimeEngine(runtime);
+        auto& group = dartplant::RuntimeIsolateGroup(runtime);
+        engine.retired = group.retired = false;
+        engine.module = group.app_module = *module;
+        engine.incarnation_epoch = group.incarnation_epoch = 1;
+        dartplant::RuntimeProcess(runtime).modules = modules;
+        dartplant::FlutterSnapshotSource snapshot;
+        snapshot.module_name = module->name;
+        snapshot.module_path = module->path;
+        snapshot.module_build_id = module->build_id;
+        snapshot.snapshot_hash = "synthetic-native-direct-sites";
+        snapshot.profile_name = "synthetic-native-aapcs64";
+        snapshot.snapshot_features = "synthetic arm64 native";
+        snapshot.isolate_instructions_va = 0x1000;
+        snapshot.isolate_instructions_runtime = start;
+        snapshot.isolate_instructions_size = end - start;
+        group.snapshot = snapshot;
+        if (!group.image_set.SetRoot(*module, snapshot, runtime->generation->load())) return false;
+        group.image_set.BindOwnerEpochs(engine.incarnation_epoch, group.incarnation_epoch);
+        group.image_set.ActivateAll();
+        const auto& image = *group.image_set.Root();
+        const std::array<dartplant::RuntimeImageId, 1> bindings{image.id};
+        if (!group.image_set.BindLiveEntries(bindings)) return false;
+        group.live_vm_context.emplace();
+        group.live_vm_context->struct_size = sizeof(DartPlantLiveVmContext);
+        dartplant::SnapshotIndex index;
+        index.module_name = module->name;
+        index.module_path = module->path;
+        index.build_id = module->build_id;
+        index.snapshot_hash = snapshot.snapshot_hash;
+        index.dart_version = index.profile_version = "synthetic-native";
+        for (uint32_t kind = 0; kind < DARTPLANT_ENTRY_KIND_COUNT; ++kind) {
+            if (!(mask & (1u << kind))) continue;
+            dartplant::SnapshotFunction function;
+            function.runtime_image_id = image.id;
+            function.runtime_image_incarnation_epoch = image.incarnation_epoch;
+            function.engine_incarnation_epoch = image.engine_incarnation_epoch;
+            function.isolate_group_incarnation_epoch = image.isolate_group_incarnation_epoch;
+            function.runtime_generation = image.runtime_generation;
+            function.loading_unit_id = 1;
+            function.owner_class_id = 42;
+            function.owner_function_index = 0;
+            function.library_uri = "synthetic:native_direct_site";
+            function.class_name = "Synthetic";
+            function.function_name = "add";
+            function.entry_kind = static_cast<DartPlantEntryKind>(kind);
+            function.runtime_entry = function.code_entry =
+                all_alias || (kind % 2 == 0)
+                    ? start
+                    : reinterpret_cast<uintptr_t>(DartPlantDevicePlanUnchecked);
+            if (distinct_monomorphic && kind >= DARTPLANT_ENTRY_MONOMORPHIC) {
+                function.runtime_entry += 4;
+                function.code_entry = function.runtime_entry;
+            }
+            function.code_size = payload_end - function.runtime_entry;
+            function.code_payload_start = start;
+            function.code_instructions_length = payload_end - start;
+            function.entry_alias_count = 1;
+            function.live = true;
+            index.functions.push_back(std::move(function));
+        }
+        DartPlantLiveVmFunctionInfo info{};
+        info.struct_size = sizeof(info);
+        info.runtime_image_id = image.id;
+        info.runtime_image_incarnation_epoch = image.incarnation_epoch;
+        info.engine_incarnation_epoch = image.engine_incarnation_epoch;
+        info.isolate_group_incarnation_epoch = image.isolate_group_incarnation_epoch;
+        info.runtime_generation = image.runtime_generation;
+        info.loading_unit_id = 1;
+        info.owner_class_id = 42;
+        info.owner_function_index = 0;
+        info.entry_alias_count = 1;
+        for (const auto& function : index.functions) {
+            info.entry_alias_counts[function.entry_kind] = 1;
+        }
+        info.entry_kind_mask = mask;
+        std::snprintf(info.library_uri, sizeof(info.library_uri), "%s",
+                      "synthetic:native_direct_site");
+        std::snprintf(info.class_name, sizeof(info.class_name), "%s", "Synthetic");
+        std::snprintf(info.function_name, sizeof(info.function_name), "%s", "add");
+        index.live_function_infos.push_back(info);
+        group.live_snapshot_index = std::move(index);
+        group.live_function_index_info.struct_size = sizeof(DartPlantLiveVmFunctionIndexInfo);
+        group.live_function_index_info.function_count = 1;
+        group.live_function_index_info.code_target_count = distinct_monomorphic ? 4
+                                                           : all_alias          ? 1
+                                                                                : 2;
+        dartplant::SetActiveProfileMatched(runtime, true);
+        dartplant::SetActiveRuntimeState(runtime, DARTPLANT_RUNTIME_READY);
+        const DartPlantMethodQuery query{
+            sizeof(query),          "synthetic:native_direct_site", "Synthetic", "add", "",
+            DARTPLANT_ENTRY_DEFAULT};
+        if (dartplant_runtime_find_method(runtime, &query, &method) != DARTPLANT_OK ||
+            dartplant_runtime_build_hook_plan(runtime, method, mask, &parent) != DARTPLANT_OK)
+            return false;
+        method->function->source = dartplant::DartFunctionSource::kSynthetic;
+        parent->method->function->source = dartplant::DartFunctionSource::kSynthetic;
+        for (const auto& entry : parent->entries)
+            if (entry) entry->function->source = dartplant::DartFunctionSource::kSynthetic;
+        pristine = dartplant::FingerprintCode(reinterpret_cast<void*>(start), end - start);
+        return parent->coverage.physical_target_count == (all_alias ? 1U : 2U) &&
+               parent->coverage.proven_entry_mask == (distinct_monomorphic ? mask & 3 : mask) &&
+               parent->entries[0]->function->code_target->Payload() ==
+                   parent->entries[1]->function->code_target->Payload();
+    }
+
+    DartPlantCallSite Site(const uint8_t* pc, uintptr_t target) {
+        const auto& image = *dartplant::RuntimeIsolateGroup(runtime).image_set.Root();
+        site_fingerprint = dartplant::FingerprintCode(pc, 4);
+        return {sizeof(DartPlantCallSite),
+                DARTPLANT_SITE_DIRECT,
+                image.snapshot.module_build_id.c_str(),
+                image.snapshot.snapshot_hash.c_str(),
+                "synthetic ARM64 BL caller",
+                *image.RuntimeAddressToElfVa(reinterpret_cast<uintptr_t>(pc)),
+                4,
+                site_fingerprint.c_str(),
+                0,
+                *image.RuntimeAddressToElfVa(target)};
+    }
+
+    bool Restored() const {
+        return DartPlantDeviceDirectDefault(2, 3) == 5 &&
+               DartPlantDeviceDirectUnchecked(2, 3) == 5 &&
+               dartplant::FingerprintCode(reinterpret_cast<void*>(start), end - start) == pristine;
+    }
+
+    ~NativeDirectSiteFixture() {
+        if (handle) {
+            (void) dartplant_unhook_handle(handle);
+            dartplant_release_hook_handle(handle);
+        }
+        dartplant_release_hook_plan(selected);
+        dartplant_release_hook_plan(parent);
+        dartplant_release_method(method);
+        if (runtime) dartplant_runtime_destroy(runtime);
+    }
+};
+
+struct NativeDirectSiteProbe {
+    int installs = 0;
+    int unhooks = 0;
+    int enters = 0;
+    int leaves = 0;
+    uint32_t expected_kind = 0;
+    bool valid = true;
+
+    DartPlantHookOptions Options() {
+        return {
+            sizeof(DartPlantHookOptions),
+            0,
+            [](DartPlantInvocation* invocation, void* data) {
+                auto& p = *static_cast<NativeDirectSiteProbe*>(data);
+                ++p.enters;
+                const auto* requested = dartplant_invocation_requested_method(invocation);
+                DartPlantValue left{}, right{};
+                p.valid &=
+                    requested && requested->record.entry_kind == p.expected_kind &&
+                    dartplant_invocation_get_argument(invocation, 0, &left) == DARTPLANT_OK &&
+                    dartplant_invocation_get_argument(invocation, 1, &right) == DARTPLANT_OK &&
+                    left.raw == 2 && right.raw == 3;
+                left.raw += 10;
+                p.valid &= dartplant_invocation_set_argument(invocation, 0, &left) == DARTPLANT_OK;
+            },
+            [](DartPlantInvocation* invocation, void* data) {
+                auto& p = *static_cast<NativeDirectSiteProbe*>(data);
+                ++p.leaves;
+                DartPlantValue result{};
+                p.valid &= dartplant_invocation_get_result(invocation, &result) == DARTPLANT_OK &&
+                           result.raw == 15;
+                result.raw += 100;
+                p.valid &= dartplant_invocation_set_result(invocation, &result) == DARTPLANT_OK;
+            },
+            this,
+            nullptr};
+    }
+
+    DartPlantHostApi Host(const DartPlantHostApi& original) {
+        auto host = original;
+        host.user_data = this;
+        host.hook = [](void* data, void* target, void* replacement, void** backup) {
+            ++static_cast<NativeDirectSiteProbe*>(data)->installs;
+            return LegacyDobbyHostHook(nullptr, target, replacement, backup);
+        };
+        host.unhook = [](void* data, void* target) {
+            ++static_cast<NativeDirectSiteProbe*>(data)->unhooks;
+            return LegacyDobbyHostUnhook(nullptr, target);
+        };
+        return host;
+    }
+};
+
+int ExerciseNativeDirectSiteTarget(const DartPlantRuntimeProfile& profile,
+                                   const DartPlantHostApi& original, uint32_t kind,
+                                   uint32_t mask = 3, bool all_alias = false) {
+    NativeDirectSiteProbe probe;
+    auto host = probe.Host(original);
+    struct RestoreHost {
+        const DartPlantHostApi& original;
+        ~RestoreHost() {
+            dartplant::InstallHostApi(&original, dartplant::HostPublicationPolicy::kLocalGate);
+        }
+    } restore_host{original};
+    dartplant::InstallHostApi(&host, dartplant::HostPublicationPolicy::kLocalGate);
+    NativeDirectSiteFixture fixture;
+    if (!fixture.Init(profile, mask, all_alias)) return Fail("synthetic direct-site fixture");
+    const auto entry = all_alias || kind == DARTPLANT_ENTRY_DEFAULT
+                           ? fixture.start
+                           : reinterpret_cast<uintptr_t>(DartPlantDevicePlanUnchecked);
+    const auto* pc = kind == DARTPLANT_ENTRY_DEFAULT ? DartPlantDeviceDirectDefaultSite
+                                                     : DartPlantDeviceDirectUncheckedSite;
+    auto site = fixture.Site(pc, entry);
+    const uint32_t selected_mask = all_alias ? mask : mask & (kind == 0 ? 5 : 10);
+    DartPlantCallRelationDiagnostics diagnostics{};
+    diagnostics.struct_size = sizeof(diagnostics);
+    if (dartplant_runtime_diagnose_call_relation(fixture.runtime, fixture.parent, &site,
+                                                 &diagnostics) != DARTPLANT_OK ||
+        diagnostics.requested_entry_mask != selected_mask ||
+        diagnostics.proven_entry_mask != selected_mask || diagnostics.physical_target_count != 1 ||
+        !(diagnostics.evidence_mask & DARTPLANT_RELATION_DIRECT_TARGET) ||
+        dartplant_runtime_build_site_hook_plan(fixture.runtime, fixture.parent, &site,
+                                               &fixture.selected) != DARTPLANT_OK)
+        return Fail("synthetic direct-site target selection");
+    DartPlantHookCoverageReceipt coverage{};
+    coverage.struct_size = sizeof(coverage);
+    if (dartplant_hook_plan_get_coverage(fixture.selected, &coverage) != DARTPLANT_OK ||
+        coverage.requested_entry_mask != selected_mask ||
+        coverage.proven_entry_mask != selected_mask || coverage.physical_target_count != 1 ||
+        coverage.installed_entry_mask || coverage.all_entries_covered ||
+        coverage.direct_callsite_coverage != DARTPLANT_COVERAGE_PROVEN)
+        return Fail("synthetic direct-site narrowed coverage");
+    for (uint32_t i = 0; i < DARTPLANT_ENTRY_KIND_COUNT; ++i) {
+        const bool included = (selected_mask & (1u << i)) != 0;
+        if (coverage.entry_status[i] != fixture.parent->coverage.entry_status[i] ||
+            coverage.target_indices[i] != (included ? 0U : UINT32_MAX) ||
+            coverage.entries[i] !=
+                (included ? DARTPLANT_COVERAGE_PROVEN : DARTPLANT_COVERAGE_UNKNOWN) ||
+            (included && (fixture.selected->entries[i] != fixture.parent->entries[i] ||
+                          fixture.selected->entries[i]->record.entry_kind != i)) ||
+            (!included && fixture.selected->entries[i]))
+            return Fail("synthetic direct-site aliases and compact target index");
+    }
+    probe.expected_kind = kind;
+    const auto options = probe.Options();
+    if (dartplant_runtime_install_hook_plan(fixture.runtime, fixture.selected, &options,
+                                            DARTPLANT_HOOK_REQUIRE_ALL_PROVEN,
+                                            &fixture.handle) != DARTPLANT_OK ||
+        !fixture.handle || fixture.handle->listeners.size() != 1 || probe.installs != 1 ||
+        reinterpret_cast<Add>(entry)(2, 3) != 5 || DartPlantDeviceDirectOther(2, 3) != 5 ||
+        probe.enters || probe.leaves)
+        return Fail("synthetic direct-site Dobby installation and LR bypass");
+    const Add matching = kind == 0 ? DartPlantDeviceDirectDefault : DartPlantDeviceDirectUnchecked;
+    const Add sibling = kind == 0 ? DartPlantDeviceDirectUnchecked : DartPlantDeviceDirectDefault;
+    if (matching(2, 3) != 115 || sibling(2, 3) != 5 || probe.enters != 1 || probe.leaves != 1 ||
+        !probe.valid)
+        return Fail("synthetic direct-site callback identity, arguments and original result");
+    DartPlantSemanticCoverageReceipt semantic{};
+    semantic.struct_size = sizeof(semantic);
+    DartPlantTargetReceipt target{};
+    target.struct_size = sizeof(target);
+    if (dartplant_hook_handle_get_semantic_coverage(fixture.handle, &semantic) != DARTPLANT_OK ||
+        semantic.installed_entry_mask != selected_mask || !semantic.site_installed ||
+        semantic.site_hits != 1 || semantic.target_hits[0] != 1 || semantic.target_hits[1] ||
+        dartplant_hook_handle_get_target_receipt(fixture.handle, 0, &target) != DARTPLANT_OK ||
+        target.entries != 1 || target.leaves != 1 || !target.exits_accounted ||
+        fixture.handle->listeners.front()->hook->code_target->entry != entry ||
+        dartplant_hook_handle_get_target_receipt(fixture.handle, 1, &target) !=
+            DARTPLANT_INVALID_ARGUMENT ||
+        dartplant_hook_handle_get_coverage(fixture.handle, &coverage) != DARTPLANT_OK ||
+        coverage.installed_entry_mask != selected_mask || coverage.all_entries_covered ||
+        !coverage.requested_coverage_complete ||
+        coverage.direct_callsite_coverage != DARTPLANT_COVERAGE_HOOKED ||
+        dartplant_unhook_handle(fixture.handle) != DARTPLANT_OK || probe.unhooks != 1 ||
+        !dartplant_hook_handle_is_idle(fixture.handle) || !fixture.Restored() ||
+        dartplant_hook_handle_get_semantic_coverage(fixture.handle, &semantic) != DARTPLANT_OK ||
+        semantic.installed_entry_mask || semantic.site_installed || semantic.site_hits != 1 ||
+        dartplant_hook_handle_get_coverage(fixture.handle, &coverage) != DARTPLANT_OK ||
+        coverage.installed_entry_mask ||
+        coverage.direct_callsite_coverage != DARTPLANT_COVERAGE_PROVEN || fixture.parent->site ||
+        fixture.parent->coverage.requested_entry_mask != mask ||
+        fixture.parent->coverage.installed_entry_mask || probe.enters != 1 || probe.leaves != 1)
+        return Fail("synthetic direct-site receipt, quiescent unhook and byte restoration");
+    std::printf(
+        "[PASS] ARM64 synthetic Direct Site Plan %s mask=%u selected=%u parent_targets=%u target_index=0 Dobby=1/1 LR_hits=1 rewrite=115 restored=5\n",
+        all_alias   ? "same-address aliases"
+        : kind == 0 ? "default BL"
+                    : "unchecked BL",
+        mask, selected_mask, fixture.parent->coverage.physical_target_count);
+    return 0;
+}
+
+int ExerciseNativeDirectSiteRejections(const DartPlantRuntimeProfile& profile,
+                                       const DartPlantHostApi& original) {
+    NativeDirectSiteProbe probe;
+    auto host = probe.Host(original);
+    struct RestoreHost {
+        const DartPlantHostApi& original;
+        ~RestoreHost() {
+            dartplant::InstallHostApi(&original, dartplant::HostPublicationPolicy::kLocalGate);
+        }
+    } restore_host{original};
+    dartplant::InstallHostApi(&host, dartplant::HostPublicationPolicy::kLocalGate);
+    NativeDirectSiteFixture fixture;
+    if (!fixture.Init(profile)) return Fail("synthetic direct-site rejection fixture");
+    const auto parent_entries = fixture.parent->entries;
+    const auto parent_method = fixture.parent->method;
+    const std::string parent_coverage(reinterpret_cast<const char*>(&fixture.parent->coverage),
+                                      sizeof(fixture.parent->coverage));
+    const auto unchanged = [&] {
+        return fixture.Restored() && probe.installs == 0 && probe.unhooks == 0 &&
+               probe.enters == 0 && probe.leaves == 0 && !fixture.parent->site &&
+               fixture.parent->entries == parent_entries &&
+               fixture.parent->method == parent_method &&
+               std::memcmp(&fixture.parent->coverage, parent_coverage.data(),
+                           parent_coverage.size()) == 0;
+    };
+    const auto rejected = [&](const DartPlantCallSite& site) {
+        DartPlantCallRelationDiagnostics diagnostics{};
+        diagnostics.struct_size = sizeof(diagnostics);
+        DartPlantHookPlan* rejected_plan = nullptr;
+        const auto diagnosis = dartplant_runtime_diagnose_call_relation(
+            fixture.runtime, fixture.parent, &site, &diagnostics);
+        const auto build = dartplant_runtime_build_site_hook_plan(fixture.runtime, fixture.parent,
+                                                                  &site, &rejected_plan);
+        const bool valid = diagnosis != DARTPLANT_OK && build != DARTPLANT_OK && !rejected_plan;
+        dartplant_release_hook_plan(rejected_plan);
+        return valid && unchanged();
+    };
+
+    auto site = fixture.Site(DartPlantDeviceDirectDefaultSite,
+                             reinterpret_cast<uintptr_t>(DartPlantDevicePlanUnchecked));
+    if (!rejected(site))
+        return Fail("synthetic direct-site wrong target VA rejected before install");
+    std::puts(
+        "[PASS] ARM64 synthetic Direct Site Plan wrong target VA rejected Dobby=0 callbacks=0 parent=unchanged");
+
+    // The assembly really encodes BL default+4, an interior address absent from
+    // the two-entry parent's proven physical family.
+    site = fixture.Site(DartPlantDeviceDirectUnmatchedSite, fixture.start + 4);
+    if (!rejected(site))
+        return Fail("synthetic direct-site real BL outside proven family rejected");
+    std::puts(
+        "[PASS] ARM64 synthetic Direct Site Plan real BL to non-proven default+4 rejected Dobby=0 callbacks=0 parent=unchanged");
+
+    site = fixture.Site(DartPlantDeviceDirectDefaultSite, fixture.start);
+    if (dartplant_runtime_build_site_hook_plan(fixture.runtime, fixture.parent, &site,
+                                               &fixture.selected) != DARTPLANT_OK ||
+        !fixture.selected || !unchanged())
+        return Fail("synthetic direct-site stale-owner preparation");
+    auto& group = dartplant::RuntimeIsolateGroup(fixture.runtime);
+    const auto group_epoch = group.incarnation_epoch;
+    ++group.incarnation_epoch;
+    const auto engine_epoch = dartplant::RuntimeEngine(fixture.runtime).incarnation_epoch;
+    // RuntimeImage is the published owner authority. Replace the projection
+    // and its image receipt together, as the production owner transition does.
+    group.image_set.BindOwnerEpochs(engine_epoch, group.incarnation_epoch);
+    const bool stale_rejected = rejected(site);
+    const auto options = probe.Options();
+    const auto stale_install =
+        dartplant_runtime_install_hook_plan(fixture.runtime, fixture.selected, &options,
+                                            DARTPLANT_HOOK_REQUIRE_ALL_PROVEN, &fixture.handle);
+    // Restore the full owner before checking failures, preserving normal
+    // cleanup against the original incarnation even on an unexpected result.
+    group.incarnation_epoch = group_epoch;
+    group.image_set.BindOwnerEpochs(engine_epoch, group_epoch);
+    if (!stale_rejected || stale_install == DARTPLANT_OK || fixture.handle || !unchanged())
+        return Fail(
+            "synthetic direct-site stale isolate-group incarnation rejected before install");
+    std::puts(
+        "[PASS] ARM64 synthetic Direct Site Plan stale full isolate-group owner rejected Dobby=0 callbacks=0 parent=unchanged");
+
+    NativeDirectSiteFixture monomorphic;
+    if (!monomorphic.Init(profile, 15, false, true))
+        return Fail("synthetic direct-site distinct monomorphic fixture");
+    const auto mono_entries = monomorphic.parent->entries;
+    const auto mono_method = monomorphic.parent->method;
+    const std::string mono_coverage(reinterpret_cast<const char*>(&monomorphic.parent->coverage),
+                                    sizeof(monomorphic.parent->coverage));
+    if (monomorphic.parent->coverage.requested_entry_mask != 15 ||
+        monomorphic.parent->coverage.proven_entry_mask != 3 ||
+        monomorphic.parent->coverage.entries[DARTPLANT_ENTRY_MONOMORPHIC] !=
+            DARTPLANT_COVERAGE_UNSUPPORTED ||
+        monomorphic.parent->coverage.entries[DARTPLANT_ENTRY_MONOMORPHIC_UNCHECKED] !=
+            DARTPLANT_COVERAGE_UNSUPPORTED)
+        return Fail("synthetic direct-site distinct monomorphic entries remain unsupported");
+    const auto mono_site =
+        monomorphic.Site(DartPlantDeviceDirectUnmatchedSite, monomorphic.start + 4);
+    DartPlantCallRelationDiagnostics diagnostics{};
+    diagnostics.struct_size = sizeof(diagnostics);
+    DartPlantHookPlan* rejected_plan = nullptr;
+    const auto diagnosis = dartplant_runtime_diagnose_call_relation(
+        monomorphic.runtime, monomorphic.parent, &mono_site, &diagnostics);
+    const auto build = dartplant_runtime_build_site_hook_plan(
+        monomorphic.runtime, monomorphic.parent, &mono_site, &rejected_plan);
+    const bool mono_rejected = diagnosis != DARTPLANT_OK && build != DARTPLANT_OK && !rejected_plan;
+    dartplant_release_hook_plan(rejected_plan);
+    if (!mono_rejected || !monomorphic.Restored() || !unchanged() || monomorphic.parent->site ||
+        monomorphic.parent->entries != mono_entries || monomorphic.parent->method != mono_method ||
+        std::memcmp(&monomorphic.parent->coverage, mono_coverage.data(), mono_coverage.size()) != 0)
+        return Fail("synthetic direct-site unsupported monomorphic target rejected before install");
+    std::puts(
+        "[PASS] ARM64 synthetic Direct Site Plan distinct monomorphic entries unsupported Dobby=0 callbacks=0 parent=unchanged");
+    return 0;
+}
+
+int ExerciseNativeDirectSiteRollback(const DartPlantRuntimeProfile& profile,
+                                     const DartPlantHostApi& original) {
+    for (const bool fail_rollback : {false, true}) {
+        struct State {
+            NativeDirectSiteProbe probe;
+            DartPlantHostApi delegate{};
+            DartPlantRuntime* runtime = nullptr;
+            bool fail_rollback = false;
+            bool rejected_rollback = false;
+            bool generation_advanced = false;
+        } state;
+        state.fail_rollback = fail_rollback;
+        state.probe.expected_kind = DARTPLANT_ENTRY_UNCHECKED;
+        state.delegate = state.probe.Host(original);
+        auto host = state.delegate;
+        host.user_data = &state;
+        host.hook = [](void* data, void* target, void* replacement, void** backup) {
+            auto& s = *static_cast<State*>(data);
+            const int result = s.delegate.hook(s.delegate.user_data, target, replacement, backup);
+            if (result == 0 && !s.generation_advanced) {
+                // Advance the runtime authority only after the real Dobby patch
+                // exists. Keep every method/image receipt at its original owner
+                // so the production publication check must reject this plan.
+                s.runtime->generation->fetch_add(1, std::memory_order_acq_rel);
+                s.generation_advanced = true;
+            }
+            return result;
+        };
+        host.unhook = [](void* data, void* target) {
+            auto& s = *static_cast<State*>(data);
+            if (s.fail_rollback && !s.rejected_rollback) {
+                s.rejected_rollback = true;
+                ++s.probe.unhooks;
+                return -1;
+            }
+            return s.delegate.unhook(s.delegate.user_data, target);
+        };
+        struct RestoreHost {
+            const DartPlantHostApi& original;
+            ~RestoreHost() {
+                dartplant::InstallHostApi(&original, dartplant::HostPublicationPolicy::kLocalGate);
+            }
+        } restore_host{original};
+        dartplant::InstallHostApi(&host, dartplant::HostPublicationPolicy::kLocalGate);
+
+        // The fixture must die before the restore guard, host, and stack probe:
+        // every early return still retries cleanup with live callback state.
+        NativeDirectSiteFixture fixture;
+        if (!fixture.Init(profile)) return Fail("synthetic direct-site rollback fixture");
+        state.runtime = fixture.runtime;
+        const auto target = reinterpret_cast<uintptr_t>(DartPlantDevicePlanUnchecked);
+        auto site = fixture.Site(DartPlantDeviceDirectUncheckedSite, target);
+        if (dartplant_runtime_build_site_hook_plan(fixture.runtime, fixture.parent, &site,
+                                                   &fixture.selected) != DARTPLANT_OK ||
+            !fixture.selected || !fixture.selected->entries[DARTPLANT_ENTRY_UNCHECKED])
+            return Fail("synthetic direct-site rollback unchecked BL selection");
+        const auto& method = fixture.selected->entries[DARTPLANT_ENTRY_UNCHECKED];
+        const auto owner = method->function->owner;
+        const auto old_generation = fixture.runtime->generation->load(std::memory_order_acquire);
+        DartPlantHookCoverageReceipt coverage{};
+        coverage.struct_size = sizeof(coverage);
+        if (dartplant_hook_plan_get_coverage(fixture.selected, &coverage) != DARTPLANT_OK ||
+            coverage.requested_entry_mask != (1u << DARTPLANT_ENTRY_UNCHECKED) ||
+            coverage.proven_entry_mask != (1u << DARTPLANT_ENTRY_UNCHECKED) ||
+            coverage.physical_target_count != 1 || coverage.installed_entry_mask ||
+            coverage.all_entries_covered ||
+            coverage.direct_callsite_coverage != DARTPLANT_COVERAGE_PROVEN ||
+            method->record.entry_kind != DARTPLANT_ENTRY_UNCHECKED ||
+            dartplant::MethodTarget(method.get()) != target ||
+            method->expected_runtime_generation != old_generation ||
+            owner.runtime_generation != old_generation)
+            return Fail("synthetic direct-site rollback selected owner and coverage");
+
+        const auto options = state.probe.Options();
+        const auto status =
+            dartplant_runtime_install_hook_plan(fixture.runtime, fixture.selected, &options,
+                                                DARTPLANT_HOOK_REQUIRE_ALL_PROVEN, &fixture.handle);
+        if (status == DARTPLANT_OK || !state.generation_advanced || state.probe.installs != 1 ||
+            state.probe.unhooks != 1 ||
+            fixture.runtime->generation->load(std::memory_order_acquire) != old_generation + 1 ||
+            method->expected_runtime_generation != old_generation ||
+            method->function->owner != owner || state.probe.enters || state.probe.leaves ||
+            !state.probe.valid)
+            return Fail("synthetic direct-site post-install stale owner rejection");
+
+        if (!fail_rollback) {
+            if (fixture.handle || !fixture.Restored() || state.probe.enters || state.probe.leaves)
+                return Fail("synthetic direct-site post-install stale owner byte rollback");
+            std::printf(
+                "[PASS] ARM64 synthetic Direct unchecked BL post-install stale owner rollback Dobby=1/1 callbacks=0 restored=5\n");
+            continue;
+        }
+
+        DartPlantSemanticCoverageReceipt semantic{};
+        semantic.struct_size = sizeof(semantic);
+        if (!state.rejected_rollback || !fixture.handle || fixture.handle->listeners.size() != 1 ||
+            dartplant_hook_handle_is_active(fixture.handle) ||
+            (fixture.handle->admission &&
+             fixture.handle->admission->load(std::memory_order_acquire)) ||
+            dartplant_hook_handle_get_coverage(fixture.handle, &coverage) != DARTPLANT_OK ||
+            coverage.installed_entry_mask || coverage.all_entries_covered ||
+            coverage.requested_coverage_complete ||
+            coverage.direct_callsite_coverage != DARTPLANT_COVERAGE_PROVEN ||
+            dartplant_hook_handle_get_semantic_coverage(fixture.handle, &semantic) !=
+                DARTPLANT_OK ||
+            semantic.installed_entry_mask || semantic.site_installed || semantic.site_hits ||
+            DartPlantDeviceDirectUnchecked(2, 3) != 5 || DartPlantDeviceDirectDefault(2, 3) != 5 ||
+            DartPlantDeviceDirectOther(2, 3) != 5 || state.probe.enters || state.probe.leaves ||
+            !state.probe.valid)
+            return Fail("synthetic direct-site inactive stale owner rollback recovery handle");
+        if (dartplant_unhook_handle(fixture.handle) != DARTPLANT_OK || state.probe.unhooks != 2 ||
+            dartplant_hook_handle_is_active(fixture.handle) ||
+            !dartplant_hook_handle_is_idle(fixture.handle) || !fixture.Restored() ||
+            dartplant_hook_handle_get_coverage(fixture.handle, &coverage) != DARTPLANT_OK ||
+            coverage.installed_entry_mask || coverage.all_entries_covered ||
+            coverage.direct_callsite_coverage != DARTPLANT_COVERAGE_PROVEN ||
+            fixture.runtime->generation->load(std::memory_order_acquire) != old_generation + 1 ||
+            method->expected_runtime_generation != old_generation ||
+            method->function->owner != owner || state.probe.enters || state.probe.leaves ||
+            !state.probe.valid)
+            return Fail("synthetic direct-site stale owner retry and byte restoration");
+        std::printf(
+            "[PASS] ARM64 synthetic Direct unchecked BL post-install stale owner recovery Dobby=1/2 callbacks=0 restored=5\n");
+        // Do not restore old_generation: runtime destruction must retire stale
+        // owner state without rewriting old method or image receipts.
+    }
+    return 0;
+}
 
 int ExerciseNativeHookPlan(const DartPlantRuntimeProfile& profile, const DartPlantHostApi& host) {
     // Synthetic AAPCS64 fixture. The Flutter runner independently verifies
@@ -1133,6 +1703,22 @@ int main() {
     profile.result_location = {DARTPLANT_ABI_GP_REGISTER, 0, {0, 0}};
 
     if (ExerciseNativeHookPlan(profile, legacy_dobby_host) != 0) return 1;
+    if (ExerciseNativeDirectSiteTarget(profile, legacy_dobby_host, DARTPLANT_ENTRY_DEFAULT, 3) != 0)
+        return 1;
+    if (ExerciseNativeDirectSiteTarget(profile, legacy_dobby_host, DARTPLANT_ENTRY_UNCHECKED, 3) !=
+        0)
+        return 1;
+    if (ExerciseNativeDirectSiteTarget(profile, legacy_dobby_host, DARTPLANT_ENTRY_DEFAULT, 15) !=
+        0)
+        return 1;
+    if (ExerciseNativeDirectSiteTarget(profile, legacy_dobby_host, DARTPLANT_ENTRY_UNCHECKED, 15) !=
+        0)
+        return 1;
+    if (ExerciseNativeDirectSiteTarget(profile, legacy_dobby_host, DARTPLANT_ENTRY_DEFAULT, 15,
+                                       true) != 0)
+        return 1;
+    if (ExerciseNativeDirectSiteRejections(profile, legacy_dobby_host) != 0) return 1;
+    if (ExerciseNativeDirectSiteRollback(profile, legacy_dobby_host) != 0) return 1;
 
     // This executable is intentionally not a Dart VM. Build a synthetic method
     // only to validate the ARM64 callback/trampoline backend; runtime Function

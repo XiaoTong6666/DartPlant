@@ -46,6 +46,10 @@ add_library(
     fixture_host.cpp
     loader_lifecycle.cpp
     hook_plan_probe.cpp
+    dispatch_target_set_probe.cpp
+    framework_back_probe.cpp
+    receiver_type_probe.cpp
+    receiver_subtype_probe.cpp
     member_probe.cpp
     semantic_probe.cpp
     semantic_consumer.cpp

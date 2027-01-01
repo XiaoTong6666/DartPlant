@@ -6,9 +6,11 @@ import re
 from dataclasses import dataclass
 
 try:
-    from .common import AOT_SCENARIOS
+    from .common import (AOT_SCENARIOS, CALLER_DIRECT_RELATION_CHECKS, FRAMEWORK_BACK_HOOK_CHECKS,
+                         NATIVE_RECEIVER_SUBTYPE_CHECKS, NATIVE_RECEIVER_TYPE_CHECKS)
 except ImportError:
-    from common import AOT_SCENARIOS
+    from common import (AOT_SCENARIOS, CALLER_DIRECT_RELATION_CHECKS, FRAMEWORK_BACK_HOOK_CHECKS,
+                        NATIVE_RECEIVER_SUBTYPE_CHECKS, NATIVE_RECEIVER_TYPE_CHECKS)
 
 
 AOT_CHECKS = ("baseline", "plan", "install", "positive", "negative", "callbacks", "unhook", "restored")
@@ -47,6 +49,12 @@ ASYNC_LEVELS = {
 # In DartPlantCallSiteKind order. A surviving leaf cannot witness a removed wrapper.
 SITES = (("direct_calls", 16), ("inline_leaf_calls", 16), ("table_dispatch", 32), ("dynamic_dispatch", 32))
 CALLERS = ("hookPlanDirect", "hookPlanOptimized", "hookPlanChecked", "hookPlanDynamic")
+FRAMEWORK_BACK_FUNCTIONS = (
+    "_handleStartBackGesture", "_handleUpdateBackGestureProgress",
+    "_handleCancelBackGesture", "_handleCommitBackGesture",
+)
+_FRAMEWORK_ORIGIN = "package:flutter/src/widgets/binding.dart"
+_FRAMEWORK_OWNER = ("generation", "engine", "group", "image", "epoch")
 
 
 def _counts(event: dict, expected: dict[str, int]) -> bool:
@@ -58,6 +66,26 @@ def aot_native_receipts(log_text: str) -> dict[str, list[str]]:
     names = tuple(AOT_SCENARIOS)
     receipts = {}
     for line in log_text.splitlines():
+        _, tag, operation = line.partition("DartPlantFrameworkBack: ")
+        if tag:
+            receipts.setdefault("framework_back", []).append(operation.rstrip())
+            continue
+        _, tag, operation = line.partition("DartPlantDispatchSet: ")
+        if tag:
+            receipts.setdefault("receiver_dispatch", []).append(operation.rstrip())
+            continue
+        _, tag, operation = line.partition("DartPlantCallerDiscovery: ")
+        if tag:
+            receipts.setdefault("caller_direct_relations", []).append(operation.rstrip())
+            continue
+        _, tag, operation = line.partition("DartPlantReceiverSubtype: ")
+        if tag:
+            receipts.setdefault("receiver_native_subtype", []).append(operation.rstrip())
+            continue
+        _, tag, operation = line.partition("DartPlantReceiverType: ")
+        if tag:
+            receipts.setdefault("receiver_native_type", []).append(operation.rstrip())
+            continue
         _, tag, operation = line.partition("DartPlantBehavior: ")
         if tag:
             future = operation.startswith(("op=63 ", "hookPlanPlainFuture ", "hookPlanAwaitFuture "))
@@ -85,6 +113,356 @@ def aot_native_receipts(log_text: str) -> dict[str, list[str]]:
             if index < len(names):
                 receipts.setdefault(names[index], []).append(fields.rstrip())
     return receipts
+
+
+def _framework_fields(row: str, keys: set[str]) -> dict[str, str] | None:
+    if not re.fullmatch(r"[a-z_]+=[^\s=]+(?: [a-z_]+=[^\s=]+)*", row):
+        return None
+    parts = [part.split("=", 1) for part in row.split(" ")]
+    fields = dict(parts)
+    return fields if len(fields) == len(parts) and set(fields) == keys else None
+
+
+def _framework_numbers(fields: dict[str, str], keys: set[str]) -> dict[str, int] | None:
+    numbers = {}
+    for key in keys:
+        text = fields[key]
+        if not re.fullmatch(r"0|[1-9][0-9]{0,19}", text) or int(text) >= 1 << 64:
+            return None
+        numbers[key] = int(text)
+    return numbers
+
+
+def framework_back_receipt(native: list[str]) -> dict | None:
+    """Require the retained generated Functions, exact code and transactional replay.
+
+    Movable heap pointers are deliberately zero in the published live directory.
+    Stable Function slots, exact payload ranges and the full owner bind this proof.
+    The async member proves entry observation only.
+    """
+    if len(native) != 15 or native[0] != "phase=seeded pass=1 seeds=1 strong=1 abi=artifact_assisted":
+        return None
+    target_keys = set((
+        "phase member origin_library library class function runtime_function entry live unique "
+        "code_exact receipt stable_slot function_ptr code_ptr owner_class owner_function "
+        "target_entry target_start target_size requested proven physical abi verified parameters "
+        "suspendable abi_source callback_mode receiver_proof runtime_type receiver_class_id "
+        "snapshot_hash app_build_id code_fingerprint " + " ".join(_FRAMEWORK_OWNER)
+    ).split())
+    target_numbers = set((
+        "member entry live unique code_exact stable_slot function_ptr code_ptr owner_class "
+        "owner_function target_entry target_start target_size requested proven physical abi "
+        "verified parameters suspendable receiver_class_id " + " ".join(_FRAMEWORK_OWNER)
+    ).split())
+    relation_keys = set((
+        "phase member origin_library caller_library caller_class caller runtime_caller "
+        "caller_start caller_size offset call_pc instruction direct_target target_entry live unique "
+        "code_exact stable_slot owner_class owner_function caller_fingerprint " + " ".join(_FRAMEWORK_OWNER)
+    ).split())
+    relation_numbers = set((
+        "member caller_start caller_size offset call_pc instruction direct_target target_entry "
+        "live unique code_exact stable_slot owner_class owner_function " + " ".join(_FRAMEWORK_OWNER)
+    ).split())
+    targets, relations = [], []
+    for member, function in enumerate(FRAMEWORK_BACK_FUNCTIONS):
+        target = _framework_fields(native[1 + member * 2], target_keys)
+        relation = _framework_fields(native[2 + member * 2], relation_keys)
+        if target is None or relation is None:
+            return None
+        target_values = _framework_numbers(target, target_numbers)
+        relation_values = _framework_numbers(relation, relation_numbers)
+        if target_values is None or relation_values is None:
+            return None
+        t, r = target_values, relation_values
+        fixed = dict(phase="target", member=str(member), origin_library=_FRAMEWORK_ORIGIN,
+                     library="dart:mixin_deduplication", function=function, entry="0", live="1",
+                     unique="1", code_exact="1", receipt="stable_live_directory", stable_slot="1",
+                     function_ptr="0", code_ptr="0", requested="1", proven="1", physical="1",
+                     abi="2", verified="1", parameters=str(2 if member < 2 else 1),
+                     suspendable=str(int(member == 3)), abi_source="artifact_assisted",
+                     callback_mode="observe_entry" if member == 3 else "typed_sync",
+                     receiver_proof="unsupported" if member == 3 else "exact",
+                     runtime_type="unsupported" if member == 3 else "WidgetsFlutterBinding")
+        if (any(target[key] != value for key, value in fixed.items())
+                or not re.fullmatch(r"_MixinApplication[0-9]+(?:&[A-Za-z_][A-Za-z0-9_]*)*&WidgetsBinding(?:@[0-9]+)?", target["class"])
+                or not re.fullmatch(re.escape(function) + r"@[0-9]+", target["runtime_function"])
+                or not re.fullmatch(r"[0-9a-f]{32}", target["snapshot_hash"])
+                or not re.fullmatch(r"[0-9a-f]{16,64}", target["app_build_id"])
+                or not re.fullmatch(r"[0-9a-f]{16}", target["code_fingerprint"])
+                or not 0 < t["owner_class"] < 1 << 32 or not t["owner_function"] < (1 << 32) - 1
+                or not 0 < t["target_size"] < 1 << 32
+                or not 0 < t["target_start"] <= t["target_entry"] < t["target_start"] + t["target_size"] < 1 << 64
+                or (t["target_start"] | t["target_entry"] | t["target_size"]) % 4
+                or any(not t[key] for key in _FRAMEWORK_OWNER)
+                or (t["receiver_class_id"] != 0 if member == 3
+                    else not 0 < t["receiver_class_id"] < 1 << 32)):
+            return None
+        fixed_relation = dict(phase="relation", member=str(member), origin_library=_FRAMEWORK_ORIGIN,
+                              caller_library=target["library"], caller_class=target["class"],
+                              caller="_handleBackGestureInvocation", live="1", unique="1",
+                              code_exact="1", stable_slot="1")
+        instruction = r["instruction"]
+        immediate = instruction & 0x03ffffff
+        if immediate & 0x02000000:
+            immediate -= 0x04000000
+        if (any(relation[key] != value for key, value in fixed_relation.items())
+                or not re.fullmatch(r"_handleBackGestureInvocation@[0-9]+", relation["runtime_caller"])
+                or relation["runtime_caller"].partition("@")[2] != target["runtime_function"].partition("@")[2]
+                or not re.fullmatch(r"[0-9a-f]{16}", relation["caller_fingerprint"])
+                or r["owner_class"] != t["owner_class"]
+                or not r["owner_function"] < (1 << 32) - 1
+                or r["owner_function"] == t["owner_function"]
+                or not 0 < r["caller_start"] < 1 << 64 or not 0 < r["caller_size"] < 1 << 32
+                or not 0 <= r["offset"] <= r["caller_size"] - 4
+                or r["call_pc"] != r["caller_start"] + r["offset"]
+                or r["caller_start"] + r["caller_size"] >= 1 << 64
+                or (r["caller_start"] | r["caller_size"] | r["offset"] | r["call_pc"]) % 4
+                or instruction >= 1 << 32 or instruction & 0xfc000000 != 0x94000000
+                or r["call_pc"] + immediate * 4 != r["direct_target"]
+                or r["direct_target"] != t["target_entry"] or r["target_entry"] != t["target_entry"]
+                or any(r[key] != t[key] for key in _FRAMEWORK_OWNER)):
+            return None
+        targets.append({**target, **t})
+        relations.append({**relation, **r})
+
+    first, caller = targets[0], relations[0]
+    target_identity = (*_FRAMEWORK_OWNER, "library", "class", "owner_class", "snapshot_hash", "app_build_id")
+    caller_identity = (*_FRAMEWORK_OWNER, "caller_library", "caller_class", "runtime_caller", "owner_class",
+                       "owner_function", "caller_start", "caller_size", "caller_fingerprint")
+    if (any(any(target[key] != first[key] for key in target_identity) for target in targets)
+            or any(any(relation[key] != caller[key] for key in caller_identity) for relation in relations)
+            or any(target["runtime_function"].partition("@")[2] != first["runtime_function"].partition("@")[2]
+                   for target in targets)
+            or len({target["owner_function"] for target in targets}) != 4
+            or caller["owner_function"] in {target["owner_function"] for target in targets}
+            or len({relation["call_pc"] for relation in relations}) != 4
+            or any(target["receiver_class_id"] != first["receiver_class_id"] for target in targets[:3])):
+        return None
+    ranges = sorted([(target["target_start"], target["target_start"] + target["target_size"])
+                     for target in targets] + [(caller["caller_start"], caller["caller_start"] + caller["caller_size"])])
+    if any(left[1] > right[0] for left, right in zip(ranges, ranges[1:])):
+        return None
+    counts = ("pass=1 start=3 update=2 cancel=1 commit=2 sync_enter=6 sync_leave=6 "
+              f"receiver_proofs=6 receiver_class_id={first['receiver_class_id']} async_enter=2 "
+              "async_leave=0 async_receiver_unsupported=2 checkpoints=8 failures=0")
+    expected = [
+        "phase=observed " + counts,
+        "phase=rollback pass=1 attempts=1 unhooks=1 active_handles=0 admission=0 callbacks=0",
+        "phase=installed pass=1 plans=4 physical=4 complete_function=0 complete_async=0",
+        "phase=active " + counts,
+        "phase=unhooked pass=1 plans=4 physical=4 active_handles=0 admission=0",
+        "phase=restored " + counts + " callbacks_after_unhook=0 resources_released=1",
+    ]
+    if native[9:] != expected:
+        return None
+    return dict(hook_scope="framework_method_entries", abi_source="artifact_assisted",
+                async_scope="entry_observation", complete_function=False, complete_async=False,
+                owner={key: first[key] for key in _FRAMEWORK_OWNER}, targets=targets, relations=relations,
+                sync_entries=6, sync_leaves=6, receiver_proofs=6, async_entries=2, async_leaves=0,
+                async_receiver_proof="unsupported", continuation="not_observed",
+                callbacks_after_unhook=0)
+
+
+def framework_back_passed(event: dict, native: list[str]) -> bool:
+    fields = {"event", "name", "state", "scope", "observer_policy", "hook_scope", "abi_source", "async_scope", "checks"}
+    checks = event.get("checks")
+    return (set(event) == fields and event.get("event") == "scenario" and event.get("name") == "framework_back"
+            and event.get("state") == "pass" and event.get("scope") == "flutter_framework"
+            and event.get("observer_policy") == "all" and event.get("hook_scope") == "framework_method_entries"
+            and event.get("abi_source") == "artifact_assisted" and event.get("async_scope") == "entry_observation"
+            and isinstance(checks, dict) and set(checks) == set(FRAMEWORK_BACK_HOOK_CHECKS)
+            and all(value is True for value in checks.values()) and framework_back_receipt(native) is not None)
+
+
+def receiver_native_type_passed(event: dict, native: list[str]) -> bool:
+    fields = {
+        "event", "name", "state", "scope", "checks", "rounds", "cases", "supported_cases",
+        "unsupported_cases", "gc_allocations", "receiver_relocated", "require_relocation",
+        "comparison", "oracle",
+    }
+    proof = event.get("checks")
+    allocations = event.get("gc_allocations")
+    relocated = event.get("receiver_relocated")
+    require_relocation = event.get("require_relocation")
+    if (set(event) != fields or event.get("scope") != "native_receiver_type"
+            or not isinstance(proof, dict) or set(proof) != set(NATIVE_RECEIVER_TYPE_CHECKS)
+            or not all(value is True for value in proof.values())
+            or not _counts(event, dict(rounds=2, cases=28, supported_cases=16, unsupported_cases=12))
+            or type(allocations) is not int or not 0 < allocations <= 65536
+            or type(relocated) is not bool or type(require_relocation) is not bool
+            or (require_relocation and not relocated)
+            or event.get("comparison") != "exact_runtime_type"
+            or event.get("oracle") != "Dart_runtimeType_equality"):
+        return False
+    install = ("install status=0 abi=2 verified=1 parameters=5 "
+               "requested=0x1 proven=0x1 targets=1")
+    report = ("pass=1 rounds=2 cases=28 enter=56 leave=56 original=56 proofs=112 "
+              "exact=32 different=32 unsupported=48 failures=0 gc_attempts=1 "
+              f"allocations={allocations} relocated={int(relocated)} "
+              f"require_relocation={int(require_relocation)} active=")
+    return native == [install, report + "1", report + "0"]
+
+
+def receiver_native_subtype_passed(event: dict, native: list[str]) -> bool:
+    fields = {
+        "event", "name", "state", "scope", "checks", "rounds", "cases", "supported_cases",
+        "true_cases", "false_cases", "unsupported_cases", "receiver_classes", "gc_allocations",
+        "receiver_relocated", "comparison", "oracle",
+    }
+    proof = event.get("checks")
+    allocations = event.get("gc_allocations")
+    relocated = event.get("receiver_relocated")
+    if (set(event) != fields or event.get("event") != "scenario"
+            or event.get("name") != "receiver_native_subtype" or event.get("state") != "pass"
+            or event.get("scope") != "native_receiver_subtype"
+            or not isinstance(proof, dict) or set(proof) != set(NATIVE_RECEIVER_SUBTYPE_CHECKS)
+            or not all(value is True for value in proof.values())
+            or not _counts(event, dict(rounds=2, cases=32, supported_cases=24, true_cases=16,
+                                      false_cases=8, unsupported_cases=8, receiver_classes=7))
+            or type(allocations) is not int or not 0 < allocations <= 65536
+            or allocations % 8192 or type(relocated) is not bool
+            or event.get("comparison") != "receiver_subtype" or event.get("oracle") != "Dart_is"):
+        return False
+    install = ("install status=0 abi=2 verified=1 parameters=5 "
+               "requested=0x1 proven=0x1 targets=1")
+    report = ("pass=1 rounds=2 cases=32 enter=64 leave=64 original=64 proofs=128 "
+              "subtype=64 not_subtype=32 unsupported=32 failures=0 gc_attempts=1 "
+              f"allocations={allocations} relocated={int(relocated)} receiver_classes=7 active=")
+    return native == [install, "phase=active " + report + "1", "phase=unhooked " + report + "0"]
+
+
+def caller_direct_relations_passed(event: dict, native: list[str]) -> bool:
+    fields = {"event", "name", "state", "scope", "discovery_source", "oracle",
+              "caller_graph_complete", "rounds", "selected_callers", "calls_per_round",
+              "original_calls", "checks"}
+    checks = event.get("checks")
+    if (set(event) != fields or event.get("event") != "scenario"
+            or event.get("name") != "caller_direct_relations" or event.get("state") != "pass"
+            or event.get("scope") != "retained_same_image_direct_calls"
+            or event.get("discovery_source") != "live_vm_code"
+            or event.get("oracle") != "exact_compiler_sidecar_and_Dart"
+            or event.get("caller_graph_complete") is not False
+            or not _counts(event, dict(rounds=16, selected_callers=2, calls_per_round=4,
+                                      original_calls=48))
+            or not isinstance(checks, dict) or set(checks) != set(CALLER_DIRECT_RELATION_CHECKS)
+            or not all(value is True for value in checks.values()) or len(native) != 6):
+        return False
+    discovery = re.fullmatch(
+        r"phase=discovered pass=1 relations=([0-9]+) scanned_callers=([0-9]+) "
+        r"scanned_bytes=([0-9]+) direct_calls=([0-9]+) shared_callers=([0-9]+) "
+        r"unsupported_callers=([0-9]+) retained_scope_complete=([01]) selected=2 oracle_matches=2 "
+        r"decoy_relations=0 scope=retained_same_image caller_graph_complete=0", native[0])
+    if not discovery:
+        return False
+    relations, callers, code_bytes, direct_calls, shared, unsupported, complete = map(int, discovery.groups())
+    if not (2 <= relations <= direct_calls < 1 << 32 and 0 < callers < 1 << 32
+            and 0 < code_bytes < 1 << 32 and code_bytes % 4 == 0
+            and 0 <= shared < 1 << 32 and 0 <= unsupported < 1 << 32
+            and complete == int(shared == 0 and unsupported == 0)):
+        return False
+    owner = None
+    destination = None
+    for caller, row in zip(("hookPlanDirect", "hookPlanOptimized"), native[1:3]):
+        relation = re.fullmatch(
+            rf"caller={caller} offset=([0-9]+) size=([0-9]+) entry_mask=([0-9]+) "
+            r"evidence=([0-9]+) call_pc=([0-9]+) target=([0-9]+) generation=([0-9]+) "
+            r"engine=([0-9]+) group=([0-9]+) image=([0-9]+) epoch=([0-9]+)", row)
+        if not relation:
+            return False
+        offset, size, entry_mask, evidence, pc, target, *identity = map(int, relation.groups())
+        required = 1 | 8 | 16 | 32 | 64 | 128 | 1024 | 2048
+        if (not 0 <= offset <= size - 4 or size > code_bytes or (offset | size | pc | target) % 4
+                or not 0 < entry_mask <= 15 or not pc or not target
+                or evidence & required != required or evidence & ~(required | 2 | 4)
+                or not evidence & (2 | 4) or any(not 0 < field < 1 << 64 for field in identity)
+                or (owner is not None and owner != identity)
+                or (destination is not None and destination != target)):
+            return False
+        owner, destination = identity, target
+    install = "phase=installed pass=1 selected=2 enter=0 leave=0 active=1"
+    report = ("pass=1 rounds=16 enter=32 leave=32 original=48 direct=16 optimized=16 "
+              "filtered=32 checkpoints=64 failures=0 active=")
+    return native[3:] == [install, "phase=active " + report + "1",
+                          "phase=restored " + report + "0"]
+
+
+def dispatch_target_set_passed(native: list[str]) -> bool:
+    """Require one observed, exact-receiver set and its independent member receipts."""
+    if len(native) != 20:
+        return False
+    fixed = {
+        0: "phase=types pass=1 seeds=3 strong=3 observer_targets=2 abi=2 verified=1",
+        5: ("phase=observed pass=1 proofs=4 functions=2 observer_enter=6 observer_leave=6 "
+            "generic_rejected=2 same_cid=1 generic_native_different=2 checkpoints=9 observers_removed=1 failures=0"),
+        6: ("phase=planned pass=1 members=4 physical=2 installed=0 admission=0 "
+            "complete_target_set=0 source_types_released=3 old_api_rejected=1"),
+        7: ("phase=rollback pass=1 attempts=2 unhooks=1 active_handle=0 "
+            "enter=0 leave=0 admission=0 complete_target_set=0"),
+        8: ("phase=installed pass=1 members=4 physical=2 installed=4 admission=1 "
+            "complete_target_set=0 enter=0 leave=0"),
+        13: ("phase=active pass=1 checkpoints=9 enter=4 leave=4 original=6 "
+             "generic_filtered=2 negative_filtered=3 failures=0 admission=1 complete_target_set=0"),
+        14: ("phase=unhooked pass=1 members=4 physical=2 installed=0 admission=0 "
+             "complete_target_set=0 enter=4 leave=4"),
+        19: ("phase=restored pass=1 checkpoints=9 enter=4 leave=4 original=6 "
+             "callbacks_after_unhook=0 failures=0 admission=0 complete_target_set=0 resources_released=1"),
+    }
+    if any(native[index] != expected for index, expected in fixed.items()):
+        return False
+    relations = []
+    required = 1 | 2 | 8 | 16 | 32 | 64 | 512 | 1024 | 2048 | 4096 | 8192
+    for index, (caller, target) in enumerate((
+        ("hookPlanDynamic", "HookPlanSubject"), ("hookPlanChecked", "HookPlanBase"),
+        ("hookPlanDynamic", "HookPlanBase"), ("hookPlanChecked", "HookPlanSubject"),
+    )):
+        match = re.fullmatch(
+            rf"phase=relation member={index} caller={caller} target={target}\.compute "
+            r"library=package:dartplant_fixture/main\.dart caller_start=([0-9]+) "
+            r"caller_size=([0-9]+) offset=([0-9]+) call_pc=([0-9]+) instruction=([0-9]+) "
+            r"target_entry=([0-9]+) target_start=([0-9]+) target_size=([0-9]+) "
+            r"entry=0 evidence=([0-9]+) class_id=([0-9]+) parameters=1 exact=1 "
+            r"generation=([0-9]+) engine=([0-9]+) group=([0-9]+) image=([0-9]+) "
+            r"epoch=([0-9]+) oracle_matches=1", native[index + 1])
+        if not match:
+            return False
+        row = tuple(map(int, match.groups()))
+        start, size, offset, pc, instruction, entry, body, body_size, evidence, cid, *owner = row
+        if (not 0 < start < 1 << 64 or not 0 < size < 1 << 32 or not 0 <= offset <= size - 4
+                or pc != start + offset or pc + 4 >= 1 << 64
+                or (start | size | offset | pc | entry | body | body_size) % 4
+                or not 0 < body <= entry < body + body_size < 1 << 64
+                or not 0 < body_size < 1 << 32 or not 0 < cid < 1 << 32
+                or not 0 <= instruction < 1 << 32 or instruction & 0xfffffc1f != 0xd63f0000
+                or evidence != required or any(not 0 < field < 1 << 64 for field in owner)):
+            return False
+        relations.append(row)
+    if (any(row[10:] != relations[0][10:] for row in relations)
+            or relations[0][:5] != relations[2][:5] or relations[1][:5] != relations[3][:5]
+            or relations[0][3] == relations[1][3]
+            or relations[0][5:8] != relations[3][5:8]
+            or relations[1][5:8] != relations[2][5:8]
+            or relations[0][5] == relations[1][5]
+            or relations[0][9] != relations[3][9] or relations[1][9] != relations[2][9]
+            or relations[0][9] == relations[1][9]):
+        return False
+    # Separate Functions cannot own overlapping payloads in this accepted fixture.
+    first, second = sorted((row[6], row[6] + row[7]) for row in relations[:2])
+    if first[1] > second[0]:
+        return False
+    physical = []
+    for position, phase, coverage in ((9, "active_member", 5), (15, "restored_member", 4)):
+        mapping = []
+        for index in range(4):
+            match = re.fullmatch(
+                rf"phase={phase} member={index} physical=([01]) coverage={coverage} "
+                r"entries=1 leaves=1 unwinds=0", native[position + index])
+            if not match:
+                return False
+            mapping.append(int(match[1]))
+        if mapping[0] != mapping[3] or mapping[1] != mapping[2] or mapping[0] == mapping[1]:
+            return False
+        physical.append(mapping)
+    return physical[0] == physical[1]
 
 
 # Ordered by issue, independent of the numeric ticket base for this process.
@@ -232,9 +610,26 @@ def function_coverage(report: dict, verified: bool) -> dict:
                 record("Global." + member, name, **claims)
         elif name == "receiver_dispatch":
             for cls in ("HookPlanBase", "HookPlanSubject"):
-                claims = (dict(caller="dynamic_and_table", dispatch="dart_type_and_selected_target")
+                claims = (dict(entry="observed_unique_function_entry", caller="observed_retained_blr",
+                               dispatch="native_exact_receiver_target_set",
+                               **{"return": "observed_normal_returns"}, abi="artifact_assisted")
                           if case["scenario_passed"] else {})
                 record(cls + ".compute", name, **claims)
+        elif name == "caller_direct_relations":
+            claims = (dict(entry="selected_direct_sites", caller="decoded_and_observed_direct_paths",
+                           **{"return": "observed_normal_returns"})
+                      if case["scenario_passed"] else {})
+            record("Global.hookPlanAlias", name, **claims)
+        elif name == "framework_back" and case.get("framework_hook"):
+            for member, target in enumerate(case["framework_hook"]["targets"]):
+                claims = {}
+                if case["scenario_passed"]:
+                    claims = dict(entry="selected_framework_method_entry", caller="decoded_retained_direct_BL",
+                                  abi="artifact_assisted_entry_only" if member == 3 else "artifact_assisted")
+                    if member < 3:
+                        claims.update(dispatch="native_exact_WidgetsFlutterBinding_receiver",
+                                      **{"return": "observed_normal_returns"})
+                record(target["class"] + "." + target["function"], name, **claims)
     if "entry_pair" in report:
         pair = next((key for key, status in report["entry_pair"].items() if status == "verified"), None)
         record("EntryPair.take", "hook_plan", **({"entry": pair} if pair else {}))

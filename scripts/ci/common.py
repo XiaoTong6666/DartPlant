@@ -245,27 +245,61 @@ AOT_SCENARIOS = {
     "aot_record": AotExpectation("Global.semanticRecord"),
     "aot_late": AotExpectation("SemanticLate.initialize", exceptions=1),
 }
-# Only the receiver test installs a hook. Keep VM kind and framework behavior
-# visible under their own scopes, including in external-consumer parity reports.
+# Framework hooks have a separate versioned contract. Older families prove
+# channel behavior only; their Dart checks do not establish native hook coverage.
+FRAMEWORK_BACK_LEGACY_CHECKS = (
+    "start", "observer_policy", "update", "cancel", "commit", "rejected", "fallback", "cleanup",
+)
+FRAMEWORK_BACK_HOOK_CHECKS = (
+    "baseline", "seed_type", "observe", "observed_calls", "relation_proofs",
+    "rollback_passthrough", "install", "active_behavior", "per_call_counts", "unhook",
+    "restored", "no_callbacks_after_unhook", "cleanup",
+)
+
+
+def framework_back_checks(flutter: str) -> tuple[str, ...] | None:
+    if flutter in ("3.22.3", "3.24.0"):
+        return FRAMEWORK_BACK_LEGACY_CHECKS
+    if flutter == "3.44.1":
+        return FRAMEWORK_BACK_HOOK_CHECKS
+    return None
+
+
 BEHAVIOR_SCENARIOS = {
     "receiver_dispatch": ("hook_plan", (
-        "baseline", "install", "receiver_types", "dynamic", "table", "override", "same_result",
-        "negative_controls", "edges", "unhook", "type_error", "restored",
+        "baseline", "seed_types", "observe", "observed_calls", "relation_proofs",
+        "rollback_passthrough", "install", "receiver_types", "dynamic", "table", "override",
+        "same_result", "negative_controls", "same_cid_generic_filter", "member_originals",
+        "edges", "unhook", "type_error", "restored",
     )),
     "future_boundary": ("dart_semantics", (
         "plain_identity", "async_identity", "shared_result", "sync_throw", "async_error",
         "delayed_error", "vm_kind",
     )),
-    "framework_back": ("flutter_framework", (
-        "start", "observer_policy", "update", "cancel", "commit", "rejected", "fallback", "cleanup",
-    )),
+    "framework_back": ("flutter_framework", FRAMEWORK_BACK_LEGACY_CHECKS),
 }
 HOOK_PLAN_SCENARIOS = ("hook_plan", "hook_plan_async", "receiver_dispatch", *AOT_SCENARIOS)
+NATIVE_RECEIVER_TYPE_CHECKS = (
+    "baseline", "install", "original_results", "exact_callback_counts",
+    "allocated_in_callback", "unhook", "restored", "no_callbacks_after_unhook",
+)
+NATIVE_RECEIVER_SUBTYPE_CHECKS = (
+    "baseline", "install", "original_results", "exact_callback_counts",
+    "allocated_in_callback", "unhook", "restored", "no_callbacks_after_unhook",
+)
+CALLER_DIRECT_RELATION_CHECKS = (
+    "baseline", "discover", "install", "direct_results", "optimized_results",
+    "unselected_results", "same_name_other_library", "per_call_counts", "original_count",
+    "unhook", "restored", "no_callbacks_after_unhook",
+)
 
 
 RUNTIME_SCENARIOS = (
     "normal",
     *HOOK_PLAN_SCENARIOS,
+    "receiver_native_type",
+    "receiver_native_subtype",
+    "caller_direct_relations",
     "future_boundary",
     "framework_back",
     "arguments_descriptor",
@@ -304,10 +338,18 @@ def is_method_test(test: str) -> bool:
     return test == "method_all" or test in METHOD_SCENARIOS
 
 
+def required_runtime_scenarios(test: str) -> tuple[str, ...]:
+    if test == "all":
+        return RUNTIME_SCENARIOS
+    if test == "hook_plan":
+        return ("hook_plan", "receiver_native_type", "receiver_native_subtype", "caller_direct_relations")
+    return (test,)
+
+
 def required_scenarios(test: str) -> tuple[str, ...]:
     if is_method_test(test):
         return tuple(METHOD_SCENARIOS) if test == "method_all" else (test,)
-    requested = RUNTIME_SCENARIOS if test == "all" else (test,)
+    requested = required_runtime_scenarios(test)
     return COMMON_RUNTIME_SCENARIOS + tuple(
         name for name in requested if name not in COMMON_RUNTIME_SCENARIOS
     )

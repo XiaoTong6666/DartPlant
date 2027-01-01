@@ -282,6 +282,11 @@ struct DartPlantInvocation {
     const DartPlantRuntimeProfile* profile = nullptr;
     const dartplant::abi::DartCallLayout* call_layout = nullptr;
     DartPlantArm64Context* context = nullptr;
+    // Frozen before any listener runs. Public invocation writes taint capture
+    // and receiver-gated dispatch for the remainder of this invocation.
+    uintptr_t entry_return_pc = 0;
+    uint64_t entry_thread = 0;
+    bool entry_context_tainted = false;
     DartPlantInvocationPhase phase = DARTPLANT_INVOCATION_ENTER;
     uint32_t depth = 0;
     DartPlantVmAdapter* vm_adapter = nullptr;

@@ -621,6 +621,26 @@ void ReleaseRuntimeOperation(std::shared_ptr<RuntimeRegistration>* registration)
     if (current->closing && current->active_operations == 0) current->idle.notify_all();
 }
 
+std::shared_ptr<const RuntimeInstructionImageReceipt> MakeInstructionImageReceipt(
+    const RuntimeImage* image, const std::shared_ptr<DartFunctionHandle>& function) {
+    if (!image || !image->IsActive() || !function || !function->code_target ||
+        !function->code_target->payload)
+        return {};
+    const auto owner = image->OwnerIdentity();
+    const auto& target = *function->code_target;
+    const auto& payload = *target.payload;
+    if (!owner.runtime_generation || !owner.engine_incarnation_epoch ||
+        !owner.isolate_group_incarnation_epoch || !owner.image_id ||
+        !owner.image_incarnation_epoch || function->owner != owner || target.owner != owner ||
+        payload.owner != owner || !payload.exact_identity ||
+        !image->ContainsRuntimeRange(target.entry, target.code_size) ||
+        !image->ContainsRuntimeRange(payload.start, payload.instructions_length))
+        return {};
+    return std::make_shared<const RuntimeInstructionImageReceipt>(RuntimeInstructionImageReceipt{
+        owner, image->snapshot.isolate_instructions_runtime,
+        static_cast<size_t>(image->snapshot.isolate_instructions_size)});
+}
+
 DartPlantStatus ResolveLiveIndexedRuntimeMethod(
     const SnapshotIndex& index, const RuntimeImageSet* image_set, const ModuleImage& root_module,
     DartEntryTargetRegistry& entry_targets, const DartPlantMethodQuery& query,
@@ -730,6 +750,7 @@ DartPlantStatus ResolveLiveIndexedRuntimeMethod(
     method->record = std::move(method_record);
     method->module = *module;
     method->function = std::move(function);
+    method->instruction_image = MakeInstructionImageReceipt(owning_image, method->function);
     method->runtime_generation = runtime_generation;
     method->expected_runtime_generation = expected_runtime_generation;
     *out_method = method;
@@ -831,6 +852,7 @@ DartPlantStatus ResolveArtifactIndexedRuntimeMethod(
     method->record = std::move(method_record);
     method->module = module;
     method->function = std::move(function);
+    method->instruction_image = MakeInstructionImageReceipt(runtime_image, method->function);
     method->runtime_generation = runtime_generation;
     method->expected_runtime_generation = expected_runtime_generation;
     *out_method = method;
@@ -1104,6 +1126,18 @@ bool IsCurrentRuntimeMethod(const DartPlantRuntime* runtime, const DartPlantMeth
     if (method->function == nullptr || method->function->image_id == 0) return false;
     const RuntimeImage* image =
         dartplant::RuntimeIsolateGroup(runtime).image_set.FindById(method->function->image_id);
+    if (image && method->instruction_image) {
+        const auto& receipt = *method->instruction_image;
+        const auto& target = method->function->code_target;
+        if (receipt.owner != image->OwnerIdentity() ||
+            receipt.start != image->snapshot.isolate_instructions_runtime ||
+            receipt.size != image->snapshot.isolate_instructions_size || !target ||
+            target->owner != receipt.owner || !target->payload ||
+            target->payload->owner != receipt.owner || !target->payload->exact_identity ||
+            !receipt.Contains(target->entry, target->code_size) ||
+            !receipt.Contains(target->payload->start, target->payload->instructions_length))
+            return false;
+    }
     return image != nullptr && image->IsActive() &&
            method->function->owner == image->OwnerIdentity() &&
            SameModuleIdentity(std::optional<ModuleImage>(image->module),

@@ -94,6 +94,7 @@ add_library(
     src/vm/live_vm.cpp
     src/vm/live_vm_bootstrap.cpp
     src/vm/object_bridge.cpp
+    src/vm/receiver_type.cpp
     src/interceptor/runtime_hook.cpp
     src/interceptor/hook_plan.cpp
     src/interceptor/invocation.cpp
@@ -130,18 +131,21 @@ if(ANDROID)
     target_link_libraries(dartplant_core PRIVATE log)
 endif()
 
+function(dartplant_add_private_dobby binary_dir)
+    if(NOT EXISTS "${DARTPLANT_DOBBY_ROOT}/CMakeLists.txt")
+        message(FATAL_ERROR "DARTPLANT_DOBBY_ROOT must point to a Dobby source tree")
+    endif()
+    # Honor the normal option even when Dobby's older policy version resets
+    # CMP0077. Keep both settings local so a consuming parent's cache and
+    # policy defaults remain untouched.
+    set(DOBBY_GENERATE_SHARED OFF)
+    set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+    add_subdirectory("${DARTPLANT_DOBBY_ROOT}" "${binary_dir}")
+endfunction()
+
 if(DARTPLANT_BUILD_DOBBY_ADAPTER)
     if(NOT TARGET dobby)
-        if(NOT EXISTS "${DARTPLANT_DOBBY_ROOT}/CMakeLists.txt")
-            message(FATAL_ERROR "DARTPLANT_DOBBY_ROOT must point to a Dobby source tree")
-        endif()
-        # Seed Dobby's option in this directory scope without rewriting a
-        # parent project's cache when DartPlant is consumed via add_subdirectory.
-        set(DOBBY_GENERATE_SHARED OFF)
-        add_subdirectory(
-            "${DARTPLANT_DOBBY_ROOT}"
-            "${CMAKE_CURRENT_BINARY_DIR}/third_party/dobby-adapter"
-        )
+        dartplant_add_private_dobby("${CMAKE_CURRENT_BINARY_DIR}/third_party/dobby-adapter")
     endif()
     add_library(dartplant_adapter_dobby STATIC adapters/dobby/dobby_host.cpp)
     target_compile_features(dartplant_adapter_dobby PUBLIC cxx_std_20)
@@ -339,14 +343,7 @@ if(ANDROID)
 
     if(DARTPLANT_BUILD_ANDROID_TESTS)
         if(NOT TARGET dobby)
-            if(NOT EXISTS "${DARTPLANT_DOBBY_ROOT}/CMakeLists.txt")
-                message(FATAL_ERROR "DARTPLANT_DOBBY_ROOT must point to a Dobby source tree")
-            endif()
-            set(DOBBY_GENERATE_SHARED OFF CACHE BOOL "" FORCE)
-            add_subdirectory(
-                "${DARTPLANT_DOBBY_ROOT}"
-                "${CMAKE_CURRENT_BINARY_DIR}/third_party/dobby"
-            )
+            dartplant_add_private_dobby("${CMAKE_CURRENT_BINARY_DIR}/third_party/dobby")
         endif()
 
         add_library(
@@ -499,6 +496,9 @@ if(DARTPLANT_BUILD_TESTS AND NOT ANDROID)
         tests/calling_convention_test.cc
         tests/aot_abi_analyzer_test.cc
         tests/runtime_profiles_test.cc
+        tests/receiver_type_test.cc
+        tests/flutter_vm_observation_test.cc
+        tests/vm_object_lease_test.cc
         tests/shadowhook_adapter_test.cc
         adapters/shadowhook/shadowhook_host.cpp
     )

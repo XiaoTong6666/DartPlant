@@ -123,6 +123,38 @@ typedef DartPlantStatus (*DartPlantReadTypeArgumentsElementCallback)(
     void* user_data, const DartPlantIsolateIdentity* isolate, uint64_t type_arguments_raw,
     uint32_t index, uint64_t* out_raw);
 
+typedef struct DartPlantReceiverTypeInfo {
+    uint32_t struct_size;
+    uint32_t class_id;
+    uint32_t type_parameter_count;
+    uint8_t exact_match;
+} DartPlantReceiverTypeInfo;
+
+// Optional append-only native type observation. The receiver is a slot in an
+// active generated-root lease; expected_type_handle is a strong backend handle
+// owned by this adapter. Neither argument is an unrooted ObjectPtr value.
+// The adapter must acquire its moving-GC observation lease before reading
+// their current targets. No Dart code may run during this callback. OK proves
+// an exact comparison, including a negative result; unsupported shapes must
+// return an error rather than manufacturing a negative type comparison.
+typedef DartPlantStatus (*DartPlantProveReceiverTypeCallback)(
+    void* user_data, const DartPlantIsolateIdentity* isolate, void* receiver_roots,
+    uint32_t receiver_root_index, void* expected_type_handle, DartPlantReceiverTypeInfo* out_info);
+
+typedef struct DartPlantReceiverSubtypeInfo {
+    uint32_t struct_size;
+    uint32_t class_id;
+    uint32_t type_parameter_count;
+    uint8_t is_subtype;
+} DartPlantReceiverSubtypeInfo;
+
+// Same rooted-operand and GC exclusion contract as prove_receiver_type. An OK
+// negative result requires a complete subtype proof, never a failed traversal.
+typedef DartPlantStatus (*DartPlantProveReceiverSubtypeCallback)(
+    void* user_data, const DartPlantIsolateIdentity* isolate, void* receiver_roots,
+    uint32_t receiver_root_index, void* expected_type_handle,
+    DartPlantReceiverSubtypeInfo* out_info);
+
 typedef enum DartPlantVmCapability {
     DARTPLANT_VM_CAP_RUNTIME_ROOTS = 1u << 0,
     DARTPLANT_VM_CAP_OWNER_IDENTITY = 1u << 1,
@@ -141,6 +173,8 @@ typedef enum DartPlantVmCapability {
     DARTPLANT_VM_CAP_FUNCTION_TYPE_LAYOUT = 1u << 14,
     DARTPLANT_VM_CAP_CLOSURE_CALL_LAYOUT = 1u << 15,
     DARTPLANT_VM_CAP_EXCEPTION_BRIDGE_LAYOUT = 1u << 16,
+    DARTPLANT_VM_CAP_RECEIVER_TYPE_LAYOUT = 1u << 19,
+    DARTPLANT_VM_CAP_RECEIVER_SUBTYPE_LAYOUT = 1u << 20,
 } DartPlantVmCapability;
 
 typedef enum DartPlantVmCapabilityEvidenceKind {
@@ -260,6 +294,10 @@ typedef struct DartPlantVmAdapterCallbacks {
     // for V5+ adapters and are intentionally separate from API scopes.
     DartPlantBeginLiveHeapObservationCallback begin_live_heap_observation;
     DartPlantEndLiveHeapObservationCallback end_live_heap_observation;
+    // Optional for V5+. Older callback struct prefixes remain supported.
+    DartPlantProveReceiverTypeCallback prove_receiver_type;
+    // Independent optional capability; the exact-type-only prefix stays valid.
+    DartPlantProveReceiverSubtypeCallback prove_receiver_subtype;
 } DartPlantVmAdapterCallbacks;
 
 DARTPLANT_EXPORT DartPlantStatus
@@ -269,6 +307,9 @@ DARTPLANT_EXPORT DartPlantStatus dartplant_vm_adapter_destroy(DartPlantVmAdapter
 
 DARTPLANT_EXPORT DartPlantStatus dartplant_vm_adapter_attach_isolate(
     DartPlantVmAdapter* adapter, const DartPlantIsolateIdentity* isolate);
+// Retries pending releases of internally owned object handles. A failed
+// release keeps its root alive and returns BUSY; callers may retry detach or
+// enter a VM scope if the backend requires a current isolate to release it.
 DARTPLANT_EXPORT DartPlantStatus dartplant_vm_adapter_detach_isolate(
     DartPlantVmAdapter* adapter, const DartPlantIsolateIdentity* isolate);
 DARTPLANT_EXPORT DartPlantStatus dartplant_vm_enter_isolate(DartPlantVmAdapter* adapter);

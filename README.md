@@ -16,14 +16,16 @@ separately from the runtime core.
 > self-registers and is consumed automatically; unbound legacy metadata is never
 > used as a runtime fallback.
 
-Repository responsibilities:
+Source layout:
 
 ```text
-darthook
-    DartPlant native core, runtime API, resolver, and ARM64 tests
-
-scripts
-    build, test, format, lint, audit, and device-test orchestration for DartPlant
+include/dartplant/   Public C ABI and advanced diagnostics/tooling headers
+src/                Static core, runtime owners, VM resolution, ABI and interceptors
+adapters/           Optional hook-backend, Flutter VM and loader integrations
+tests/              Host, Android ARM64 and Flutter integration fixtures
+scripts/            Build, test, format, lint, audit and deployment orchestration
+tools/              Compiler-oracle, ABI analyzer and legacy metadata indexer
+third_party/        Vendored dependency submodules
 ```
 
 DartPlant is consumed as a third-party CMake dependency. The consuming Android
@@ -37,12 +39,19 @@ target_link_libraries(consumer_native PRIVATE dartplant_core dartplant_adapter_d
 ```
 
 The optional adapter targets are `dartplant_adapter_dobby`,
-`dartplant_adapter_shadowhook`, `dartplant_adapter_flutter_vm`, and the
-version-scoped `dartplant_adapter_flutter_vm_3_4_4`. The Flutter VM adapters
-require `DARTPLANT_DART_SDK_ROOT`. The generic target exposes the checked-in
-descriptor matrix, while the `_3_4_4` target compiles exactly one Flutter
-3.22.3 / Dart 3.4.4 PRODUCT ARM64 descriptor and is the target used by the
-release fixture. The `native_init` compatibility module for
+`dartplant_adapter_shadowhook`, and `dartplant_adapter_flutter_vm`. Version-scoped
+Flutter VM targets are also available:
+
+| Target suffix | Flutter / Dart family |
+| --- | --- |
+| `_3_4_4` | Flutter 3.22.3 / Dart 3.4.4 |
+| `_3_5_0` | Flutter 3.24.0 / Dart 3.5.0 |
+| `_3_12_1` | Flutter 3.44.1 / Dart 3.12.1 |
+
+Each suffix is appended to `dartplant_adapter_flutter_vm`. These targets require
+`DARTPLANT_DART_SDK_ROOT` to name a matching Dart SDK **source checkout**. The
+Flutter fixture links the generic adapter; fixed targets restrict packaging to
+one supported family. The `native_init` compatibility module for
 LSPosed Native API integration is built with `DARTPLANT_BUILD_ANDROID_MODULE=ON`.
 None of these adapters is linked into `dartplant_core`, and DartPlant does not
 own the consumer's module lifecycle.
@@ -277,9 +286,9 @@ dl_iterate_phdr
     -> libapp.so ModuleImage
     -> _kDartIsolateSnapshotData / _kDartIsolateSnapshotInstructions
     -> snapshot hash/features + exact raw-layout profile
-    -> LiveVmContext bootstrap (THR/PP/HEAP_BITS/NULL)
-       -> preferred: validated Dart FFI-entry reserved registers
-       -> fallback: process thread sampler
+    -> owner-thread FFI register anchor (THR/PP/HEAP_BITS/NULL)
+       -> exact VM adapter moving-GC observation lease
+       -> freshly validated LiveVmContext roots
     -> IsolateGroup / ClassTable / ObjectStore / Library / Class / Function
     -> Function* -> Code* -> DartCodePayload -> DartEntryTarget
     -> if the logical Function was dropped by PRODUCT AOT:
@@ -290,11 +299,14 @@ dl_iterate_phdr
 
 Private Dart VM layout facts are no longer duplicated across the live resolver
 and exception bridge. `scripts/data/dart_vm_profiles.json` is the checked-in
-manifest for exact PRODUCT/ARM64/compressed profiles; `scripts/main.py profiles`
-generates `src/vm/generated/runtime_profiles.generated.h`. One profile record
-binds the live heap layout, canonical bool layout, FunctionType layout, Dart
+manifest for exact release (PRODUCT) and profile (non-PRODUCT) ARM64/compressed
+layouts; `scripts/main.py profiles` generates
+`src/vm/generated/runtime_profiles.generated.h`. Each source-verified record
+contains the live heap layout, canonical bool layout, FunctionType layout, Dart
 fixed registers, Dart GP/FPU argument register sequences, and the Thread
-`JumpToFrame` cached-entry offset to the same snapshot hash. It also binds the
+`JumpToFrame` cached-entry offset. Runtime selection binds capabilities
+independently to the current owner; one capability's selected row is not a
+global profile authority. The manifest also binds the
 ARM64 AOT monomorphic/polymorphic instruction-entry offsets needed to reproduce
 Dart's own `Code::PayloadStartOf()` calculation instead of guessing a Code
 payload boundary from the minimum cached entry address. The generator can
@@ -313,9 +325,9 @@ NULL_REG/SPREG/ARGS_DESC_REG` assignments, the `R1,R2,R3,R5,R6,R7` and
 `Code::HasMonomorphicEntry()` / `Code::PayloadStartOf()` relationship and that
 `Code.instructions_length_` is measured from that payload start. It resolves
 every checked-in profile's exact Dart SDK tag and verifies every manifest field
-that the SDK emits as a PRODUCT + ARM64 + compressed `AOT_*` offset, so those
-source-verifiable private layout facts cannot silently drift from the generated
-table.
+that the SDK emits as an ARM64/compressed `AOT_*` offset for the matching build
+mode, so those source-verifiable private layout facts cannot silently drift from
+the generated table.
 
 The Flutter ARM64 release fixture packages no raw DartPlant metadata asset. It
 validates both the live path and a generated exact sidecar for one deliberately
@@ -324,20 +336,25 @@ deterministic `gen_snapshot` for compiler diagnostics, locates the emitted
 machine bytes uniquely in the final `libapp.so`, and binds the record to that
 artifact's snapshot hash/build-id/fingerprint. When initialization is entered from Dart FFI, the
 fixture captures Dart's reserved ARM64 registers before a C++ prologue can reuse
-them and validates that context with the same live-VM semantic checker. The
-process-wide signal sampler remains a fallback for hosts without such a mutator
-entry. Current production limitations include raw-layout profile coverage, ABI
-scope, and exact identity availability for AOT-dropped Functions; unknown or
+them and validates fresh roots inside the adapter's observation lease. A
+process-sampled register snapshot alone cannot authorize a live heap walk;
+bootstrap without a usable observation adapter fails closed. Current production
+limitations include raw-layout profile coverage, ABI scope, and exact identity
+availability for AOT-dropped Functions; unknown or
 heuristic identities fail closed.
 The optional `dartplant_adapter_flutter_vm` target owns the exact private VM
 transition contract separately from the fixture. Its public opaque owner and
-immutable descriptors enumerate snapshot hash, Flutter build-id, Dart/Flutter
-versions, architecture and compression mode. Unknown fingerprints fail closed.
-`dartplant_adapter_flutter_vm_3_4_4` is a separate product target built from the
-same implementation but compile-gated to exactly one descriptor: Flutter 3.22.3
-/ Dart 3.4.4 Android ARM64 PRODUCT AOT. The release fixture links that target and
-asserts `descriptor_count == 1` at cold start. The 3.5.0 / 3.12.1 descriptors in
-the generic target are compatibility profiles, not device-cold validation claims.
+immutable descriptors enumerate snapshot hash, Dart/Flutter versions,
+architecture and compression mode. ELF build IDs are read from the current
+mapped artifacts and bind their runtime incarnation. Unknown fingerprints fail
+closed.
+The generic target preserves its public PRODUCT descriptor matrix. The
+`_3_4_4`, `_3_5_0`, and `_3_12_1` targets compile the same implementation but
+expose only their chosen family's PRODUCT and profile descriptors. The Flutter
+fixture links the generic target and matches its loaded snapshot to a descriptor
+at cold start. Descriptor availability and successful packaging are separate
+from runtime acceptance, which must be verified for each exact family, build
+mode and device.
 The optional `native_init` adapter owns loader-facing lifecycle only: it validates and
 stores the host entries, refreshes the process module inventory on initialization
 and every module-loaded callback, and lets each runtime instance select its own
@@ -402,26 +419,32 @@ supports one logical callback-resource owner at a time; foreign Engine execution
 is fail-closed passthrough rather than an implicit cross-Engine adapter/snapshot
 namespace switch.
 
-## Host tests
+## Build and verification
+
+Use `python3 scripts/main.py` as the canonical entry point. Read
+`project-config.json` and set `ANDROID_HOME` or `ANDROID_SDK_ROOT`; even host
+builds and checks require the configured Android NDK. Initialize the vendored
+dependencies before building:
 
 ```bash
-cmake -S . -B build/host -G Ninja -DCMAKE_BUILD_TYPE=Debug
-cmake --build build/host
-ctest --test-dir build/host --output-on-failure
+git submodule update --init --recursive
 ```
-
-The copied project management scripts are the canonical entry point for
-repeatable builds:
 
 ```bash
 python3 scripts/main.py doctor
 python3 scripts/main.py profiles --check --sdk-root ../sdk
 python3 scripts/main.py build host
 python3 scripts/main.py test host
-python3 scripts/main.py metadata ./target.apk -o ./build/target.metadata.json
+python3 scripts/main.py format --check
+python3 scripts/main.py lint
+python3 scripts/main.py audit
 python3 scripts/main.py build android
 python3 scripts/main.py test device --device <serial>
 ```
+
+`test host` rebuilds and runs the Python, Dart, compiler-oracle, parent-CMake,
+Rust and C++ checks in order. For an already-built C++-only check, use
+`ctest --test-dir build/host --output-on-failure -R dartplant_tests`.
 
 Hosts loaded by the Android/system linker may use native C++ `thread_local`.
 For custom/minimal loaders that do not implement ELF dynamic TLS, configure
@@ -438,16 +461,12 @@ The audit is intentionally applied to the final shared object rather than a
 static DartPlant archive because custom-loader compatibility is a property of
 the complete host image.
 
-The scripts under `scripts/` manage only DartPlant source builds and tests.
+## Legacy offline metadata tools
 
-Clone the repository with its analysis submodules:
-
-```bash
-git submodule update --init --recursive
-```
-
-Metadata generation accepts an APK or a bare `libapp.so`. The vendored
-`flutterdec-loader` extracts the four Dart snapshot images and resolves the
+This tooling is separate from the normal runtime API above and from exact
+embedded compiler artifacts. Metadata generation accepts an APK or a bare
+`libapp.so`. The vendored `flutterdec-loader` extracts the four Dart snapshot
+images and resolves the
 snapshot hash; the vendored adapter invokes `blutter.py` and the Rust indexer
 writes the DartPlant method index:
 
@@ -476,7 +495,7 @@ third_party/blutter
     Dart snapshot deserialization and exact function/class/library recovery
 
 third_party/capstone
-    Capstone 5.0.3 source used to build the vendored blutter ARM64 analyzer
+    Capstone source used to build the vendored blutter ARM64 analyzer
 
 third_party/dobby
     XiaoTong6666/Dobby fork used by ARM64 Android device integration tests
@@ -488,14 +507,7 @@ tools/dartplant-indexer
 ## Android ARM64 build
 
 ```bash
-cmake -S . -B build/android-arm64 -G Ninja \
-  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
-  -DANDROID_ABI=arm64-v8a \
-  -DANDROID_PLATFORM=android-31 \
-  -DDARTPLANT_BUILD_TESTS=OFF \
-  -DDARTPLANT_BUILD_ANDROID_TESTS=ON \
-  -DDARTPLANT_BUILD_ANDROID_MODULE=OFF
-cmake --build build/android-arm64
+python3 scripts/main.py build android
 ```
 
 Run on an attached ARM64 device:
@@ -508,13 +520,18 @@ This standalone device path does not build or deploy the optional `native_init`
 module. Build the `dartplant` shared target separately with
 `-DDARTPLANT_BUILD_ANDROID_MODULE=ON` when testing loader-host integration.
 
-The runtime-layer files are:
+The main runtime and interception entry points are:
 
 ```text
+include/dartplant/dartplant.h
+include/dartplant/hook.h
 include/dartplant/runtime.h
-include/dartplant/runtime_profile.h
 include/dartplant/invocation.h
+include/dartplant/advanced/runtime_profile.h
+src/runtime/default_runtime.cpp
 src/runtime/dart_runtime_resolver.cpp
-src/runtime/dart_dispatch_hook.cpp
-src/runtime/dart_invocation.cpp
+src/interceptor/runtime_hook.cpp
+src/interceptor/hook_plan.cpp
+src/interceptor/callback_dispatch.cpp
+src/interceptor/invocation.cpp
 ```

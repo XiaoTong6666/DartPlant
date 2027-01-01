@@ -107,26 +107,33 @@ bool IsIndirectBranch(uint32_t instruction) {
 bool DecodeDirectBranch(uint32_t instruction, int64_t* out_delta, bool* out_conditional) {
     if (out_delta == nullptr || out_conditional == nullptr) return false;
     if ((instruction & 0xfc000000U) == 0x14000000U) {  // B imm26 (not BL).
-        *out_delta = SignExtend(instruction & 0x03ffffffU, 26) << 2;
+        *out_delta = SignExtend(instruction & 0x03ffffffU, 26) * 4;
         *out_conditional = false;
         return true;
     }
     if ((instruction & 0xff000010U) == 0x54000000U) {  // B.cond imm19.
-        *out_delta = SignExtend((instruction >> 5) & 0x7ffffU, 19) << 2;
+        *out_delta = SignExtend((instruction >> 5) & 0x7ffffU, 19) * 4;
         *out_conditional = true;
         return true;
     }
     if ((instruction & 0x7e000000U) == 0x34000000U) {  // CBZ/CBNZ imm19.
-        *out_delta = SignExtend((instruction >> 5) & 0x7ffffU, 19) << 2;
+        *out_delta = SignExtend((instruction >> 5) & 0x7ffffU, 19) * 4;
         *out_conditional = true;
         return true;
     }
     if ((instruction & 0x7e000000U) == 0x36000000U) {  // TBZ/TBNZ imm14.
-        *out_delta = SignExtend((instruction >> 5) & 0x3fffU, 14) << 2;
+        *out_delta = SignExtend((instruction >> 5) & 0x3fffU, 14) * 4;
         *out_conditional = true;
         return true;
     }
     return false;
+}
+
+bool RelativeBranchTarget(uintptr_t pc, int64_t delta, uintptr_t* out_target) {
+    const uintptr_t magnitude = static_cast<uintptr_t>(delta < 0 ? -delta : delta);
+    if ((delta < 0 && pc < magnitude) || (delta >= 0 && pc > UINTPTR_MAX - magnitude)) return false;
+    *out_target = delta < 0 ? pc - magnitude : pc + magnitude;
+    return true;
 }
 
 #if defined(__aarch64__)
@@ -841,23 +848,27 @@ void* CreateArm64PayloadReturnStub(DartCodePayload* payload, uintptr_t target, s
 #endif
 }
 
-bool CollectReachableArm64Returns(const uint8_t* code, size_t size, uintptr_t logical_start,
-                                  std::vector<Arm64ReturnPatch>* out_returns,
-                                  std::span<const uint32_t> handler_offsets) {
-    if (code == nullptr || out_returns == nullptr || size < sizeof(uint32_t) ||
-        (logical_start & 3U) != 0 || (size & 3U) != 0 || logical_start > UINTPTR_MAX - size) {
+namespace {
+
+bool CollectReachableArm64Graph(const uint8_t* code, size_t size, uintptr_t logical_start,
+                                std::span<const uint32_t> entry_offsets,
+                                std::vector<Arm64ReturnPatch>* out_returns,
+                                std::vector<uintptr_t>* out_calls,
+                                std::span<const uintptr_t> nonreturning_call_targets = {},
+                                bool* out_reached_trap = nullptr) {
+    if (code == nullptr || size < sizeof(uint32_t) || (logical_start & 3U) != 0 ||
+        (size & 3U) != 0 || logical_start > UINTPTR_MAX - size) {
         return false;
     }
     try {
-        out_returns->clear();
         const size_t instruction_count = size / sizeof(uint32_t);
+        for (const uintptr_t target : nonreturning_call_targets)
+            if (target == 0 || (target & 3U) != 0) return false;
         std::vector<uint8_t> visited(instruction_count, 0);
-        std::vector<size_t> pending{0};
-        // A catch block may be entered only by the VM unwinder. Follow the
-        // same bounded graph from each compiler-proven entry, sharing visited
-        // bits with normal control flow. Unreachable sibling RETs stay out.
-        for (const uint32_t offset : handler_offsets) {
-            if (offset == 0 || offset >= size || offset % sizeof(uint32_t)) return false;
+        std::vector<size_t> pending;
+        if (entry_offsets.empty()) pending.push_back(0);
+        for (const uint32_t offset : entry_offsets) {
+            if (offset >= size || offset % sizeof(uint32_t)) return false;
             pending.push_back(offset / sizeof(uint32_t));
         }
         const uintptr_t logical_end = logical_start + size;
@@ -879,22 +890,44 @@ bool CollectReachableArm64Returns(const uint8_t* code, size_t size, uintptr_t lo
             std::memcpy(&instruction, code + index * sizeof(uint32_t), sizeof(instruction));
             const uintptr_t pc = logical_start + index * sizeof(uint32_t);
             if (IsDartReturn(instruction)) {
-                out_returns->push_back({.address = pc, .original_instruction = instruction});
+                if (out_returns != nullptr)
+                    out_returns->push_back({.address = pc, .original_instruction = instruction});
                 continue;
             }
-            if (IsTerminalTrap(instruction)) continue;
+            if (IsTerminalTrap(instruction)) {
+                if (out_reached_trap != nullptr) *out_reached_trap = true;
+                continue;
+            }
             if (IsIndirectBranch(instruction)) return false;
+            if ((instruction & 0xfc000000U) == 0x94000000U) {
+                if (out_calls != nullptr) out_calls->push_back(pc);
+                if (!nonreturning_call_targets.empty()) {
+                    uintptr_t target = 0;
+                    if (!RelativeBranchTarget(pc, SignExtend(instruction & 0x03ffffffU, 26) * 4,
+                                              &target))
+                        return false;
+                    // The caller must independently prove the target's current
+                    // owner and nonreturning behavior. Neither a final BL nor
+                    // an unverified compiler name is a terminal-edge proof.
+                    if (std::find(nonreturning_call_targets.begin(),
+                                  nonreturning_call_targets.end(),
+                                  target) != nonreturning_call_targets.end())
+                        continue;
+                }
+            }
 
             int64_t branch_delta = 0;
             bool conditional = false;
             if (DecodeDirectBranch(instruction, &branch_delta, &conditional)) {
-                const int64_t signed_pc = static_cast<int64_t>(pc);
-                const int64_t signed_target = signed_pc + branch_delta;
-                if (signed_target < 0 ||
-                    !enqueue(static_cast<uintptr_t>(signed_target), &pending)) {
-                    return false;
-                }
+                uintptr_t target = 0;
+                if (!RelativeBranchTarget(pc, branch_delta, &target)) return false;
+                if (!enqueue(target, &pending)) return false;
                 if (!conditional) continue;
+            } else if ((instruction & 0xff000000U) == 0x54000000U) {
+                // The newer BC.cond encoding uses bit 4, unlike B.cond.
+                // Until supported explicitly, its taken edge must not be
+                // mistaken for ordinary fallthrough in a terminal proof.
+                return false;
             }
 
             // BL/BLR are returning calls, so their only intra-Function successor is
@@ -904,21 +937,266 @@ bool CollectReachableArm64Returns(const uint8_t* code, size_t size, uintptr_t lo
             if (index + 1 >= instruction_count) return false;
             pending.push_back(index + 1);
         }
-        std::sort(out_returns->begin(), out_returns->end(),
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+}  // namespace
+
+bool CollectReachableArm64Returns(const uint8_t* code, size_t size, uintptr_t logical_start,
+                                  std::vector<Arm64ReturnPatch>* out_returns,
+                                  std::span<const uint32_t> handler_offsets,
+                                  std::span<const uintptr_t> nonreturning_call_targets) {
+    if (out_returns == nullptr) return false;
+    out_returns->clear();
+    try {
+        // VM-unwinder entries supplement the ordinary root. Preserve the
+        // return collector's existing rejection of offset zero as a handler.
+        std::vector<uint32_t> roots{0};
+        for (const uint32_t offset : handler_offsets) {
+            if (offset == 0) return false;
+            roots.push_back(offset);
+        }
+        std::vector<Arm64ReturnPatch> returns;
+        if (!CollectReachableArm64Graph(code, size, logical_start, roots, &returns, nullptr,
+                                        nonreturning_call_targets) ||
+            returns.empty())
+            return false;
+        std::sort(returns.begin(), returns.end(),
                   [](const Arm64ReturnPatch& left, const Arm64ReturnPatch& right) {
                       return left.address < right.address;
                   });
-        out_returns->erase(
-            std::unique(out_returns->begin(), out_returns->end(),
-                        [](const Arm64ReturnPatch& left, const Arm64ReturnPatch& right) {
-                            return left.address == right.address;
-                        }),
-            out_returns->end());
-        return !out_returns->empty();
+        // Roots share visited bits, so each physical RET is collected once.
+        *out_returns = std::move(returns);
+        return true;
     } catch (...) {
-        out_returns->clear();
         return false;
     }
+}
+
+bool ProveArm64NonReturningGraph(const uint8_t* code, size_t size, uintptr_t logical_start) {
+    std::vector<Arm64ReturnPatch> returns;
+    bool reached_trap = false;
+    return CollectReachableArm64Graph(code, size, logical_start, {}, &returns, nullptr, {},
+                                      &reached_trap) &&
+           returns.empty() && reached_trap;
+}
+
+bool CollectReachableArm64DirectCalls(const uint8_t* code, size_t size, uintptr_t logical_start,
+                                      std::vector<uintptr_t>* out_calls,
+                                      std::span<const uint32_t> entry_offsets) {
+    if (out_calls == nullptr) return false;
+    out_calls->clear();
+    std::vector<uintptr_t> calls;
+    if (!CollectReachableArm64Graph(code, size, logical_start, entry_offsets, nullptr, &calls))
+        return false;
+    std::sort(calls.begin(), calls.end());
+    *out_calls = std::move(calls);
+    return true;
+}
+
+namespace {
+
+constexpr size_t kArm64TerminalWindowBytes = 512;
+constexpr size_t kArm64TerminalTargetBudget = 32;
+constexpr size_t kArm64TerminalCallSiteBudget = 128;
+
+bool HasCurrentInstructionImageReceipt(const DartPlantHook* hook) {
+    if (!hook || !hook->method_storage || !hook->code_target || !hook->code_target->payload)
+        return false;
+    const auto& method = *hook->method_storage;
+    if (!method.function || method.function->code_target != hook->code_target ||
+        !method.instruction_image || !method.runtime_generation ||
+        method.runtime_generation != hook->runtime_generation ||
+        method.expected_runtime_generation != hook->expected_runtime_generation ||
+        method.runtime_generation->load(std::memory_order_acquire) !=
+            method.expected_runtime_generation)
+        return false;
+    const auto& image = *method.instruction_image;
+    const auto& owner = image.owner;
+    const auto& target = *hook->code_target;
+    const auto& payload = *target.payload;
+    return owner.runtime_generation != 0 && owner.engine_incarnation_epoch != 0 &&
+           owner.isolate_group_incarnation_epoch != 0 && owner.image_id != 0 &&
+           owner.image_incarnation_epoch != 0 &&
+           owner.runtime_generation == method.expected_runtime_generation &&
+           method.function->owner == owner && target.owner == owner && payload.owner == owner &&
+           payload.exact_identity && target.code_size >= sizeof(uint32_t) &&
+           target.code_size % sizeof(uint32_t) == 0 &&
+           image.Contains(target.entry, target.code_size) &&
+           image.Contains(payload.start, payload.instructions_length) &&
+           method.module.ContainsExecutable(image.start, image.size);
+}
+
+bool ReadArm64ProofBytes(uintptr_t address, size_t size, std::vector<uint8_t>* out_bytes) {
+    if (!out_bytes || !size || size > kArm64TerminalWindowBytes || address > UINTPTR_MAX - size)
+        return false;
+    try {
+        out_bytes->resize(size);
+        iovec local{out_bytes->data(), size};
+        iovec remote{reinterpret_cast<void*>(address), size};
+        if (syscall(SYS_process_vm_readv, getpid(), &local, 1, &remote, 1, 0) ==
+            static_cast<ssize_t>(size))
+            return true;
+    } catch (...) {
+    }
+    out_bytes->clear();
+    return false;
+}
+
+bool OverlapsPayload(uintptr_t start, size_t size, const DartCodePayload& payload) {
+    const uintptr_t end = payload.end();
+    return end == 0 || start > UINTPTR_MAX - size || (start < end && start + size > payload.start);
+}
+
+size_t Arm64TerminalWindowSize(const DartPlantMethod& method, uintptr_t target) {
+    const auto& image = *method.instruction_image;
+    if ((target & 3U) != 0 || !image.Contains(target, sizeof(uint32_t))) return 0;
+    const uintptr_t image_end = image.start + image.size;
+    size_t size = std::min<size_t>(kArm64TerminalWindowBytes, image_end - target);
+    size_t executable_owners = 0;
+    for (const auto& range : method.module.executable_ranges) {
+        if (target < range.start || target >= range.end) continue;
+        ++executable_owners;
+        size = std::min<size_t>(size, range.end - target);
+    }
+    size &= ~(sizeof(uint32_t) - 1);
+    return executable_owners == 1 && size >= sizeof(uint32_t) && image.Contains(target, size) &&
+                   method.module.ContainsExecutable(target, size)
+               ? size
+               : 0;
+}
+
+}  // namespace
+
+bool ValidateArm64ReturnGraphProofs(const DartPlantHook* hook) {
+    if (!hook) return false;
+    if (hook->nonreturning_call_receipts.empty()) return true;
+    try {
+        if (!HasCurrentInstructionImageReceipt(hook) ||
+            hook->nonreturning_call_receipts.size() > kArm64TerminalTargetBudget)
+            return false;
+        const auto& method = *hook->method_storage;
+        const auto& payload = *hook->code_target->payload;
+        for (const auto& proof : hook->nonreturning_call_receipts) {
+            if (proof.image != method.instruction_image || proof.bytes.empty() ||
+                proof.bytes.size() > kArm64TerminalWindowBytes ||
+                !proof.image->Contains(proof.target, proof.bytes.size()) ||
+                !method.module.ContainsExecutable(proof.target, proof.bytes.size()) ||
+                OverlapsPayload(proof.target, proof.bytes.size(), payload) ||
+                proof.call_pc < hook->code_target->entry ||
+                proof.call_pc - hook->code_target->entry >
+                    hook->code_target->code_size - sizeof(uint32_t) ||
+                !payload.Contains(proof.call_pc, sizeof(uint32_t)) ||
+                payload.pristine_bytes.size() != payload.instructions_length ||
+                Arm64ProofRangeHasManagedCodeLocked(proof.target, proof.bytes.size()))
+                return false;
+            uint32_t instruction = 0;
+            std::memcpy(&instruction,
+                        payload.pristine_bytes.data() + (proof.call_pc - payload.start),
+                        sizeof(instruction));
+            uintptr_t target = 0;
+            if (instruction != proof.call_instruction ||
+                (instruction & 0xfc000000U) != 0x94000000U ||
+                !RelativeBranchTarget(proof.call_pc, SignExtend(instruction & 0x03ffffffU, 26) * 4,
+                                      &target) ||
+                target != proof.target)
+                return false;
+            std::vector<uint8_t> current;
+            if (!ReadArm64ProofBytes(proof.target, proof.bytes.size(), &current) ||
+                current != proof.bytes ||
+                FingerprintCode(current.data(), current.size()) != proof.fingerprint)
+                return false;
+        }
+        // A target may serve multiple BL sites. Validate every matching
+        // physical instruction, including later sites deduplicated during
+        // target discovery. A cached payload alone cannot establish this
+        // relation; entry-backend overlap deliberately fails closed.
+        const uintptr_t start = hook->code_target->entry;
+        const size_t size = hook->code_target->code_size;
+        const auto* code = payload.pristine_bytes.data() + (start - payload.start);
+        size_t call_sites = 0;
+        for (size_t offset = 0; offset < size; offset += sizeof(uint32_t)) {
+            uint32_t instruction = 0;
+            std::memcpy(&instruction, code + offset, sizeof(instruction));
+            if ((instruction & 0xfc000000U) != 0x94000000U) continue;
+            if (++call_sites > kArm64TerminalCallSiteBudget) return false;
+            uintptr_t target = 0;
+            if (!RelativeBranchTarget(start + offset, SignExtend(instruction & 0x03ffffffU, 26) * 4,
+                                      &target))
+                return false;
+            if (std::none_of(hook->nonreturning_call_receipts.begin(),
+                             hook->nonreturning_call_receipts.end(),
+                             [target](const auto& proof) { return proof.target == target; }))
+                continue;
+            std::vector<uint8_t> call_bytes;
+            if (!ReadArm64ProofBytes(start + offset, sizeof(instruction), &call_bytes) ||
+                std::memcmp(call_bytes.data(), &instruction, sizeof(instruction)) != 0)
+                return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool PrepareArm64ReturnGraph(DartPlantHook* hook, std::vector<Arm64ReturnPatch>* out_returns) {
+    if (!hook || !out_returns || !hook->code_target || !hook->code_target->payload) return false;
+    out_returns->clear();
+    hook->nonreturning_call_receipts.clear();
+    const auto& payload = *hook->code_target->payload;
+    const uintptr_t start = hook->code_target->entry;
+    const size_t size = hook->code_target->code_size;
+    if (!payload.Contains(start, size) ||
+        payload.pristine_bytes.size() != payload.instructions_length)
+        return false;
+    const auto* code = payload.pristine_bytes.data() + (start - payload.start);
+    const std::span<const uint32_t> handlers =
+        hook->method_storage ? std::span<const uint32_t>(hook->method_storage->handler_offsets)
+                             : std::span<const uint32_t>();
+    if (CollectReachableArm64Returns(code, size, start, out_returns, handlers)) return true;
+    if (!HasCurrentInstructionImageReceipt(hook)) return false;
+    try {
+        std::vector<uintptr_t> inspected;
+        std::vector<uintptr_t> proven;
+        std::vector<Arm64NonReturningCallReceipt> receipts;
+        inspected.reserve(kArm64TerminalTargetBudget);
+        size_t call_sites = 0;
+        for (size_t offset = 0; offset + sizeof(uint32_t) <= size; offset += sizeof(uint32_t)) {
+            uint32_t instruction = 0;
+            std::memcpy(&instruction, code + offset, sizeof(instruction));
+            if ((instruction & 0xfc000000U) != 0x94000000U) continue;
+            if (++call_sites > kArm64TerminalCallSiteBudget) return false;
+            uintptr_t target = 0;
+            if (!RelativeBranchTarget(start + offset, SignExtend(instruction & 0x03ffffffU, 26) * 4,
+                                      &target))
+                return false;
+            if (std::find(inspected.begin(), inspected.end(), target) != inspected.end()) continue;
+            if (inspected.size() == kArm64TerminalTargetBudget) return false;
+            inspected.push_back(target);
+            const size_t window = Arm64TerminalWindowSize(*hook->method_storage, target);
+            if (!window || OverlapsPayload(target, window, payload)) continue;
+            if (Arm64ProofRangeHasManagedCodeLocked(target, window)) return false;
+            std::vector<uint8_t> bytes;
+            if (!ReadArm64ProofBytes(target, window, &bytes)) return false;
+            if (!ProveArm64NonReturningGraph(bytes.data(), bytes.size(), target)) continue;
+            const auto fingerprint = FingerprintCode(bytes.data(), bytes.size());
+            receipts.push_back({hook->method_storage->instruction_image, start + offset,
+                                instruction, target, std::move(bytes), fingerprint});
+            proven.push_back(target);
+        }
+        if (proven.empty() ||
+            !CollectReachableArm64Returns(code, size, start, out_returns, handlers, proven))
+            return false;
+        hook->nonreturning_call_receipts = std::move(receipts);
+        if (ValidateArm64ReturnGraphProofs(hook)) return true;
+    } catch (...) {
+    }
+    out_returns->clear();
+    hook->nonreturning_call_receipts.clear();
+    return false;
 }
 
 DartPlantStatus InstallArm64ReturnInterception(DartPlantHook* hook) {
@@ -940,12 +1218,8 @@ DartPlantStatus InstallArm64ReturnInterception(DartPlantHook* hook) {
         return DARTPLANT_PROFILE_MISMATCH;
     }
 
-    std::span<const uint32_t> handler_offsets;
-    if (hook->method_storage) handler_offsets = hook->method_storage->handler_offsets;
     std::vector<Arm64ReturnPatch> candidates;
-    const size_t pristine_offset = static_cast<size_t>(start - payload->start);
-    if (!CollectReachableArm64Returns(payload->pristine_bytes.data() + pristine_offset, end - start,
-                                      start, &candidates, handler_offsets)) {
+    if (!PrepareArm64ReturnGraph(hook, &candidates)) {
         SetLastError(
             "Dart callback entry has no complete reachable ARM64 RET graph; indirect/tail exits fail closed");
         if (payload->return_interception_consumers == 0 && payload->return_patches.empty()) {
@@ -1041,7 +1315,7 @@ DartPlantStatus InstallArm64ReturnInterception(DartPlantHook* hook) {
         uint32_t branch = 0;
         if (current != candidate.original_instruction ||
             !EncodeDirectBranch(candidate.address, return_entry, &branch) ||
-            !RetainPublishedReturnPayload(payload) ||
+            !ValidateArm64ReturnGraphProofs(hook) || !RetainPublishedReturnPayload(payload) ||
             !WriteExecutableInstruction(candidate.address, branch)) {
             return rollback_newly_installed("failed to install ARM64 Dart return interception");
         }

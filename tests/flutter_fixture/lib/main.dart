@@ -12,6 +12,8 @@ import 'dartplant_native.dart';
 import 'external_module_native.dart';
 import 'hook_plan_decoy.dart' as decoy;
 import 'method_counterexamples.dart';
+import 'receiver_subtype_probe.dart';
+import 'receiver_type_probe.dart';
 import 'semantic_probe.dart';
 import 'deferred_probe.dart' deferred as deferred_probe;
 import 'package:flutter/services.dart';
@@ -38,6 +40,9 @@ const _ciRuntimeTests = <String, String>{
   ...behaviorProbeLabels,
   'hook_plan_async': 'HookPlan · 异步入口、协作事件与结果 A0–A3',
   'hook_plan': 'HookPlan · 方法、异步边界、FFI、派发与回滚',
+  'receiver_native_type': 'Receiver · 原生精确运行时类型证明',
+  'receiver_native_subtype': 'Receiver · 原生子类型与泛型继承证明',
+  'caller_direct_relations': 'Caller · 原生直接调用关系发现与验证',
   'normal': 'instrumentedAdd · ABI 与共享代码',
   'arguments_descriptor': '参数描述符',
   'closure': '闭包接收者',
@@ -75,7 +80,10 @@ final _suiteResult = ValueNotifier<({bool passed, bool canRun})?>(null);
 class HookPlanBase<T extends num> {
   @pragma('vm:entry-point')
   @pragma('vm:never-inline')
-  int compute(T value) => value.toInt() + 1000;
+  int compute(T value) {
+    ++dispatchBaseBodyCalls;
+    return value.toInt() + 1000;
+  }
 }
 
 // Exercise both checked and statically safe calls. Regular AOT methods can
@@ -88,15 +96,40 @@ class HookPlanSubject<T extends num> extends HookPlanBase<T> {
   @pragma('vm:entry-point')
   @pragma('vm:never-inline')
   int compute(T value) {
+    ++dispatchSubjectBodyCalls;
     final number = value.toInt();
     if (number < 0) return compute((number + 1) as T) + 1;
     return number * 3 + bias;
   }
 }
 
+int dispatchBaseBodyCalls = 0;
+int dispatchSubjectBodyCalls = 0;
+int _checkedDispatchBodyCalls = 0;
+
+// A short-lived verified entry transfers the actual Type objects into strong
+// native handles. No class name, CID or Dart-side type verdict is transferred.
 @pragma('vm:entry-point')
 @pragma('vm:never-inline')
-int hookPlanAlias(int value) => value + 53;
+int hookPlanDispatchType(Object expectedType, int slot) => slot * 37 + 709;
+
+int frameworkTypeSeedCalls = 0;
+
+@pragma('vm:entry-point')
+@pragma('vm:never-inline')
+int hookPlanFrameworkType(Object expectedType, int slot) {
+  ++frameworkTypeSeedCalls;
+  return slot * 41 + 811;
+}
+
+int _callerRelationBodyCalls = 0;
+
+@pragma('vm:entry-point')
+@pragma('vm:never-inline')
+int hookPlanAlias(int value) {
+  ++_callerRelationBodyCalls;
+  return value + 53;
+}
 
 @pragma('vm:entry-point')
 @pragma('vm:never-inline')
@@ -122,8 +155,102 @@ int hookPlanDynamic(dynamic receiver, int value) =>
 
 @pragma('vm:entry-point')
 @pragma('vm:never-inline')
-int hookPlanChecked(HookPlanBase<num> receiver, num value) =>
-    receiver.compute(value);
+int hookPlanChecked(HookPlanBase<num> receiver, num value) {
+  // Witness this caller independently of the receiver body, including when
+  // the checked dispatch rejects a value before compute can run.
+  ++_checkedDispatchBodyCalls;
+  return receiver.compute(value);
+}
+
+@pragma('vm:entry-point')
+@pragma('vm:never-inline')
+int hookPlanReceiverType(Object? receiver, Object expected, int expectation,
+    int typeParameters, int caseId) {
+  ++_receiverTypeBodyCalls;
+  // This is an independent Dart oracle. The native callback reads VM type
+  // evidence from its root lease before returning to this original.
+  final exact = receiver.runtimeType == expected;
+  return caseId * 1000 +
+      typeParameters * 10 +
+      expectation * 100 +
+      (exact ? 1 : 0);
+}
+
+int _receiverTypeBodyCalls = 0;
+
+@pragma('vm:entry-point')
+@pragma('vm:never-inline')
+int hookPlanReceiverSubtype(Object? receiver, Object expected, int expectation,
+    int typeParameters, int caseId) {
+  ++_receiverSubtypeBodyCalls;
+  if (expected is! Type) return -caseId;
+  // These static Dart tests run in the original body after Enter returns.
+  // The runner has its own switch and checks this body executes exactly once.
+  final bool subtype;
+  if (caseId == 1 || caseId == 8 || caseId == 10) {
+    subtype = receiver is ReceiverSubtypeBox<ReceiverSubtypeAnimal>;
+  } else if (caseId == 2) {
+    subtype = receiver is ReceiverSubtypeBox<Object>;
+  } else if (caseId == 3 || caseId == 17 || caseId == 24) {
+    subtype = receiver is ReceiverSubtypeBox<ReceiverSubtypeCat>;
+  } else if (caseId == 4) {
+    subtype = receiver
+        is ReceiverSubtypeBox<ReceiverSubtypeBox<ReceiverSubtypeAnimal>>;
+  } else if (caseId == 5) {
+    subtype = receiver is ReceiverSubtypeInherited<ReceiverSubtypeAnimal>;
+  } else if (caseId == 6) {
+    subtype =
+        receiver is ReceiverSubtypePair<ReceiverSubtypeDog, ReceiverSubtypeCat>;
+  } else if (caseId == 7) {
+    subtype = receiver
+        is ReceiverSubtypePair<ReceiverSubtypeAnimal, ReceiverSubtypeAnimal>;
+  } else if (caseId == 9) {
+    subtype = receiver is ReceiverSubtypeMarker<ReceiverSubtypeAnimal>;
+  } else if (caseId == 11) {
+    subtype = receiver
+        is ReceiverSubtypeRoot<ReceiverSubtypeBox<ReceiverSubtypeAnimal>>;
+  } else if (caseId == 12) {
+    subtype = receiver is ReceiverSubtypeLeft<ReceiverSubtypeAnimal>;
+  } else if (caseId == 13) {
+    subtype = receiver is ReceiverSubtypeRight<ReceiverSubtypeAnimal>;
+  } else if (caseId == 14 || caseId == 27) {
+    subtype = receiver is ReceiverSubtypeBox<ReceiverSubtypeAnimal>?;
+  } else if (caseId == 15 || caseId == 25 || caseId == 26 || caseId == 28) {
+    subtype = receiver is Object;
+  } else if (caseId == 16) {
+    subtype = receiver is ReceiverSubtypeBox<num>;
+  } else if (caseId == 18 || caseId == 21) {
+    subtype = receiver is ReceiverSubtypeBox<ReceiverSubtypeDog>;
+  } else if (caseId == 19) {
+    subtype =
+        receiver is ReceiverSubtypeBox<ReceiverSubtypeBox<ReceiverSubtypeDog>>;
+  } else if (caseId == 20) {
+    subtype =
+        receiver is ReceiverSubtypePair<ReceiverSubtypeCat, ReceiverSubtypeDog>;
+  } else if (caseId == 22) {
+    subtype = receiver is ReceiverSubtypeMarker<ReceiverSubtypeDog>;
+  } else if (caseId == 23) {
+    subtype =
+        receiver is ReceiverSubtypeRoot<ReceiverSubtypeBox<ReceiverSubtypeDog>>;
+  } else if (caseId == 29) {
+    subtype = receiver is ReceiverSubtypeBox<ReceiverSubtypeCat Function()>;
+  } else if (caseId == 30) {
+    subtype = receiver
+        is ReceiverSubtypeBox<(ReceiverSubtypeCat, ReceiverSubtypeCat)>;
+  } else if (caseId == 31) {
+    subtype = receiver is ReceiverSubtypeBox<FutureOr<ReceiverSubtypeCat>>;
+  } else if (caseId == 32) {
+    subtype = receiver is ReceiverSubtypeBox<List<ReceiverSubtypeCat>>;
+  } else {
+    throw RangeError.value(caseId);
+  }
+  return caseId * 1000 +
+      typeParameters * 10 +
+      expectation * 100 +
+      (subtype ? 1 : 0);
+}
+
+int _receiverSubtypeBodyCalls = 0;
 
 @pragma('vm:entry-point')
 @pragma('vm:never-inline')
@@ -144,6 +271,7 @@ bool _hookPlanCalls(HookPlanSubject<int> subject, int rounds,
   final control = HookPlanBase<num>();
   final twin = decoy.HookPlanSubject();
   final tearOff = subject.compute;
+  final checkedBefore = _checkedDispatchBodyCalls;
   var ok = true;
   for (var round = 0; round < rounds; ++round) {
     // Sample each edge separately. A missed target and a spurious callback
@@ -176,7 +304,7 @@ bool _hookPlanCalls(HookPlanSubject<int> subject, int rounds,
         ok;
     ok = checkpoint(8) && ok;
   }
-  return ok;
+  return ok && _checkedDispatchBodyCalls - checkedBefore == rounds * 2;
 }
 
 @pragma('vm:never-inline')
@@ -515,13 +643,16 @@ bool _entryPairCalls({bool trace = false}) {
 
 Future<void> _runHookPlanProof() async {
   final subject = HookPlanSubject<int>(7);
+  final checkedBefore = _checkedDispatchBodyCalls;
   var checked = false;
   try {
     hookPlanChecked(subject, 1.5);
   } on TypeError {
     checked = true;
   }
-  final baseline = checked && _hookPlanCalls(subject, 2);
+  final baseline = checked &&
+      _checkedDispatchBodyCalls == checkedBefore + 1 &&
+      _hookPlanCalls(subject, 2);
   final prepare = DartPlantNative.hookPlanProbe(0);
   final exactLibrary = prepare == 1 && DartPlantNative.hookPlanProbe(11) == 1;
   final rollback = prepare == 1 ? DartPlantNative.hookPlanProbe(1) : 0;
@@ -596,6 +727,9 @@ Future<void> _runHookPlanProof() async {
   }
   final pairRestored =
       pairUnhook && _entryPairCalls() && DartPlantNative.hookPlanProbe(26) == 1;
+  final receiverTypePassed = _runReceiverNativeTypeProof();
+  final receiverSubtypePassed = _runReceiverNativeSubtypeProof();
+  final callerRelationsPassed = _runCallerDirectRelationsProof();
   _ciScenario(
       'hook_plan',
       baseline &&
@@ -629,7 +763,10 @@ Future<void> _runHookPlanProof() async {
           memberCalls &&
           memberRestored &&
           pairCalls &&
-          pairRestored,
+          pairRestored &&
+          receiverTypePassed &&
+          receiverSubtypePassed &&
+          callerRelationsPassed,
       <String, Object?>{
         'baseline': baseline,
         'prepare': prepare,
@@ -666,7 +803,128 @@ Future<void> _runHookPlanProof() async {
         'entry_pair_targets': targets,
         'entry_pair_calls': pairCalls,
         'entry_pair_restored': pairRestored,
+        'receiver_native_type': receiverTypePassed,
+        'receiver_native_subtype': receiverSubtypePassed,
+        'caller_direct_relations': callerRelationsPassed,
       });
+}
+
+bool _runCallerDirectRelationsProof() {
+  const rounds = 16;
+  final checks = <String, bool>{
+    'baseline': false,
+    'discover': false,
+    'install': false,
+    'direct_results': true,
+    'optimized_results': true,
+    'unselected_results': true,
+    'same_name_other_library': true,
+    'per_call_counts': true,
+    'original_count': false,
+    'unhook': false,
+    'restored': false,
+    'no_callbacks_after_unhook': false,
+  };
+  bool batch({required bool active}) {
+    final before = _callerRelationBodyCalls;
+    var callsOk = true;
+    for (var round = 0; round < rounds; ++round) {
+      bool checkpoint(int step) =>
+          !active ||
+          DartPlantNative.hookPlanProbe(
+                  202, round * 4 + step, _callerRelationBodyCalls - before) ==
+              1;
+      final direct = hookPlanDirect(round) == round + 54;
+      checks['direct_results'] = direct && checks['direct_results']!;
+      callsOk = checkpoint(1) && direct && callsOk;
+      final optimized = hookPlanOptimized(round) == round + 58;
+      checks['optimized_results'] = optimized && checks['optimized_results']!;
+      callsOk = checkpoint(2) && optimized && callsOk;
+      final unselected = hookPlanAlias(round) == round + 53;
+      checks['unselected_results'] =
+          unselected && checks['unselected_results']!;
+      callsOk = checkpoint(3) && unselected && callsOk;
+      final otherLibrary = decoy.hookPlanDirect(round) == round - 52;
+      checks['same_name_other_library'] =
+          otherLibrary && checks['same_name_other_library']!;
+      callsOk = checkpoint(4) && otherLibrary && callsOk;
+    }
+    return callsOk && _callerRelationBodyCalls - before == rounds * 3;
+  }
+
+  try {
+    checks['baseline'] = batch(active: false);
+    checks['discover'] = DartPlantNative.hookPlanProbe(200) == 1;
+    checks['install'] =
+        checks['discover']! && DartPlantNative.hookPlanProbe(201) == 1;
+    if (checks['install']!) {
+      final before = _callerRelationBodyCalls;
+      try {
+        checks['per_call_counts'] = batch(active: true);
+        checks['original_count'] =
+            _callerRelationBodyCalls - before == rounds * 3;
+      } finally {
+        checks['unhook'] = DartPlantNative.hookPlanProbe(203) == 1;
+      }
+    } else {
+      checks['per_call_counts'] = false;
+      DartPlantNative.hookPlanProbe(203);
+    }
+    final beforeRestored = _callerRelationBodyCalls;
+    checks['restored'] = batch(active: false);
+    checks['no_callbacks_after_unhook'] = DartPlantNative.hookPlanProbe(
+            204, 0, _callerRelationBodyCalls - beforeRestored) ==
+        1;
+    final passed = checks.values.every((value) => value);
+    _ciScenario('caller_direct_relations', passed, {
+      'scope': 'retained_same_image_direct_calls',
+      'discovery_source': 'live_vm_code',
+      'oracle': 'exact_compiler_sidecar_and_Dart',
+      'caller_graph_complete': false,
+      'rounds': rounds,
+      'selected_callers': 2,
+      'calls_per_round': 4,
+      'original_calls': rounds * 3,
+      'checks': checks,
+    });
+    return passed;
+  } catch (error) {
+    DartPlantNative.hookPlanProbe(203);
+    DartPlantNative.hookPlanProbe(204);
+    _ciScenario('caller_direct_relations', false, {
+      'scope': 'retained_same_image_direct_calls',
+      'error': error.toString()
+    });
+    return false;
+  }
+}
+
+bool _runReceiverNativeTypeProof() {
+  try {
+    final result = runReceiverNativeType(
+        DartPlantNative.hookPlanProbe, hookPlanReceiverType,
+        bodyCalls: () => _receiverTypeBodyCalls);
+    _ciScenario('receiver_native_type', result.passed, result.details);
+    return result.passed;
+  } catch (error) {
+    _ciScenario('receiver_native_type', false,
+        {'scope': 'native_receiver_type', 'error': error.toString()});
+    return false;
+  }
+}
+
+bool _runReceiverNativeSubtypeProof() {
+  try {
+    final result = runReceiverNativeSubtype(
+        DartPlantNative.hookPlanProbe, hookPlanReceiverSubtype,
+        bodyCalls: () => _receiverSubtypeBodyCalls);
+    _ciScenario('receiver_native_subtype', result.passed, result.details);
+    return result.passed;
+  } catch (error) {
+    _ciScenario('receiver_native_subtype', false,
+        {'scope': 'native_receiver_subtype', 'error': error.toString()});
+    return false;
+  }
 }
 
 void _ciEvent(String event, Map<String, Object?> fields) {
@@ -726,6 +984,9 @@ Future<void> _runBehaviorProbe(String name) async {
   };
   try {
     final checks = switch (name) {
+      'framework_back' when _ciFlutterVersion == '3.44.1' =>
+        await runFrameworkBackHook(DartPlantNative.hookPlanProbe,
+            notifyAll: true),
       'framework_back' when policy != 'unknown' =>
         await runFrameworkBack(notifyAll: policy == 'all'),
       'receiver_dispatch' => runReceiverDispatch(DartPlantNative.hookPlanProbe),
@@ -737,6 +998,16 @@ Future<void> _runBehaviorProbe(String name) async {
       'scope': scope,
       'checks': checks,
       if (name == 'framework_back') 'observer_policy': policy,
+      if (name == 'framework_back' && _ciFlutterVersion == '3.44.1') ...{
+        'hook_scope': 'framework_method_entries',
+        'abi_source': 'artifact_assisted',
+        'async_scope': 'entry_observation',
+      },
+      if (name == 'receiver_dispatch') ...{
+        'relation_scope': 'observed_exact_receiver',
+        'abi_source': 'artifact_assisted',
+        'complete_target_set': false,
+      },
     });
   } catch (error) {
     _ciScenario(name, false, {'scope': scope, 'error': error.toString()});
@@ -2384,6 +2655,15 @@ Future<void> main() async {
     });
 
     if (wants('hook_plan')) await _runHookPlanProof();
+    // The all/HookPlan path already reports this probe. Keep the independent
+    // selection available without creating duplicate native receipts in all.
+    if (requestedTest == 'receiver_native_type') _runReceiverNativeTypeProof();
+    if (requestedTest == 'receiver_native_subtype') {
+      _runReceiverNativeSubtypeProof();
+    }
+    if (requestedTest == 'caller_direct_relations') {
+      _runCallerDirectRelationsProof();
+    }
     if (wants('hook_plan_async')) await _runHookPlanAsyncProof();
     for (final name in behaviorProbeLabels.keys) {
       if (wants(name)) await _runBehaviorProbe(name);

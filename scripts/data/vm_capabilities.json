@@ -171,6 +171,24 @@
       "cold_required": false,
       "verified_after_create": false,
       "ci_required_event": false
+    },
+    {
+      "key": "receiver_type_layout",
+      "cpp_symbol": "kCapabilityReceiverTypeLayout",
+      "diagnostic_name": "ReceiverType",
+      "bit": 524288,
+      "cold_required": false,
+      "verified_after_create": false,
+      "ci_required_event": false
+    },
+    {
+      "key": "receiver_subtype_layout",
+      "cpp_symbol": "kCapabilityReceiverSubtypeLayout",
+      "diagnostic_name": "ReceiverSubtype",
+      "bit": 1048576,
+      "cold_required": false,
+      "verified_after_create": false,
+      "ci_required_event": false
     }
   ]
 }

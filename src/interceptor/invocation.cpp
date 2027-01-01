@@ -323,6 +323,7 @@ bool ReadLocation(const DartPlantInvocation* invocation, const DartPlantAbiLocat
 
 bool WriteLocation(DartPlantInvocation* invocation, const DartPlantAbiLocation& location,
                    uint64_t value) {
+    invocation->entry_context_tainted = true;
     if (location.kind == DARTPLANT_ABI_FP_REGISTER) {
         if (location.index >= 32) return false;
         std::memcpy(invocation->context->v[location.index], &value, sizeof(value));
@@ -386,6 +387,7 @@ bool WriteVerifiedLocation(DartPlantInvocation* invocation,
                            const dartplant::abi::DartAbiLocation& location, uint64_t value,
                            bool result_location = false) {
     if (invocation == nullptr || invocation->context == nullptr) return false;
+    invocation->entry_context_tainted = true;
     bool written = false;
     switch (location.kind) {
     case dartplant::abi::DartAbiLocationKind::kGpRegister:
@@ -771,6 +773,107 @@ DartPlantStatus EncodeVerifiedTaggedPair(DartPlantInvocation* invocation,
     return DARTPLANT_OK;
 }
 
+template <typename Proof, typename Info, typename Callback>
+DartPlantStatus ProveInvocationReceiver(DartPlantRuntime* runtime, DartPlantInvocation* invocation,
+                                        uint32_t argument_index,
+                                        const DartPlantObjectHandle* expected_type,
+                                        Proof* out_proof, Callback callback,
+                                        uint8_t Info::* comparison,
+                                        uint8_t Proof::* proof_comparison) {
+    if (out_proof == nullptr || out_proof->struct_size < sizeof(*out_proof)) {
+        dartplant::SetLastError("receiver type proof output is invalid");
+        return DARTPLANT_INVALID_ARGUMENT;
+    }
+    *out_proof = {};
+    out_proof->struct_size = sizeof(*out_proof);
+    if (runtime == nullptr || invocation == nullptr || expected_type == nullptr) {
+        dartplant::SetLastError("receiver type proof arguments are invalid");
+        return DARTPLANT_INVALID_ARGUMENT;
+    }
+    if (invocation->phase != DARTPLANT_INVOCATION_ENTER) {
+        dartplant::SetLastError("receiver type proof is only available during enter");
+        return DARTPLANT_INVALID_INVOCATION_PHASE;
+    }
+    auto operation = dartplant::AcquireRuntimeOperation(runtime);
+    if (!operation) return DARTPLANT_RUNTIME_NOT_READY;
+    std::lock_guard runtime_lock(runtime->mutex);
+    const auto* method = invocation->requested_method;
+    if (method == nullptr || method->function == nullptr || invocation->hook == nullptr ||
+        invocation->runtime_generation == nullptr ||
+        invocation->runtime_generation != runtime->generation ||
+        invocation->expected_runtime_generation !=
+            runtime->generation->load(std::memory_order_acquire) ||
+        !dartplant::RuntimeReadyForMethodOperation(runtime, method) ||
+        !dartplant::IsCurrentRuntimeMethod(runtime, method)) {
+        dartplant::SetLastError("receiver type proof belongs to a stale runtime owner");
+        return DARTPLANT_RUNTIME_NOT_READY;
+    }
+    const auto& function = *method->function;
+    const auto* image =
+        dartplant::RuntimeIsolateGroup(runtime).image_set.FindById(function.owner.image_id);
+    if (image == nullptr || !image->IsActive() || image->OwnerIdentity() != function.owner ||
+        function.owner.engine_incarnation_epoch == 0 ||
+        function.owner.isolate_group_incarnation_epoch == 0 ||
+        function.owner.image_incarnation_epoch == 0 || invocation->code_target == nullptr ||
+        invocation->code_target != function.code_target ||
+        invocation->code_target->owner != function.owner) {
+        dartplant::SetLastError("receiver type proof has no current complete image owner");
+        return DARTPLANT_RUNTIME_NOT_READY;
+    }
+    if (invocation->identity_ambiguous || invocation->code_target->IsShared()) {
+        dartplant::SetLastError("shared Code cannot prove an argument's semantic identity");
+        return DARTPLANT_SHARED_CODE_ENTRY;
+    }
+    if (!HasVerifiedCallLayout(invocation) || !ArgumentIsTagged(invocation, argument_index)) {
+        dartplant::SetLastError("receiver type proof requires a verified tagged argument");
+        return DARTPLANT_UNSUPPORTED_ABI;
+    }
+    if (invocation->vm_adapter == nullptr || !invocation->vm_scope_entered ||
+        !invocation->generated_vm_bridge_active || invocation->generated_root_lease == nullptr) {
+        dartplant::SetLastError("receiver type proof requires an active VM root bridge");
+        return DARTPLANT_VM_BRIDGE_UNAVAILABLE;
+    }
+    {
+        std::lock_guard adapter_lock(invocation->vm_adapter->mutex);
+        if (function.isolate_group_identity == 0 ||
+            function.isolate_group_identity != invocation->vm_adapter->isolate.isolate_group) {
+            dartplant::SetLastError("receiver type proof belongs to a different isolate group");
+            return DARTPLANT_VM_ISOLATE_MISMATCH;
+        }
+    }
+    const auto* parameters = ActiveParameters(invocation);
+    if (parameters == nullptr || argument_index >= parameters->size() ||
+        (*parameters)[argument_index].location.count != 1) {
+        dartplant::SetLastError("receiver type argument location is unavailable");
+        return DARTPLANT_UNSUPPORTED_ABI;
+    }
+    const auto& location = (*parameters)[argument_index].location.locations[0];
+    const auto root =
+        std::find_if(invocation->generated_root_accesses.begin(),
+                     invocation->generated_root_accesses.end(), [&location](const auto& access) {
+                         return !access.is_result && access.location == location;
+                     });
+    if (root == invocation->generated_root_accesses.end()) {
+        dartplant::SetLastError("receiver type argument has no VM-visible generated root");
+        return DARTPLANT_VM_BRIDGE_UNAVAILABLE;
+    }
+    Info info{};
+    info.struct_size = sizeof(info);
+    const auto status = callback(invocation->vm_adapter, invocation->generated_root_lease,
+                                 root->root_index, expected_type, &info);
+    if (status != DARTPLANT_OK) return status;
+    out_proof->runtime_generation = function.owner.runtime_generation;
+    out_proof->engine_incarnation_epoch = function.owner.engine_incarnation_epoch;
+    out_proof->isolate_group_incarnation_epoch = function.owner.isolate_group_incarnation_epoch;
+    out_proof->image_id = function.owner.image_id;
+    out_proof->image_incarnation_epoch = function.owner.image_incarnation_epoch;
+    out_proof->class_id = info.class_id;
+    out_proof->type_parameter_count = info.type_parameter_count;
+    out_proof->*proof_comparison = info.*comparison;
+    dartplant::ClearLastError();
+    return DARTPLANT_OK;
+}
+
 }  // namespace
 
 const std::vector<dartplant::abi::DartParameterLayout>* InvocationParameters(
@@ -779,6 +882,28 @@ const std::vector<dartplant::abi::DartParameterLayout>* InvocationParameters(
 }
 
 extern "C" {
+
+DartPlantStatus dartplant_runtime_prove_receiver_type(DartPlantRuntime* runtime,
+                                                      DartPlantInvocation* invocation,
+                                                      uint32_t argument_index,
+                                                      const DartPlantObjectHandle* expected_type,
+                                                      DartPlantReceiverTypeProof* out_proof) {
+    return ProveInvocationReceiver(runtime, invocation, argument_index, expected_type, out_proof,
+                                   dartplant::VmAdapterProveReceiverType,
+                                   &DartPlantReceiverTypeInfo::exact_match,
+                                   &DartPlantReceiverTypeProof::exact_match);
+}
+
+DartPlantStatus dartplant_runtime_prove_receiver_subtype(DartPlantRuntime* runtime,
+                                                         DartPlantInvocation* invocation,
+                                                         uint32_t argument_index,
+                                                         const DartPlantObjectHandle* expected_type,
+                                                         DartPlantReceiverSubtypeProof* out_proof) {
+    return ProveInvocationReceiver(runtime, invocation, argument_index, expected_type, out_proof,
+                                   dartplant::VmAdapterProveReceiverSubtype,
+                                   &DartPlantReceiverSubtypeInfo::is_subtype,
+                                   &DartPlantReceiverSubtypeProof::is_subtype);
+}
 
 const DartPlantMethod* dartplant_invocation_method(const DartPlantInvocation* invocation) {
     return dartplant_invocation_requested_method(invocation);
@@ -887,6 +1012,7 @@ DartPlantStatus dartplant_invocation_set_fp_register(DartPlantInvocation* invoca
         dartplant::SetLastError("raw registers cannot be changed in this phase");
         return DARTPLANT_INVALID_INVOCATION_PHASE;
     }
+    invocation->entry_context_tainted = true;
     std::memcpy(invocation->context->v[register_index], &value, sizeof(value));
     return DARTPLANT_OK;
 }
@@ -903,6 +1029,7 @@ DartPlantStatus dartplant_invocation_set_gp_register(DartPlantInvocation* invoca
         dartplant::SetLastError("raw registers cannot be changed in this phase");
         return DARTPLANT_INVALID_INVOCATION_PHASE;
     }
+    invocation->entry_context_tainted = true;
     invocation->context->x[register_index] = value;
     return DARTPLANT_OK;
 }
@@ -1533,6 +1660,7 @@ DartPlantStatus dartplant_invocation_skip_original(DartPlantInvocation* invocati
         dartplant::SetLastError("original can only be skipped during enter");
         return DARTPLANT_INVALID_INVOCATION_PHASE;
     }
+    invocation->entry_context_tainted = true;
     invocation->skip_original = true;
     invocation->call_original = false;
     return DARTPLANT_OK;
@@ -1568,6 +1696,7 @@ DartPlantStatus dartplant_invocation_call_original(DartPlantInvocation* invocati
             "synchronous original invocation is unavailable inside a generated/native VM bridge");
         return DARTPLANT_UNSUPPORTED_ABI;
     }
+    invocation->entry_context_tainted = true;
     if (dartplant_arm64_invoke_original(
             invocation->context, invocation->hook->backup.load(std::memory_order_acquire)) == 0) {
         if (dartplant_last_error()[0] == '\0') {

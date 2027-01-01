@@ -21,6 +21,16 @@ GENERATED_CAPABILITIES = (
     ROOT_DIR / "src" / "vm" / "generated" / "capability_registry.generated.h"
 )
 
+RECEIVER_MIXIN_SOURCE_PATHS = {
+    "object_header": "runtime/vm/object.h",
+    "object_impl": "runtime/vm/object.cc",
+    "kernel_loader": "runtime/vm/kernel_loader.cc",
+    "kernel_translation": "runtime/vm/compiler/frontend/kernel_translation_helper.h",
+    "app_snapshot": "runtime/vm/app_snapshot.cc",
+    "mixin_resolution": "pkg/vm/lib/modular/transformations/mixin_full_resolution.dart",
+    "mixin_deduplication": "pkg/vm/lib/transformations/mixin_deduplication.dart",
+}
+
 EXPECTED_GP_ARGS = [1, 2, 3, 5, 6, 7]
 EXPECTED_FPU_ARGS = [0, 1, 2, 3, 4, 5]
 EXPECTED_FIXED_REGISTERS = {
@@ -158,6 +168,11 @@ AOT_OFFSET_BINDINGS = {
     ("arguments_descriptor", "position"): "AOT_ArgumentsDescriptor_position_offset",
     ("type_arguments", "length"): "AOT_TypeArguments_length_offset",
     ("type_arguments", "types"): "AOT_TypeArguments_types_offset",
+    ("receiver_type", "class_num_type_arguments"): "AOT_Class_num_type_arguments_offset",
+    ("receiver_type", "class_type_arguments_field_offset_in_words"): "AOT_Class_host_type_arguments_field_offset_in_words_offset",
+    ("receiver_type", "type_arguments"): "AOT_Type_arguments_offset",
+    ("receiver_type", "type_parameters_names"): "AOT_TypeParameters_names_offset",
+    ("receiver_subtype", "class_super_type"): "AOT_Class_super_type_offset",
     ("closure", "function"): "AOT_Closure_function_offset",
 }
 
@@ -508,7 +523,7 @@ def _verify_instructions_table_layout_contract(
     *,
     source_name: str,
 ) -> None:
-    """Verify the AOT InstructionsTable fields used by deferred live indexing."""
+    """Verify the AOT InstructionsTable fields used by live Function indexing."""
 
     pointer_size = int(profile["machine"]["pointer_size"])
     if pointer_size != 8:
@@ -558,7 +573,8 @@ def _verify_instructions_table_layout_contract(
 
 
 def _verify_class_raw_layout_contract(
-    profile: dict[str, object], raw_object: str, *, source_name: str
+    profile: dict[str, object], raw_object: str, *, source_name: str,
+    runtime_offsets: str | None = None,
 ) -> None:
     """Verify the precompiled UntaggedClass fields consumed by live indexing."""
 
@@ -611,6 +627,805 @@ def _verify_class_raw_layout_contract(
                 f"{profile['name']}: manifest class.{field}=0x{manifest_value:x} "
                 f"disagrees with source-proven {source_name} layout=0x{value:x}"
             )
+
+    if runtime_offsets is None:
+        return
+
+    # The receiver proof consumes fields beyond the live indexer's prefix.
+    # Match the complete declaration before deriving offsets so an inserted
+    # field or changed PRODUCT/precompiled guard cannot silently shift them.
+    uncommented = re.sub(r"//[^\n]*|/\*.*?\*/", "", raw_object, flags=re.DOTALL)
+    declaration = re.search(
+        r"class UntaggedClass : public UntaggedObject \{(?P<body>.*?)\n\};",
+        uncommented, re.DOTALL,
+    )
+    if declaration is None:
+        raise ValueError(f"{source_name}: complete UntaggedClass declaration is missing")
+    body = declaration.group("body")
+    marker = "RAW_HEAP_OBJECT_IMPLEMENTATION(Class);"
+    snapshot_method = "CompressedObjectPtr* to_snapshot(Snapshot::Kind kind)"
+    if marker not in body or snapshot_method not in body:
+        raise ValueError(f"{source_name}: UntaggedClass AOT declaration changed")
+    pointers, method_and_scalars = body.split(marker, 1)[1].split(snapshot_method, 1)
+    pointer_contract = """
+      COMPRESSED_POINTER_FIELD(StringPtr, name) VISIT_FROM(name)
+      NOT_IN_PRODUCT(COMPRESSED_POINTER_FIELD(StringPtr, user_name))
+      COMPRESSED_POINTER_FIELD(ArrayPtr, functions)
+      COMPRESSED_POINTER_FIELD(ArrayPtr, functions_hash_table)
+      COMPRESSED_POINTER_FIELD(ArrayPtr, fields)
+      COMPRESSED_POINTER_FIELD(ArrayPtr, offset_in_words_to_field)
+      COMPRESSED_POINTER_FIELD(ArrayPtr, interfaces)
+      COMPRESSED_POINTER_FIELD(ScriptPtr, script)
+      COMPRESSED_POINTER_FIELD(LibraryPtr, library)
+      COMPRESSED_POINTER_FIELD(TypeParametersPtr, type_parameters)
+      COMPRESSED_POINTER_FIELD(TypePtr, super_type)
+      COMPRESSED_POINTER_FIELD(ArrayPtr, constants)
+      COMPRESSED_POINTER_FIELD(TypePtr, declaration_type)
+      COMPRESSED_POINTER_FIELD(ArrayPtr, invocation_dispatcher_cache)
+      #if !defined(PRODUCT) || !defined(DART_PRECOMPILED_RUNTIME)
+      COMPRESSED_POINTER_FIELD(GrowableObjectArrayPtr, direct_implementors)
+      COMPRESSED_POINTER_FIELD(GrowableObjectArrayPtr, direct_subclasses)
+      #endif
+      COMPRESSED_POINTER_FIELD(TypeArgumentsPtr, declaration_instance_type_arguments)
+      #if !defined(DART_PRECOMPILED_RUNTIME)
+      COMPRESSED_POINTER_FIELD(CodePtr, allocation_stub)
+      COMPRESSED_POINTER_FIELD(WeakArrayPtr, dependent_code)
+      #endif
+      #if defined(DART_PRECOMPILED_RUNTIME)
+      VISIT_TO(declaration_instance_type_arguments)
+      #else
+      VISIT_TO(dependent_code)
+      #endif
+    """
+    if " ".join(pointers.split()) != " ".join(pointer_contract.split()):
+        raise ValueError(f"{source_name}: UntaggedClass complete pointer layout changed")
+
+    # Skip only the method body; any declaration between it and id_ remains
+    # part of the exact scalar contract below.
+    depth = 0
+    method_end = None
+    for index, character in enumerate(method_and_scalars):
+        if character == "{":
+            depth += 1
+        elif character == "}":
+            depth -= 1
+            if depth == 0:
+                method_end = index + 1
+                break
+    if method_end is None:
+        raise ValueError(f"{source_name}: UntaggedClass snapshot method is unterminated")
+    scalars = method_and_scalars[method_end:].split("friend class", 1)[0]
+    scalar_contract = """
+      NOT_IN_PRECOMPILED(TokenPosition token_pos_);
+      NOT_IN_PRECOMPILED(TokenPosition end_token_pos_);
+      NOT_IN_PRECOMPILED(classid_t implementor_cid_);
+      classid_t id_;
+      int16_t num_type_arguments_;
+      uint16_t num_native_fields_;
+      uint32_t state_bits_;
+      int32_t host_instance_size_in_words_;
+      int32_t host_type_arguments_field_offset_in_words_;
+      int32_t host_next_field_offset_in_words_;
+      #if defined(DART_PRECOMPILER)
+      int32_t target_instance_size_in_words_;
+      int32_t target_type_arguments_field_offset_in_words_;
+      int32_t target_next_field_offset_in_words_;
+      #endif
+      #if !defined(DART_PRECOMPILED_RUNTIME)
+      uint32_t kernel_offset_;
+      #endif
+    """
+    if " ".join(scalars.split()) != " ".join(scalar_contract.split()):
+        raise ValueError(f"{source_name}: UntaggedClass complete scalar layout changed")
+
+    product = bool(profile["machine"]["product"])
+    block = _arm64_compressed_aot_block(runtime_offsets, product=product)
+    offset = _parse_aot_offset(block, "AOT_Object_InstanceSize")
+    if int(profile["machine"]["pointer_size"]) != 8 or offset != 8:
+        raise ValueError(f"{source_name}: unsupported UntaggedClass object header")
+    offsets: dict[str, int] = {}
+    for field in re.findall(r"COMPRESSED_POINTER_FIELD\(\w+,\s*(\w+)\)", pointers):
+        if field in ("allocation_stub", "dependent_code"):
+            continue
+        if product and field in ("user_name", "direct_implementors", "direct_subclasses"):
+            continue
+        offsets[field] = offset
+        offset += compressed_word_size
+    scalar_sizes = {"classid_t": 4, "int16_t": 2, "uint16_t": 2,
+                    "uint32_t": 4, "int32_t": 4}
+    aot_scalars = scalars[scalars.index("classid_t id_;"):].split("#if", 1)[0]
+    for field_type, field in re.findall(r"(\w+) (\w+)_;", aot_scalars):
+        size = scalar_sizes[field_type]
+        offset = ((offset + size - 1) // size) * size
+        offsets[field] = offset
+        offset += size
+    for field, sdk_name in (
+        ("super_type", "AOT_Class_super_type_offset"),
+        ("declaration_type", "AOT_Class_declaration_type_offset"),
+        ("num_type_arguments", "AOT_Class_num_type_arguments_offset"),
+        ("host_type_arguments_field_offset_in_words",
+         "AOT_Class_host_type_arguments_field_offset_in_words_offset"),
+    ):
+        if _parse_aot_offset(block, sdk_name) != offsets[field]:
+            raise ValueError(f"{source_name}: source-derived UntaggedClass.{field} disagrees with {sdk_name}")
+    for field, raw_field in (
+        ("class_id", "id"),
+        ("class_type_parameters", "type_parameters"),
+        ("class_num_type_arguments", "num_type_arguments"),
+        ("class_state_bits", "state_bits"),
+        ("class_instance_size_in_words", "host_instance_size_in_words"),
+        ("class_type_arguments_field_offset_in_words",
+         "host_type_arguments_field_offset_in_words"),
+    ):
+        if int(profile["receiver_type"][field]) != offsets[raw_field]:
+            raise ValueError(f"{profile['name']}: manifest receiver_type.{field} disagrees with source-proven {source_name} layout")
+    for field, raw_field in (
+        ("class_super_type", "super_type"),
+        ("class_interfaces", "interfaces"),
+    ):
+        if int(profile["receiver_subtype"][field]) != offsets[raw_field]:
+            raise ValueError(f"{profile['name']}: manifest receiver_subtype.{field} disagrees with source-proven {source_name} layout")
+
+
+def _verify_receiver_number_contract(
+    object_impl: str, class_id_text: str, *, source_name: str
+) -> int:
+    """Prove that num bypasses the VM's finite syntactical CID normalization."""
+
+    contracts = (
+        (object_impl, "NormalizeClassIdForSyntacticalTypeEquality", """
+static classid_t NormalizeClassIdForSyntacticalTypeEquality(classid_t cid) {
+  if (IsIntegerClassId(cid)) {
+    return Type::Handle(Type::IntType()).type_class_id();
+  } else if (IsStringClassId(cid)) {
+    return Type::Handle(Type::StringType()).type_class_id();
+  } else if (cid == kDoubleCid) {
+    return Type::Handle(Type::Double()).type_class_id();
+  } else if (IsTypeClassId(cid)) {
+    return Type::Handle(Type::DartTypeType()).type_class_id();
+  } else if (IsArrayClassId(cid)) {
+    return Class::Handle(IsolateGroup::Current()->object_store()->list_class())
+        .id();
+  }
+  return cid;
+}
+"""),
+        (class_id_text, "IsIntegerClassId", """
+inline bool IsIntegerClassId(intptr_t index) {
+  COMPILE_ASSERT(kSmiCid == kIntegerCid + 1 && kMintCid == kIntegerCid + 2);
+  return (index >= kIntegerCid && index <= kMintCid);
+}
+"""),
+        (class_id_text, "IsStringClassId", """
+inline bool IsStringClassId(intptr_t index) {
+  return (index >= kStringCid && index <= kTwoByteStringCid);
+}
+"""),
+        (class_id_text, "IsTypeClassId", """
+inline bool IsTypeClassId(intptr_t index) {
+  return index == kTypeCid || index == kFunctionTypeCid ||
+         index == kRecordTypeCid;
+}
+"""),
+        (class_id_text, "IsArrayClassId", """
+inline bool IsArrayClassId(intptr_t index) {
+  COMPILE_ASSERT(kImmutableArrayCid == kArrayCid + 1);
+  COMPILE_ASSERT(kGrowableObjectArrayCid == kArrayCid + 2);
+  return (index >= kArrayCid && index <= kGrowableObjectArrayCid);
+}
+"""),
+    )
+    for source, name, expected in contracts:
+        uncommented = re.sub(r"//[^\n]*|/\*.*?\*/", "", source, flags=re.DOTALL)
+        if " ".join(expected.split()) not in " ".join(uncommented.split()):
+            raise ValueError(f"{source_name}: receiver-Type number normalization changed: {name}")
+
+    class_ids = _class_id_map(class_id_text)
+    normalized_inputs = {
+        class_ids[name]
+        for name in ("DoubleCid", "TypeCid", "FunctionTypeCid", "RecordTypeCid")
+    }
+    for first, last in (
+        ("IntegerCid", "MintCid"),
+        ("StringCid", "TwoByteStringCid"),
+        ("ArrayCid", "GrowableObjectArrayCid"),
+    ):
+        if class_ids[first] > class_ids[last]:
+            raise ValueError(f"{source_name}: receiver-Type normalization CID range changed: {first}")
+        normalized_inputs.update(range(class_ids[first], class_ids[last] + 1))
+    number_cid = class_ids.get("NumberCid")
+    if number_cid is None or number_cid in normalized_inputs:
+        raise ValueError(f"{source_name}: NumberCid no longer bypasses syntactical normalization")
+    # All normalization inputs are predefined; ordinary class CIDs and NumberCid
+    # pass through unchanged. This makes no assumption about public int's CID.
+    return number_cid
+
+
+def _verify_receiver_type_contract(
+    profile: dict[str, object] | None,
+    runtime_offsets: str,
+    raw_object: str,
+    object_header: str,
+    object_impl: str,
+    class_id_text: str,
+    platform_globals: str,
+    *,
+    source_name: str,
+) -> None:
+    """Verify the finite raw receiver-Type proof against its exact VM source."""
+
+    raw = " ".join(re.sub(r"//[^\n]*|/\*.*?\*/", "", raw_object, flags=re.DOTALL).split())
+    obj = " ".join(re.sub(r"//[^\n]*|/\*.*?\*/", "", object_header, flags=re.DOTALL).split())
+    impl = " ".join(object_impl.split())
+
+    def require(text: str, evidence: str) -> None:
+        if evidence not in text:
+            raise ValueError(f"{source_name}: receiver-Type source contract changed: {evidence}")
+
+    def enum_values(text: str, name: str) -> dict[str, int]:
+        match = re.search(rf"enum(?: class)? {name}(?: : \w+)? \{{ (.*?) \}};", text)
+        if match is None:
+            raise ValueError(f"{source_name}: receiver-Type enum is missing: {name}")
+        values: dict[str, int] = {}
+        value = -1
+        for token in match.group(1).split(","):
+            token = token.strip()
+            if not token:
+                continue
+            item = re.fullmatch(r"(\w+)(?: = ([0-9]+))?", token)
+            if item is None or item.group(1) in values:
+                raise ValueError(f"{source_name}: receiver-Type enum changed: {name}")
+            value = int(item.group(2)) if item.group(2) is not None else value + 1
+            values[item.group(1)] = value
+        return values
+
+    require(" ".join(platform_globals.split()), "typedef int32_t classid_t;")
+    modern_canonical = "using CanonicalBit = BitField<decltype(tags_), bool, CardRememberedBit::kNextBit>;"
+    if modern_canonical in raw:
+        require(raw, "using CardRememberedBit = BitField<decltype(tags_), bool>;")
+        require(raw, "COMPILE_ASSERT(CardRememberedBit::shift() == 0);")
+        canonical_shift = 1
+    else:
+        require(raw, "class CanonicalBit : public BitField<uword, bool, kCanonicalBit, 1> {};")
+        require(raw, "kCardRememberedBit = 0, kCanonicalBit = 1,")
+        canonical_shift = _parse_source_integer(raw, "kCanonicalBit")
+    require(raw, "bool IsCanonical() const { return tags_.Read<CanonicalBit>(); }")
+
+    nullability_bits = re.search(
+        r"using (NullabilityBits?) = BitField<(?:uint32_t|decltype\(flags_\)), uint8_t, 0, ([12])>;", raw
+    )
+    if nullability_bits is None:
+        raise ValueError(f"{source_name}: AbstractType nullability bit layout changed")
+    nullability_name = nullability_bits.group(1)
+    nullability_size = int(nullability_bits.group(2))
+    states = enum_values(raw, "TypeState")
+    if list(states) != ["kAllocated", "kFinalizedInstantiated", "kFinalizedUninstantiated"]:
+        raise ValueError(f"{source_name}: AbstractType TypeState members changed")
+    if "using TypeStateBits = BitField<decltype(flags_)," in raw:
+        require(raw, f"using TypeStateBits = BitField<decltype(flags_), uint8_t, {nullability_name}::kNextBit, Utils::BitLength(TypeState::kFinalizedUninstantiated)>;")
+        type_state_size = states["kFinalizedUninstantiated"].bit_length()
+    else:
+        require(raw, f"static constexpr intptr_t kTypeStateShift = {nullability_name}::kNextBit;")
+        require(raw, "using TypeStateBits = BitField<uint32_t, uint8_t, kTypeStateShift, kTypeStateBits>;")
+        type_state_size = _parse_source_integer(raw, "kTypeStateBits")
+    nullability = enum_values(obj, "Nullability")
+    expected_nullability = ["kNullable", "kNonNullable"]
+    if nullability_size == 2:
+        expected_nullability.append("kLegacy")
+    if list(nullability) != expected_nullability or nullability["kNullable"] != 0:
+        raise ValueError(f"{source_name}: receiver-Type Nullability members changed")
+
+    finalized = enum_values(raw, "ClassFinalizedState")
+    loading = enum_values(raw, "ClassLoadingState")
+    if list(finalized) != ["kAllocated", "kPreFinalized", "kFinalized", "kAllocateFinalized"] or list(loading) != ["kNameOnly", "kDeclarationLoaded", "kTypeFinalized"]:
+        raise ValueError(f"{source_name}: receiver-Type Class state members changed")
+    if "using ClassFinalizedBits =" in obj:
+        for evidence in (
+            "using ConstBit = BitField<uint32_t, bool>;",
+            "using ImplementedBit = BitField<uint32_t, bool, ConstBit::kNextBit>;",
+            "using ClassFinalizedBits = BitField<uint32_t, UntaggedClass::ClassFinalizedState, ImplementedBit::kNextBit, 2>;",
+            "using ClassLoadingBits = BitField<uint32_t, UntaggedClass::ClassLoadingState, ClassFinalizedBits::kNextBit, 2>;",
+        ):
+            require(obj, evidence)
+        finalized_shift, finalized_size, loading_size = 2, 2, 2
+    else:
+        for evidence in (
+            "kConstBit = 0, kImplementedBit = 1, kClassFinalizedPos = 2, kClassFinalizedSize = 2, kClassLoadingPos = kClassFinalizedPos + kClassFinalizedSize, kClassLoadingSize = 2,",
+            "class ClassFinalizedBits : public BitField<uint32_t, UntaggedClass::ClassFinalizedState, kClassFinalizedPos, kClassFinalizedSize> {};",
+            "class ClassLoadingBits : public BitField<uint32_t, UntaggedClass::ClassLoadingState, kClassLoadingPos, kClassLoadingSize> {};",
+        ):
+            require(obj, evidence)
+        finalized_shift = _parse_source_integer(obj, "kClassFinalizedPos")
+        finalized_size = _parse_source_integer(obj, "kClassFinalizedSize")
+        loading_size = _parse_source_integer(obj, "kClassLoadingSize")
+    require(obj, "bool is_finalized() const { return ClassFinalizedBits::decode(state_bits()) == UntaggedClass::kFinalized || ClassFinalizedBits::decode(state_bits()) == UntaggedClass::kAllocateFinalized; }")
+    require(obj, "bool is_type_finalized() const { return class_loading_state() >= UntaggedClass::kTypeFinalized; }")
+    require(obj, "return ClassLoadingBits::decode(state_bits());")
+    legacy_dynamic = "cls = dynamic_class_; *dynamic_type_ = Type::New(cls, Object::null_type_arguments(), Nullability::kNullable); dynamic_type_->SetIsFinalized(); dynamic_type_->ComputeHash(); dynamic_type_->SetCanonical();"
+    modern_dynamic = "cls = Roots::dynamic_class(); Roots::dynamic_type().initRO( Type::New(cls, Object::null_type_arguments(), Nullability::kNullable)); Roots::dynamic_type().SetIsFinalized(); Roots::dynamic_type().ComputeHash(); Roots::dynamic_type().SetCanonical();"
+    if legacy_dynamic not in impl and modern_dynamic not in impl:
+        raise ValueError(f"{source_name}: canonical dynamic Type nullable initialization changed")
+    class_ids = _class_id_map(class_id_text)
+    if re.search(r"kNumPredefinedCids\s*,", class_id_text) is None:
+        raise ValueError(f"{source_name}: predefined ClassId boundary changed")
+    expected = {
+        "cid_type_parameters": class_ids["TypeParametersCid"],
+        "first_user_cid": len(class_ids),
+        "cid_number": _verify_receiver_number_contract(
+            object_impl, class_id_text, source_name=source_name
+        ),
+        "tags_canonical_mask": 1 << canonical_shift,
+        "type_state_shift": nullability_size,
+        "type_state_mask": (1 << type_state_size) - 1,
+        "finalized_instantiated": states["kFinalizedInstantiated"],
+        "nullability_mask": (1 << nullability_size) - 1,
+        "non_nullable": nullability["kNonNullable"],
+        "class_finalized_mask": ((1 << finalized_size) - 1) << finalized_shift,
+        "class_finalized_min": finalized["kFinalized"] << finalized_shift,
+        "class_type_finalized_mask": ((1 << loading_size) - 1) << (finalized_shift + finalized_size),
+        "class_type_finalized_value": loading["kTypeFinalized"] << (finalized_shift + finalized_size),
+    }
+    # A newer checkout must still expose one of the finite supported contracts;
+    # historical profiles are compared only to their exact git-tag source.
+    candidates = [profile] if profile is not None else _load_manifest()
+    matching = [candidate for candidate in candidates if all(
+        int(candidate["receiver_type"][field]) == value for field, value in expected.items()
+    )]
+    if not matching:
+        raise ValueError(f"{source_name}: source-proven receiver_type constants disagree with manifest: {expected}")
+    for candidate in matching:
+        _verify_class_raw_layout_contract(
+            candidate, raw_object, source_name=source_name, runtime_offsets=runtime_offsets
+        )
+        block = _arm64_compressed_aot_block(runtime_offsets, product=bool(candidate["machine"]["product"]))
+        for (section, field), sdk_name in AOT_OFFSET_BINDINGS.items():
+            if section == "receiver_type" and int(candidate[section][field]) != _parse_aot_offset(block, sdk_name):
+                raise ValueError(f"{source_name}: receiver_type.{field} disagrees with {sdk_name}")
+
+
+def _receiver_subtype_illegal_cid(class_id_text: str, *, source_name: str) -> int:
+    """Evaluate the source-defined sentinel without assuming _class_id_map's prefix."""
+
+    source = re.sub(r"//[^\n]*|/\*.*?\*/", "", class_id_text, flags=re.DOTALL)
+    source = " ".join(source.replace("\\\n", "").split())
+    legacy = re.search(
+        r"enum ClassId : intptr_t \{ kIllegalCid = ([0-9]+), "
+        r"kNativePointer, kFreeListElement, kForwardingCorpse,",
+        source,
+    )
+    if legacy is not None:
+        value = int(legacy.group(1))
+    else:
+        # In newer SDKs CLASS_ID_LIST supplies the enum members. Prove both
+        # the first expansion and the unassigned first enumerator (C++ zero).
+        macro = re.search(r"#define CLASS_ID_LIST (.*?) enum ClassId : intptr_t \{", source)
+        enum = re.search(r"enum ClassId : intptr_t \{ (.*?) \};", source)
+        if macro is None or enum is None or not macro.group(1).startswith(
+            "CID(IllegalCid) CID(NativePointer) CID(FreeListElement) CID(ForwardingCorpse) "
+        ) or enum.group(1) != (
+            "#define CID(cid) k##cid, CLASS_ID_LIST #undef CID kNumPredefinedCids,"
+        ):
+            raise ValueError(f"{source_name}: receiver-subtype IllegalCid enum contract changed")
+        value = 0
+    if value != 0:
+        raise ValueError(f"{source_name}: receiver-subtype IllegalCid must be source-defined zero")
+    return value
+
+
+def _verify_receiver_subtype_parameter_contract(
+    class_finalizer: str, object_impl: str, *, source_name: str
+) -> None:
+    """Bind erased class-parameter owners and flattened indices to VM behavior."""
+
+    def normalize(source: str) -> str:
+        return " ".join(re.sub(r"//[^\n]*|/\*.*?\*/", "", source, flags=re.DOTALL).split())
+
+    def function_body(source: str, name: str) -> str:
+        source = normalize(source)
+        start = source.find(f"AbstractTypePtr {name}(")
+        if start < 0:
+            raise ValueError(f"{source_name}: receiver-subtype parameter function missing: {name}")
+        opening = source.find("{", start)
+        depth = 0
+        for index in range(opening, len(source)):
+            if source[index] == "{":
+                depth += 1
+            elif source[index] == "}":
+                depth -= 1
+                if depth == 0:
+                    return source[opening + 1:index].strip()
+        raise ValueError(f"{source_name}: receiver-subtype parameter function unterminated: {name}")
+
+    finalization = function_body(class_finalizer, "ClassFinalizer::FinalizeType")
+    expected_finalization = """
+      } else if (type.IsTypeParameter()) {
+        const TypeParameter& type_parameter = TypeParameter::Cast(type);
+        if (type_parameter.IsClassTypeParameter()) {
+          const Class& parameterized_class = Class::Cast(
+              Object::Handle(zone, type_parameter.parameterized_class()));
+          ASSERT(!parameterized_class.IsNull());
+          const intptr_t offset = parameterized_class.NumTypeArguments() -
+                                  parameterized_class.NumTypeParameters();
+          const intptr_t index = type_parameter.index() + offset;
+          if (!Utils::IsUint(16, index)) {
+            FATAL("Too many type parameters in %s",
+                  parameterized_class.UserVisibleNameCString());
+          }
+          type_parameter.set_base(offset);
+          type_parameter.set_index(index);
+          if (AbstractType::Handle(zone, type_parameter.bound())
+                  .IsNullableObjectType()) {
+            type_parameter.set_parameterized_class_id(kIllegalCid);
+          }
+        }
+      } else if (type.IsFunctionType()) {
+    """
+    if normalize(expected_finalization) not in finalization:
+        raise ValueError(f"{source_name}: receiver-subtype class parameter finalization contract changed")
+
+    instantiation = function_body(object_impl, "TypeParameter::InstantiateFrom")
+    expected_prefix = """
+      Zone* zone = Thread::Current()->zone();
+      AbstractType& result = AbstractType::Handle(zone);
+      bool substituted = false;
+      if (IsFunctionTypeParameter()) {
+    """
+    expected_class_branch = """
+      } else {
+        ASSERT(IsClassTypeParameter());
+        ASSERT(IsFinalized());
+        if (instantiator_type_arguments.IsNull()) {
+          return Type::DynamicType();
+        }
+        if (instantiator_type_arguments.Length() <= index()) {
+          return AbstractType::null();
+        }
+        result = instantiator_type_arguments.TypeAt(index());
+        substituted = true;
+      }
+      result = result.SetInstantiatedNullability(*this, space);
+    """
+    if not instantiation.startswith(normalize(expected_prefix)) or normalize(expected_class_branch) not in instantiation:
+        raise ValueError(f"{source_name}: receiver-subtype class parameter instantiation contract changed")
+
+
+def _verify_receiver_subtype_contract(
+    profile: dict[str, object] | None,
+    runtime_offsets: str,
+    raw_object: str,
+    object_header: str,
+    object_impl: str,
+    class_id_text: str,
+    class_finalizer: str,
+    *,
+    source_name: str,
+) -> None:
+    """Prove subtype-only fields and their shared TypeParameter interpretation."""
+
+    def normalize(source: str) -> str:
+        return " ".join(re.sub(r"//[^\n]*|/\*.*?\*/", "", source, flags=re.DOTALL).split())
+
+    obj = normalize(object_header)
+    impl = normalize(object_impl)
+
+    def require(source: str, evidence: str) -> None:
+        if normalize(evidence) not in source:
+            raise ValueError(f"{source_name}: receiver-subtype source contract changed: {evidence}")
+
+    def declaration(name: str, base: str) -> str:
+        match = re.search(
+            rf"class Untagged{name} : public Untagged{base} \{{(.*?)\n\}};",
+            re.sub(r"//[^\n]*|/\*.*?\*/", "", raw_object, flags=re.DOTALL),
+            re.DOTALL,
+        )
+        if match is None:
+            raise ValueError(f"{source_name}: receiver-subtype Untagged{name} declaration changed")
+        return " ".join(match.group(1).split())
+
+    abstract = declaration("AbstractType", "Instance")
+    prefix = abstract.split("uint32_t flags()", 1)[0].replace(
+        "std::atomic<uint32_t> flags_;", "AtomicBitFieldContainer<uint32_t> flags_;"
+    )
+    abstract_prefix = """
+      protected:
+      std::atomic<uword> type_test_stub_entry_point_;
+      AtomicBitFieldContainer<uint32_t> flags_;
+      #if defined(DART_COMPRESSED_POINTERS)
+      uint32_t padding_;
+      #endif
+      COMPRESSED_POINTER_FIELD(CodePtr, type_test_stub)
+      COMPRESSED_POINTER_FIELD(SmiPtr, hash)
+      VISIT_FROM(type_test_stub)
+    """
+    if prefix.strip() != normalize(abstract_prefix):
+        raise ValueError(f"{source_name}: receiver-subtype AbstractType data layout changed")
+    states = re.search(r"enum TypeState \{ (.*?) \};", abstract)
+    if states is None or states.group(1) != "kAllocated, kFinalizedInstantiated, kFinalizedUninstantiated,":
+        raise ValueError(f"{source_name}: receiver-subtype TypeState members changed")
+    finalized_uninstantiated = states.group(1).removesuffix(",").split(", ").index("kFinalizedUninstantiated")
+
+    parameter = declaration("TypeParameter", "AbstractType")
+    parameter_marker = "RAW_HEAP_OBJECT_IMPLEMENTATION(TypeParameter);"
+    if parameter_marker not in parameter:
+        raise ValueError(f"{source_name}: receiver-subtype TypeParameter implementation changed")
+    parameter_bits, parameter_data = parameter.split(parameter_marker, 1)
+    modern_bits = """
+      public: using IsFunctionTypeParameter =
+      BitField<decltype(flags_), bool, TypeStateBits::kNextBit>;
+      private:
+    """
+    legacy_bits = """
+      public: static constexpr intptr_t kIsFunctionTypeParameterBit = TypeStateBits::kNextBit;
+      using IsFunctionTypeParameter = BitField<uint32_t, bool, kIsFunctionTypeParameterBit, 1>;
+      private:
+    """
+    if parameter_bits.strip() not in (normalize(modern_bits), normalize(legacy_bits)):
+        raise ValueError(f"{source_name}: receiver-subtype TypeParameter flags changed")
+    expected_parameter_data = """
+      COMPRESSED_POINTER_FIELD(ObjectPtr, owner)
+      VISIT_TO(owner)
+      uint16_t base_;
+      uint16_t index_;
+      private:
+    """
+    if parameter_data.split("CompressedObjectPtr* to_snapshot", 1)[0].strip() != normalize(expected_parameter_data):
+        raise ValueError(f"{source_name}: receiver-subtype TypeParameter data layout changed")
+    type_data = declaration("Type", "AbstractType")
+    type_marker = "RAW_HEAP_OBJECT_IMPLEMENTATION(Type);"
+    if type_marker not in type_data or type_data.split(type_marker, 1)[1].split(
+        "CompressedObjectPtr* to_snapshot", 1
+    )[0].strip() != "COMPRESSED_POINTER_FIELD(TypeArgumentsPtr, arguments) VISIT_TO(arguments)":
+        raise ValueError(f"{source_name}: receiver-subtype Type data layout changed")
+    modern_type_bits = """
+      public: using TypeClassIdBits = BitField<decltype(flags_), ClassIdTagType,
+      TypeStateBits::kNextBit, UntaggedObject::ClassIdTag::bitsize()>;
+      private:
+    """
+    legacy_type_bits = """
+      public: static constexpr intptr_t kTypeClassIdShift = TypeStateBits::kNextBit;
+      using TypeClassIdBits = BitField<uint32_t, ClassIdTagType, kTypeClassIdShift, kClassIdTagSize>;
+      private:
+    """
+    if type_data.split(type_marker, 1)[0].strip() not in (normalize(modern_type_bits), normalize(legacy_type_bits)):
+        raise ValueError(f"{source_name}: receiver-subtype Type class-id flags changed")
+    require(obj, "bool IsObjectClass() const { return id() == kInstanceCid; }")
+    require(obj, "bool IsObjectType() const { return type_class_id() == kInstanceCid; }")
+    require(impl, """
+      classid_t TypeParameter::parameterized_class_id() const {
+        if (IsClassTypeParameter()) {
+          return Smi::Value(Smi::RawCast(untag()->owner()));
+        } else {
+          return kFunctionCid;
+        }
+      }
+    """)
+
+    class_ids = _class_id_map(class_id_text)
+    _verify_receiver_subtype_parameter_contract(
+        class_finalizer, object_impl, source_name=source_name
+    )
+    expected_constants = {
+        "cid_object": class_ids["InstanceCid"],
+        "cid_future_or": class_ids["FutureOrCid"],
+        "cid_illegal": _receiver_subtype_illegal_cid(class_id_text, source_name=source_name),
+        "finalized_uninstantiated": finalized_uninstantiated,
+    }
+    candidates = [profile] if profile is not None else _load_manifest()
+    matching = [candidate for candidate in candidates if all(
+        int(candidate["receiver_subtype"][field]) == value
+        for field, value in expected_constants.items()
+    )]
+    if not matching:
+        raise ValueError(f"{source_name}: source-proven receiver_subtype constants disagree with manifest: {expected_constants}")
+    for candidate in matching:
+        _verify_class_raw_layout_contract(
+            candidate, raw_object, source_name=source_name, runtime_offsets=runtime_offsets
+        )
+        block = _arm64_compressed_aot_block(runtime_offsets, product=bool(candidate["machine"]["product"]))
+        pointer_size = int(candidate["machine"]["pointer_size"])
+        word_size = int(candidate["raw_object"]["compressed_word_size"])
+        instance_size = _parse_aot_offset(block, "AOT_Instance_InstanceSize")
+        # The exact raw declaration above proves the complete inherited prefix:
+        # Instance header, native entry point, flags, compressed padding, two pointers.
+        owner_offset = instance_size + pointer_size + 4 + 4 + 2 * word_size
+        if pointer_size != 8 or word_size != 4 or instance_size != 8:
+            raise ValueError(f"{source_name}: receiver-subtype AbstractType machine layout changed")
+        for sdk_name, expected in (
+            ("AOT_AbstractType_flags_offset", instance_size + pointer_size),
+            ("AOT_AbstractType_InstanceSize", owner_offset),
+            ("AOT_Type_arguments_offset", owner_offset),
+            ("AOT_TypeParameter_index_offset", owner_offset + word_size + 2),
+        ):
+            if _parse_aot_offset(block, sdk_name) != expected:
+                raise ValueError(f"{source_name}: receiver-subtype raw layout disagrees with {sdk_name}")
+        expected_fields = (
+            ("receiver_subtype", "type_parameter_owner", owner_offset),
+            ("function_type", "abstract_type_flags", instance_size + pointer_size),
+            ("function_type", "type_parameter_base", owner_offset + word_size),
+            ("function_type", "type_parameter_index", owner_offset + word_size + 2),
+            ("function_type", "type_class_id_shift",
+             int(candidate["receiver_type"]["type_state_shift"]) +
+             int(candidate["receiver_type"]["type_state_mask"]).bit_length()),
+            ("function_type", "type_parameter_function_bit",
+             int(candidate["receiver_type"]["type_state_shift"]) +
+             int(candidate["receiver_type"]["type_state_mask"]).bit_length()),
+        )
+        for section, field, expected in expected_fields:
+            if int(candidate[section][field]) != expected:
+                raise ValueError(f"{candidate['name']}: manifest {section}.{field} disagrees with source-proven {source_name} layout")
+
+
+def _receiver_subtype_mixin_mask(object_header: str, *, source_name: str) -> int:
+    """Evaluate the exact Class-state prefix, including SDK-family differences."""
+
+    source = " ".join(re.sub(r"//[^\n]*|/\*.*?\*/", "", object_header, flags=re.DOTALL).split())
+    if "using TransformedMixinApplicationBit =" in source:
+        prefix = """
+          using ConstBit = BitField<uint32_t, bool>;
+          using ImplementedBit = BitField<uint32_t, bool, ConstBit::kNextBit>;
+          using ClassFinalizedBits = BitField<uint32_t, UntaggedClass::ClassFinalizedState,
+                                          ImplementedBit::kNextBit, 2>;
+          using ClassLoadingBits = BitField<uint32_t, UntaggedClass::ClassLoadingState,
+                                        ClassFinalizedBits::kNextBit, 2>;
+          using AbstractBit = BitField<uint32_t, bool, ClassLoadingBits::kNextBit>;
+          using SynthesizedClassBit = BitField<uint32_t, bool, AbstractBit::kNextBit>;
+          using FieldsMarkedNullableBit = BitField<uint32_t, bool, SynthesizedClassBit::kNextBit>;
+          using EnumBit = BitField<uint32_t, bool, FieldsMarkedNullableBit::kNextBit>;
+          using TransformedMixinApplicationBit = BitField<uint32_t, bool, EnumBit::kNextBit>;
+        """
+        if " ".join(prefix.split()) not in source:
+            raise ValueError(f"{source_name}: receiver-subtype transformed mixin bit prefix changed")
+        widths = (1, 1, 2, 2, 1, 1, 1, 1)
+        shift = sum(widths)
+    else:
+        prefix = """
+          kConstBit = 0, kImplementedBit = 1, kClassFinalizedPos = 2, kClassFinalizedSize = 2,
+          kClassLoadingPos = kClassFinalizedPos + kClassFinalizedSize, kClassLoadingSize = 2,
+          kAbstractBit = kClassLoadingPos + kClassLoadingSize,
+          kSynthesizedClassBit, kMixinAppAliasBit, kMixinTypeAppliedBit,
+          kFieldsMarkedNullableBit, kEnumBit, kTransformedMixinApplicationBit,
+        """
+        bit = """
+          class TransformedMixinApplicationBit
+              : public BitField<uint32_t, bool, kTransformedMixinApplicationBit, 1> {};
+        """
+        if " ".join(prefix.split()) not in source or " ".join(bit.split()) not in source:
+            raise ValueError(f"{source_name}: receiver-subtype transformed mixin enum prefix changed")
+        # The exact prefix above proves both the evaluated loading-state end
+        # and the six unassigned enum increments after AbstractBit.
+        shift = (_parse_source_integer(source, "kClassFinalizedPos") +
+                 _parse_source_integer(source, "kClassFinalizedSize") +
+                 _parse_source_integer(source, "kClassLoadingSize") + 6)
+    return 1 << shift
+
+
+def _verify_receiver_subtype_mixin_contract(
+    profile: dict[str, object] | None, sources: dict[str, str], *, source_name: str
+) -> None:
+    """Prove the synthetic-library exception and the flag retained in AOT."""
+
+    def normalize(source: str) -> str:
+        return " ".join(re.sub(r"//[^\n]*|/\*.*?\*/", "", source, flags=re.DOTALL).split())
+
+    normalized = {name: normalize(source) for name, source in sources.items()}
+
+    def require(name: str, evidence: str) -> None:
+        if normalize(evidence) not in normalized[name]:
+            raise ValueError(f"{source_name}: receiver-subtype transformed mixin contract changed: {name}")
+
+    mask = _receiver_subtype_mixin_mask(sources["object_header"], source_name=source_name)
+    candidates = [profile] if profile is not None else _load_manifest()
+    if not any(int(candidate["receiver_subtype"]["class_transformed_mixin_application_mask"]) == mask
+               for candidate in candidates):
+        raise ValueError(f"{source_name}: receiver_subtype.class_transformed_mixin_application_mask disagrees with source: {mask}")
+
+    require("object_header", """
+      bool is_transformed_mixin_application() const {
+        return TransformedMixinApplicationBit::decode(state_bits());
+      }
+    """)
+    require("object_impl", """
+      void Class::set_is_transformed_mixin_application() const {
+        ASSERT(IsolateGroup::Current()->program_lock()->IsCurrentThreadWriter());
+        set_state_bits(TransformedMixinApplicationBit::update(true, state_bits()));
+      }
+    """)
+    require("mixin_resolution", """
+      class_.implementedTypes.add(class_.mixedInType!);
+      class_.mixedInType = null;
+      class_.isEliminatedMixin = true;
+    """)
+    require("kernel_translation", "kIsEliminatedMixin = 1 << 3,")
+    require("kernel_translation", """
+      bool is_transformed_mixin_application() const {
+        return (flags_ & Flag::kIsEliminatedMixin) != 0;
+      }
+    """)
+    loader = normalized["kernel_loader"]
+    legacy_load = normalize("""
+      if (class_helper->is_transformed_mixin_application()) {
+        klass->set_is_transformed_mixin_application();
+      }
+    """)
+    modern_load = normalize("""
+      if (class_helper->is_transformed_mixin_application()) {
+        ASSERT(interface_count > 0);
+        klass->set_is_transformed_mixin_application();
+      }
+    """)
+    if legacy_load not in loader and modern_load not in loader:
+        raise ValueError(f"{source_name}: receiver-subtype transformed mixin loader contract changed")
+    serialization = re.search(
+        r"class ClassSerializationCluster : public SerializationCluster \{.*?\n\};",
+        sources["app_snapshot"], re.DOTALL,
+    )
+    deserialization = re.search(
+        r"class ClassDeserializationCluster : public DeserializationCluster \{.*?\n\};",
+        sources["app_snapshot"], re.DOTALL,
+    )
+    if serialization is None or deserialization is None:
+        raise ValueError(f"{source_name}: receiver-subtype transformed mixin Class snapshot cluster missing")
+    write = normalize("""
+      s->Write<uint32_t>(cls->untag()->state_bits_);
+      if (!ClassTable::IsTopLevelCid(class_id)) {
+    """)
+    read = "cls->untag()->state_bits_ = d.Read<uint32_t>();"
+    if write not in normalize(serialization.group()) or deserialization.group().count(read) != 2:
+        raise ValueError(f"{source_name}: receiver-subtype transformed mixin Class snapshot flags changed")
+
+    dedup = normalized["mixin_deduplication"]
+    if "class _DeduplicateRelocator" in dedup:
+        # Only relocated non-SDK mixin applications may enter this exact
+        # synthetic library. The unique-library suffix variant stays outside
+        # this bounded runtime slice even though the compiler can produce it.
+        require("mixin_deduplication", "const String _dedupLibraryName = 'dart:mixin_deduplication';")
+        require("mixin_deduplication", """
+          relocator.relocateCanonicalClasses(
+            deduplicateMixins._canonicalMixins.values,
+            deduplicateMixins._superRemapped,
+          );
+        """)
+        require("mixin_deduplication", """
+          if (!c.isAnonymousMixin) { return c; }
+          if (!_canBeEliminated(c)) { return c; }
+          Class canonical = _canonicalMixins.putIfAbsent(
+            new _DeduplicateMixinKey(c),
+            () => c,
+          );
+        """)
+        require("mixin_deduplication", """
+          return sharedDedupLibrary ??= (() {
+            final library = new Library(
+              Uri.parse(_dedupLibraryName), fileUri: placeholderFileUri,
+            )..parent = component;
+            component.libraries.add(library);
+            newLibraries.add(library);
+            return library;
+          })();
+        """)
+        require("mixin_deduplication", """
+          for (final cls in classes) {
+            if (cls.enclosingLibrary.importUri.isScheme('dart')) continue;
+            final oldLibrary = cls.enclosingLibrary;
+            final mixinIndex = deduplicatedMixinCount++;
+            final newLibrary = getLibraryForClass(mixinIndex);
+            oldLibrary.classes.remove(cls);
+            newLibrary.addClass(cls);
+        """)
+    else:
+        # The older SDKs deduplicate in their original library and never
+        # manufacture a dart: library. Verify their complete driver body.
+        require("mixin_deduplication", """
+          void transformComponent(Component component) {
+            final deduplicateMixins = new DeduplicateMixinsTransformer();
+            final referenceUpdater = ReferenceUpdater(deduplicateMixins);
+            component.libraries
+                .forEach((library) => deduplicateMixins.visitLibrary(library, null));
+            component.libraries.forEach(referenceUpdater.visitLibrary);
+          }
+        """)
+        if "dart:mixin_deduplication" in dedup or "_dedupLibraryName" in dedup:
+            raise ValueError(f"{source_name}: receiver-subtype legacy mixin library contract changed")
 
 
 def _verify_code_instructions_length_contract(
@@ -792,6 +1607,43 @@ ABI_PROFILE_SECTIONS = (
     "loading_unit",
     "instructions_table",
     "transition",
+    "receiver_type",
+    "receiver_subtype",
+)
+
+RECEIVER_TYPE_FIELDS = (
+    ("receiver_type.class_id", "profile.receiver_type.class_id_offset"),
+    ("receiver_type.class_type_parameters", "profile.receiver_type.class_type_parameters_offset"),
+    ("receiver_type.class_num_type_arguments", "profile.receiver_type.class_num_type_arguments_offset"),
+    ("receiver_type.class_state_bits", "profile.receiver_type.class_state_bits_offset"),
+    ("receiver_type.class_instance_size_in_words", "profile.receiver_type.class_instance_size_in_words_offset"),
+    ("receiver_type.class_type_arguments_field_offset_in_words", "profile.receiver_type.class_type_arguments_field_offset_in_words_offset"),
+    ("receiver_type.type_arguments", "profile.receiver_type.type_arguments_offset"),
+    ("receiver_type.type_parameters_names", "profile.receiver_type.type_parameters_names_offset"),
+    ("receiver_type.cid_type_parameters", "profile.receiver_type.cid_type_parameters"),
+    ("receiver_type.first_user_cid", "profile.receiver_type.first_user_cid"),
+    ("receiver_type.tags_canonical_mask", "profile.receiver_type.tags_canonical_mask"),
+    ("receiver_type.type_state_shift", "profile.receiver_type.type_state_shift"),
+    ("receiver_type.type_state_mask", "profile.receiver_type.type_state_mask"),
+    ("receiver_type.finalized_instantiated", "profile.receiver_type.finalized_instantiated"),
+    ("receiver_type.nullability_mask", "profile.receiver_type.nullability_mask"),
+    ("receiver_type.non_nullable", "profile.receiver_type.non_nullable"),
+    ("receiver_type.class_finalized_mask", "profile.receiver_type.class_finalized_mask"),
+    ("receiver_type.class_finalized_min", "profile.receiver_type.class_finalized_min"),
+    ("receiver_type.class_type_finalized_mask", "profile.receiver_type.class_type_finalized_mask"),
+    ("receiver_type.class_type_finalized_value", "profile.receiver_type.class_type_finalized_value"),
+    ("receiver_type.cid_number", "profile.receiver_type.cid_number"),
+)
+
+RECEIVER_SUBTYPE_FIELDS = (
+    ("receiver_subtype.class_super_type", "profile.receiver_subtype.class_super_type_offset"),
+    ("receiver_subtype.class_interfaces", "profile.receiver_subtype.class_interfaces_offset"),
+    ("receiver_subtype.type_parameter_owner", "profile.receiver_subtype.type_parameter_owner_offset"),
+    ("receiver_subtype.cid_object", "profile.receiver_subtype.cid_object"),
+    ("receiver_subtype.cid_future_or", "profile.receiver_subtype.cid_future_or"),
+    ("receiver_subtype.cid_illegal", "profile.receiver_subtype.cid_illegal"),
+    ("receiver_subtype.finalized_uninstantiated", "profile.receiver_subtype.finalized_uninstantiated"),
+    ("receiver_subtype.class_transformed_mixin_application_mask", "profile.receiver_subtype.class_transformed_mixin_application_mask"),
 )
 
 ABI_DOMAIN_FIELDS = {
@@ -864,6 +1716,9 @@ ABI_DOMAIN_FIELDS = {
         "thread.active_stacktrace",
     ),
 }
+
+ABI_DOMAIN_FIELDS["object"] += tuple(path for path, _ in RECEIVER_TYPE_FIELDS)
+ABI_DOMAIN_FIELDS["object"] += tuple(path for path, _ in RECEIVER_SUBTYPE_FIELDS)
 
 # This is the single declaration of the profile fields consumed by each
 # capability proof. The C++ appenders and mutation-coverage tests are derived
@@ -1062,6 +1917,13 @@ CAPABILITY_FINGERPRINT_FIELDS = {
     ),
     "live_function_index_layout": _RUNTIME_ROOT_FIELDS
     + (
+        ("object_store.instructions_tables", "profile.instructions_table.object_store_offset"),
+        ("instructions_table.cid", "profile.instructions_table.cid"),
+        ("instructions_table.code_objects", "profile.instructions_table.code_objects_offset"),
+        ("instructions_table.length", "profile.instructions_table.length_offset"),
+        ("instructions_table.start_pc", "profile.instructions_table.start_pc_offset"),
+        ("instructions_table.end_pc", "profile.instructions_table.end_pc_offset"),
+        ("instructions_table.instance_size", "profile.instructions_table.instance_size"),
         ("cids.function", "profile.live_vm.cid_function"),
         ("cids.code", "profile.live_vm.cid_code"),
         ("function.entry_point", "profile.live_vm.function_entry_point_offset"),
@@ -1195,6 +2057,59 @@ CAPABILITY_FINGERPRINT_FIELDS = {
         ),
     ),
 }
+
+
+CAPABILITY_FINGERPRINT_FIELDS["receiver_type_layout"] = RECEIVER_TYPE_FIELDS + (
+    ("machine.architecture", "static_cast<uint8_t>(profile.machine.architecture)"),
+    ("machine.pointer_size", "profile.machine.pointer_size"),
+    ("machine.compressed_pointers", "profile.machine.compressed_pointers"),
+    ("raw_object.heap_object_tag", "profile.raw_object.heap_object_tag"),
+    ("raw_object.smi_tag", "profile.raw_object.smi_tag"),
+    ("raw_object.smi_tag_mask", "profile.raw_object.smi_tag_mask"),
+    ("raw_object.smi_tag_shift", "profile.raw_object.smi_tag_shift"),
+    ("raw_object.class_id_tag_shift", "profile.raw_object.class_id_tag_shift"),
+    ("raw_object.class_id_tag_bits", "profile.raw_object.class_id_tag_bits"),
+    ("raw_object.compressed_word_size", "profile.raw_object.compressed_word_size"),
+    ("thread.heap_base", "profile.live_vm.thread_heap_base_offset"),
+    ("isolate_group.class_table", "profile.live_vm.isolate_group_class_table_offset"),
+    ("isolate_group.cached_class_table_table", "profile.live_vm.isolate_group_cached_class_table_table_offset"),
+    ("class_table.num_cids", "profile.live_vm.class_table_num_cids_offset"),
+    ("cids.class", "profile.live_vm.cid_class"),
+    ("cids.array", "profile.live_vm.cid_array"),
+    ("cids.immutable_array", "profile.live_vm.cid_immutable_array"),
+    ("array.length", "profile.live_vm.array_length_offset"),
+    ("function_type.abstract_type_flags", "profile.function_type.abstract_type_flags_offset"),
+    ("function_type.cid_type", "profile.function_type.cid_type"),
+    ("function_type.cid_function_type", "profile.function_type.cid_function_type"),
+    ("function_type.cid_record_type", "profile.function_type.cid_record_type"),
+    ("function_type.cid_dynamic", "profile.function_type.cid_dynamic"),
+    ("function_type.type_class_id_shift", "profile.function_type.type_class_id_shift"),
+    ("type_arguments.cid", "profile.type_arguments.cid"),
+    ("type_arguments.length", "profile.type_arguments.length_offset"),
+    ("type_arguments.types", "profile.type_arguments.types_offset"),
+)
+
+# Subtype traversal reuses the exact receiver reader but owns an independent
+# selection. Its ABI cannot be inferred from an exact-equality capability winner.
+CAPABILITY_FINGERPRINT_FIELDS["receiver_subtype_layout"] = (
+    CAPABILITY_FINGERPRINT_FIELDS["receiver_type_layout"] + RECEIVER_SUBTYPE_FIELDS + (
+        ("function_type.cid_type_parameter", "profile.function_type.cid_type_parameter"),
+        ("function_type.cid_null", "profile.function_type.cid_null"),
+        ("function_type.cid_void", "profile.function_type.cid_void"),
+        ("function_type.cid_never", "profile.function_type.cid_never"),
+        ("function_type.type_parameter_base", "profile.function_type.type_parameter_base_offset"),
+        ("function_type.type_parameter_index", "profile.function_type.type_parameter_index_offset"),
+        ("function_type.type_parameter_function_bit", "profile.function_type.type_parameter_function_bit"),
+        ("class.library", "profile.live_vm.class_library_offset"),
+        ("library.url", "profile.live_vm.library_url_offset"),
+        ("cids.library", "profile.live_vm.cid_library"),
+        ("cids.one_byte_string", "profile.live_vm.cid_one_byte_string"),
+        ("cids.two_byte_string", "profile.live_vm.cid_two_byte_string"),
+        ("string.length", "profile.live_vm.string_length_offset"),
+        ("string.data", "profile.live_vm.string_data_offset"),
+        ("array.elements", "profile.live_vm.array_elements_offset"),
+    )
+)
 
 
 def _abi_domain_payload(profile: dict[str, object], domain: str) -> dict[str, object]:
@@ -1790,20 +2705,9 @@ def _verify_snapshot_header_contract(
 def _verify_snapshot_symbol_contract(
     dart_api: str,
     source_name: str,
-    expected_symbols: dict[str, str] | None = EXPECTED_SNAPSHOT_SYMBOLS,
+    expected_symbols: dict[str, str] = EXPECTED_SNAPSHOT_SYMBOLS,
 ) -> None:
     normalized = " ".join(dart_api.replace("\\\n", " ").split())
-    if expected_symbols is None:
-        current_macros = (
-            "kSnapshotBuildIdAsmSymbol",
-            "kSnapshotDataAsmSymbol",
-            "kSnapshotTextAsmSymbol",
-            "kSnapshotBssAsmSymbol",
-        )
-        for macro in current_macros:
-            if re.search(rf"#define\s+{re.escape(macro)}\s+\"[^\"]+\"", normalized) is None:
-                raise ValueError(f"{source_name}: current Dart AOT snapshot symbol is missing: {macro}")
-        return
     for macro, value in expected_symbols.items():
         pattern = rf'#define\s+{re.escape(macro)}\s+"{re.escape(value)}"'
         if re.search(pattern, normalized) is None:
@@ -1950,6 +2854,7 @@ def verify_historical_profiles(sdk_root: Path, profiles: list[dict[str, object]]
         tags = _git_show(sdk_root, version, "runtime/vm/tags.h")
         thread = _git_show(sdk_root, version, "runtime/vm/thread.h")
         function_impl = _git_show(sdk_root, version, "runtime/vm/object.cc")
+        class_finalizer = _git_show(sdk_root, version, "runtime/vm/class_finalizer.cc")
         dart_entry = _git_show(sdk_root, version, "runtime/vm/dart_entry.h")
         pointer_tagging = _git_show(sdk_root, version, "runtime/vm/pointer_tagging.h")
         runtime_api = _git_show(sdk_root, version, "runtime/vm/compiler/runtime_api.h")
@@ -1999,8 +2904,19 @@ def verify_historical_profiles(sdk_root: Path, profiles: list[dict[str, object]]
             raw_object,
             source_name=f"Dart SDK {version}",
         )
-        _verify_class_raw_layout_contract(
-            profile, raw_object, source_name=f"Dart SDK {version}"
+        _verify_receiver_type_contract(
+            profile, runtime_offsets, raw_object, object_header, function_impl,
+            class_id, platform_globals, source_name=f"Dart SDK {version}"
+        )
+        _verify_receiver_subtype_contract(
+            profile, runtime_offsets, raw_object, object_header, function_impl,
+            class_id, class_finalizer, source_name=f"Dart SDK {version}"
+        )
+        _verify_receiver_subtype_mixin_contract(
+            profile,
+            {name: _git_show(sdk_root, version, path)
+             for name, path in RECEIVER_MIXIN_SOURCE_PATHS.items()},
+            source_name=f"Dart SDK {version}",
         )
         _verify_code_instructions_length_contract(
             profile, raw_object, source_name=f"Dart SDK {version}"
@@ -2216,6 +3132,7 @@ def verify_sdk_contract(sdk_root: Path) -> None:
     )
     thread = sdk_root / "runtime" / "vm" / "thread.h"
     function_impl = sdk_root / "runtime" / "vm" / "object.cc"
+    class_finalizer = sdk_root / "runtime" / "vm" / "class_finalizer.cc"
     code_entry_kind = sdk_root / "runtime" / "vm" / "code_entry_kind.h"
     raw_object = sdk_root / "runtime" / "vm" / "raw_object.h"
     tags = sdk_root / "runtime" / "vm" / "tags.h"
@@ -2253,6 +3170,7 @@ def verify_sdk_contract(sdk_root: Path) -> None:
         calling,
         thread,
         function_impl,
+        class_finalizer,
         code_entry_kind,
         raw_object,
         tags,
@@ -2375,6 +3293,27 @@ def verify_sdk_contract(sdk_root: Path) -> None:
         raise ValueError("current Dart SDK no longer exposes the Dart VM tag")
 
     object_header_text = object_header.read_text()
+    _verify_receiver_type_contract(
+        None,
+        (sdk_root / "runtime" / "vm" / "compiler" / "runtime_offsets_extracted.h").read_text(),
+        raw_object_text, object_header_text, function_text,
+        (sdk_root / "runtime" / "vm" / "class_id.h").read_text(),
+        platform_globals.read_text(), source_name="current Dart SDK",
+    )
+    _verify_receiver_subtype_contract(
+        None,
+        (sdk_root / "runtime" / "vm" / "compiler" / "runtime_offsets_extracted.h").read_text(),
+        raw_object_text, object_header_text, function_text,
+        (sdk_root / "runtime" / "vm" / "class_id.h").read_text(),
+        class_finalizer.read_text(),
+        source_name="current Dart SDK",
+    )
+    _verify_receiver_subtype_mixin_contract(
+        None,
+        {name: (sdk_root / path).read_text()
+         for name, path in RECEIVER_MIXIN_SOURCE_PATHS.items()},
+        source_name="current Dart SDK",
+    )
     for profile in _load_manifest():
         _verify_function_kinds(profile, raw_object_text, object_header_text)
     _verify_aot_payload_contract(
@@ -2410,7 +3349,7 @@ def verify_sdk_contract(sdk_root: Path) -> None:
         snapshot_header.read_text(), "current Dart SDK", expected_full_aot_kind=None
     )
     _verify_snapshot_symbol_contract(
-        dart_api.read_text(), "current Dart SDK", expected_symbols=None
+        dart_api.read_text(), "current Dart SDK"
     )
     _verify_snapshot_feature_contract(dart_source.read_text(), "current Dart SDK")
     _verify_parameter_flags_contract(runtime_api.read_text(), platform_globals.read_text(), "current Dart SDK")
@@ -2632,6 +3571,39 @@ def _render_profile(profile: dict[str, object]) -> str:
             .exit_through_ffi = {transition['exit_through_ffi']}u,
             .exit_through_runtime_call = {transition['exit_through_runtime_call']}u,
         }},
+        .receiver_type = {{
+            .class_id_offset = {int(profile["receiver_type"]["class_id"])}u,
+            .class_type_parameters_offset = {int(profile["receiver_type"]["class_type_parameters"])}u,
+            .class_num_type_arguments_offset = {int(profile["receiver_type"]["class_num_type_arguments"])}u,
+            .class_state_bits_offset = {int(profile["receiver_type"]["class_state_bits"])}u,
+            .class_instance_size_in_words_offset = {int(profile["receiver_type"]["class_instance_size_in_words"])}u,
+            .class_type_arguments_field_offset_in_words_offset = {int(profile["receiver_type"]["class_type_arguments_field_offset_in_words"])}u,
+            .type_arguments_offset = {int(profile["receiver_type"]["type_arguments"])}u,
+            .type_parameters_names_offset = {int(profile["receiver_type"]["type_parameters_names"])}u,
+            .cid_type_parameters = {int(profile["receiver_type"]["cid_type_parameters"])}u,
+            .first_user_cid = {int(profile["receiver_type"]["first_user_cid"])}u,
+            .tags_canonical_mask = {int(profile["receiver_type"]["tags_canonical_mask"])}u,
+            .type_state_shift = {int(profile["receiver_type"]["type_state_shift"])}u,
+            .type_state_mask = {int(profile["receiver_type"]["type_state_mask"])}u,
+            .finalized_instantiated = {int(profile["receiver_type"]["finalized_instantiated"])}u,
+            .nullability_mask = {int(profile["receiver_type"]["nullability_mask"])}u,
+            .non_nullable = {int(profile["receiver_type"]["non_nullable"])}u,
+            .class_finalized_mask = {int(profile["receiver_type"]["class_finalized_mask"])}u,
+            .class_finalized_min = {int(profile["receiver_type"]["class_finalized_min"])}u,
+            .class_type_finalized_mask = {int(profile["receiver_type"]["class_type_finalized_mask"])}u,
+            .class_type_finalized_value = {int(profile["receiver_type"]["class_type_finalized_value"])}u,
+            .cid_number = {int(profile["receiver_type"]["cid_number"])}u,
+        }},
+        .receiver_subtype = {{
+            .class_super_type_offset = {int(profile["receiver_subtype"]["class_super_type"])}u,
+            .class_interfaces_offset = {int(profile["receiver_subtype"]["class_interfaces"])}u,
+            .type_parameter_owner_offset = {int(profile["receiver_subtype"]["type_parameter_owner"])}u,
+            .cid_object = {int(profile["receiver_subtype"]["cid_object"])}u,
+            .cid_future_or = {int(profile["receiver_subtype"]["cid_future_or"])}u,
+            .cid_illegal = {int(profile["receiver_subtype"]["cid_illegal"])}u,
+            .finalized_uninstantiated = {int(profile["receiver_subtype"]["finalized_uninstantiated"])}u,
+            .class_transformed_mixin_application_mask = {int(profile["receiver_subtype"]["class_transformed_mixin_application_mask"])}u,
+        }},
     }}"""
 
 
@@ -2644,6 +3616,7 @@ def render_capability_fingerprints() -> str:
     compositions = {
         "invocation_call_abi": ("function_code_layout",),
         "aot_entry_layout": ("function_code_layout",),
+        "receiver_subtype_layout": ("receiver_type_layout",),
     }
     emitted: set[str] = set()
 

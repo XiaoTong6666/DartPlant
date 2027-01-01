@@ -26,6 +26,62 @@ extern "C" {
 
 typedef struct DartPlantRuntime DartPlantRuntime;
 
+typedef struct DartPlantReceiverTypeProof {
+    uint32_t struct_size;
+    // The current intercepted Function's complete owner. These fields do not
+    // describe where the receiver object was allocated.
+    uint64_t runtime_generation;
+    uint64_t engine_incarnation_epoch;
+    uint64_t isolate_group_incarnation_epoch;
+    uint64_t image_id;
+    uint64_t image_incarnation_epoch;
+    uint32_t class_id;
+    uint32_t type_parameter_count;
+    uint8_t exact_match;
+} DartPlantReceiverTypeProof;
+
+// Enter-only exact runtime-type comparison for a verified tagged argument.
+// Retain the expected Dart Type as a strong object handle from the same VM
+// adapter. Ordinary user classes and their canonical instantiated interface
+// type arguments have bounded support in the exact adapter. Unequal canonical
+// arguments requiring recursive equivalence or internal-class normalization
+// remain unsupported. Closure/record/core
+// implementation classes, nullable/uninstantiated expected types and missing
+// native evidence return UNSUPPORTED_ABI (or VM_BRIDGE_UNAVAILABLE).
+// OK with exact_match=0 proves inequality, not failure of an `is` subtype test.
+// The result is an observation, not a reusable authorization or object handle;
+// no heap pointer is retained. All proof fields are cleared on failure.
+DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_prove_receiver_type(
+    DartPlantRuntime* runtime, DartPlantInvocation* invocation, uint32_t argument_index,
+    const DartPlantObjectHandle* expected_type, DartPlantReceiverTypeProof* out_proof);
+
+typedef struct DartPlantReceiverSubtypeProof {
+    uint32_t struct_size;
+    // Complete owner of the intercepted Function, rather than the receiver's
+    // allocation image. This observation cannot authorize a later operation.
+    uint64_t runtime_generation;
+    uint64_t engine_incarnation_epoch;
+    uint64_t isolate_group_incarnation_epoch;
+    uint64_t image_id;
+    uint64_t image_incarnation_epoch;
+    uint32_t class_id;
+    uint32_t type_parameter_count;
+    uint8_t is_subtype;
+} DartPlantReceiverSubtypeProof;
+
+// Enter-only bounded native `is` proof for a verified tagged argument and a
+// strong expected Type handle from the same adapter. Supports ordinary user
+// classes, superclass/interface traversal and instantiated generic covariance.
+// Source-proven deduplicated mixin applications and nullable interface targets
+// are supported. SDK classes other than Object/num,
+// Function/Record/FutureOr and incomplete, cyclic or over-budget evidence are
+// unsupported. OK with is_subtype=0 requires a complete negative proof.
+// Uses rooted operands under a moving-GC observation lease; retains no heap
+// pointer. All proof fields are cleared on failure.
+DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_prove_receiver_subtype(
+    DartPlantRuntime* runtime, DartPlantInvocation* invocation, uint32_t argument_index,
+    const DartPlantObjectHandle* expected_type, DartPlantReceiverSubtypeProof* out_proof);
+
 typedef enum DartPlantRuntimeState {
     DARTPLANT_RUNTIME_CREATED = 0,
     DARTPLANT_RUNTIME_IMAGES_READY,
@@ -286,7 +342,9 @@ typedef struct DartPlantCallSite {
 
 // Independent checks completed before rejection or success. Source bits
 // describe the proven entries. CALLER_IMAGE checks build ID and snapshot
-// hash. The compiler supplies the caller name and inline attribution.
+// hash. Descriptor-based sites receive caller names and inline attribution
+// from the compiler. Discovered direct sites obtain caller identity from
+// the live directory and never infer inline attribution.
 typedef enum DartPlantCallRelationEvidence {
     DARTPLANT_RELATION_CURRENT_OWNER = 1u << 0,
     DARTPLANT_RELATION_LIVE_ENTRY = 1u << 1,
@@ -300,6 +358,15 @@ typedef enum DartPlantCallRelationEvidence {
     // An indirect call can be filtered by return PC at the selected entry.
     // This proves neither a static destination nor a receiver identity.
     DARTPLANT_RELATION_DISPATCH_FILTER = 1u << 9,
+    // The physical caller and its complete Code boundary come from the
+    // current image's retained live Function directory, without a sidecar.
+    DARTPLANT_RELATION_CALLER_LIVE_IDENTITY = 1u << 10,
+    DARTPLANT_RELATION_CALLER_UNIQUE_CODE = 1u << 11,
+    // The intercepted unique retained Function was actually entered with the
+    // frozen LR of this call. No static destination is decoded from a BLR.
+    DARTPLANT_RELATION_OBSERVED_FUNCTION_ENTRY = 1u << 12,
+    // Native exact receiver Type comparison under a generated-root observation.
+    DARTPLANT_RELATION_NATIVE_EXACT_RECEIVER = 1u << 13,
 } DartPlantCallRelationEvidence;
 
 typedef struct DartPlantCallRelationDiagnostics {
@@ -333,6 +400,11 @@ DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_diagnose_call_relation(
     DartPlantCallRelationDiagnostics* out_diagnostics);
 
 // Derive an independent site-scoped plan. The parent plan stays unchanged.
+// A direct call selects only proven parent entry kinds at its decoded BL
+// destination, retaining same-address aliases as one physical target. Other
+// entries are outside the site's requested mask and have UNKNOWN coverage;
+// their entry_status retains the parent's lookup result, not proof of absence.
+// Site plans never claim all_entries_covered, even if every kind aliases there.
 DARTPLANT_EXPORT DartPlantStatus
 dartplant_runtime_build_site_hook_plan(DartPlantRuntime* runtime, const DartPlantHookPlan* parent,
                                        const DartPlantCallSite* site, DartPlantHookPlan** out_plan);
@@ -441,6 +513,151 @@ typedef struct DartPlantCallerIdentity {
 DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_resolve_observed_caller(
     DartPlantRuntime* runtime, const DartPlantHookHandle* handle, size_t target, size_t index,
     DartPlantCallerIdentity* out);
+
+typedef struct DartPlantCallRelationSet DartPlantCallRelationSet;
+
+typedef struct DartPlantCallDiscoveryOptions {
+    uint32_t struct_size;
+    // Zero selects the bounded default. An exceeded budget fails the whole
+    // discovery with UNSUPPORTED_ABI and never publishes partial results.
+    uint32_t max_callers;
+    uint32_t max_code_bytes;
+    uint32_t max_relations;
+} DartPlantCallDiscoveryOptions;
+
+typedef struct DartPlantDiscoveredCallRelation {
+    uint32_t struct_size;
+    // observed.pc is the decoded call's return PC; observed.hits is zero.
+    // Discovery does not imply that this instruction has executed.
+    DartPlantCallerIdentity caller;
+    uint64_t caller_payload_start;
+    uint32_t caller_size;
+    uint64_t call_pc;
+    uint64_t target_entry;
+    uint32_t instruction;
+    uint32_t matched_entry_mask;
+    uint32_t evidence_mask;
+} DartPlantDiscoveredCallRelation;
+
+typedef struct DartPlantCallRelationSetReceipt {
+    uint32_t struct_size;
+    uint64_t runtime_generation;
+    uint64_t engine_incarnation_epoch;
+    uint64_t isolate_group_incarnation_epoch;
+    uint64_t image_id;
+    uint64_t image_incarnation_epoch;
+    uint32_t candidate_callers;
+    uint32_t scanned_callers;
+    uint32_t shared_callers;
+    uint32_t unsupported_callers;
+    uint32_t scanned_bytes;
+    uint32_t direct_calls;
+    uint32_t relation_count;
+    // One only if no shared/unsupported caller in this retained same-image
+    // subset was skipped. Skipped callers are counted above.
+    // This never establishes a complete call graph or inline attribution.
+    uint8_t retained_scope_complete;
+} DartPlantCallRelationSetReceipt;
+
+// Read-only ARM64 BL discovery from current, uniquely owned retained caller
+// Code bodies to the parent's proven physical entries. No caller names,
+// offsets or code fingerprints are supplied by the caller. The parent must
+// be a method plan, not a site plan. NULL options use bounded defaults.
+// Uses immutable live-directory values, not cached movable heap pointers.
+// Unknown/ambiguous caller bodies are skipped and diagnosed by the receipt;
+// no retained directory, a stale owner or an exceeded budget fails closed.
+// Neither VM static-call-table availability nor a complete graph is implied.
+DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_discover_direct_callers(
+    DartPlantRuntime* runtime, const DartPlantHookPlan* parent,
+    const DartPlantCallDiscoveryOptions* options, DartPlantCallRelationSet** out_set);
+
+// These accessors return immutable discovery-time evidence, which may be
+// stale. They do not authorize installation or revalidate the owner.
+DARTPLANT_EXPORT DartPlantStatus dartplant_call_relation_set_get_receipt(
+    const DartPlantCallRelationSet* set, DartPlantCallRelationSetReceipt* out_receipt);
+DARTPLANT_EXPORT DartPlantStatus
+dartplant_call_relation_set_get_relation(const DartPlantCallRelationSet* set, size_t index,
+                                         DartPlantDiscoveredCallRelation* out_relation);
+
+// Revalidate owner, retained caller identity/boundary/uniqueness, pristine
+// fingerprint, decoded BL and target entries before deriving the normal
+// independent site plan. Installation uses the existing transaction and
+// rechecks this live caller binding immediately before publication.
+DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_build_discovered_site_hook_plan(
+    DartPlantRuntime* runtime, const DartPlantCallRelationSet* set, size_t index,
+    DartPlantHookPlan** out_plan);
+DARTPLANT_EXPORT void dartplant_release_call_relation_set(DartPlantCallRelationSet* set);
+
+typedef struct DartPlantDispatchRelationProof DartPlantDispatchRelationProof;
+
+// An observed same-image ARM64 BLR edge to the unique retained instance
+// Function entered by this invocation. entry_kind is the subscribed identity;
+// aliased entries do not establish which entry convention the caller selected.
+// This bounded observation never establishes every possible dispatch target.
+typedef struct DartPlantDispatchRelationInfo {
+    uint32_t struct_size;
+    DartPlantReceiverTypeProof receiver;
+    DartPlantCallerIdentity caller;
+    uint64_t caller_payload_start;
+    uint32_t caller_payload_size;
+    uint32_t call_instruction;
+    DartPlantEntryKind entry_kind;
+    uint64_t target_entry;
+    uint64_t target_payload_start;
+    uint32_t target_payload_size;
+    char target_library_uri[DARTPLANT_LIVE_VM_LIBRARY_URI_MAX];
+    char target_class_name[DARTPLANT_LIVE_VM_CLASS_NAME_MAX];
+    char target_function_name[DARTPLANT_LIVE_VM_FUNCTION_NAME_MAX];
+    uint32_t evidence_mask;
+} DartPlantDispatchRelationInfo;
+
+// Enter only, receiver_argument_index must be zero and source-proven `this`.
+// Raw/typed invocation mutations invalidate capture. expected_type must be a
+// strong native Type handle; the opaque proof retains an independent root.
+DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_capture_dispatch_relation(
+    DartPlantRuntime* runtime, DartPlantInvocation* invocation, uint32_t receiver_argument_index,
+    const DartPlantObjectHandle* expected_type, DartPlantDispatchRelationProof** out_proof);
+DARTPLANT_EXPORT DartPlantStatus dartplant_dispatch_relation_proof_get_info(
+    const DartPlantDispatchRelationProof* proof, DartPlantDispatchRelationInfo* out_info);
+DARTPLANT_EXPORT void dartplant_release_dispatch_relation_proof(
+    DartPlantDispatchRelationProof* proof);
+
+typedef struct DartPlantDispatchTargetSetReceipt {
+    uint32_t struct_size;
+    size_t member_count;
+    size_t physical_target_count;
+    size_t installed_members;
+    uint8_t admission_open;
+    // Always zero: observed edges do not prove a complete target set.
+    uint8_t complete_target_set;
+} DartPlantDispatchTargetSetReceipt;
+
+typedef struct DartPlantDispatchTargetMember {
+    uint32_t struct_size;
+    DartPlantDispatchRelationInfo relation;
+    size_t physical_target_index;
+    DartPlantEntryCoverage coverage;
+    uint64_t entries;
+    uint64_t leaves;
+    uint64_t unwinds;
+} DartPlantDispatchTargetMember;
+
+// A single transaction and admission gate cover all observed members. Physical
+// owner+entry addresses are deduplicated, while each receiver/caller condition
+// retains its own listener. Every admitted callback rechecks exact receiver type.
+// Install/unhook use the normal hook-plan and hook-handle APIs. Single-Function
+// coverage/semantic/target-detail accessors return UNSUPPORTED_ABI for a set.
+DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_build_dispatch_target_set(
+    DartPlantRuntime* runtime, const DartPlantDispatchRelationProof* const* proofs, size_t count,
+    DartPlantHookPlan** out_plan);
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_plan_get_dispatch_target_set_receipt(
+    const DartPlantHookPlan* plan, DartPlantDispatchTargetSetReceipt* out_receipt);
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_handle_get_dispatch_target_set_receipt(
+    const DartPlantHookHandle* handle, DartPlantDispatchTargetSetReceipt* out_receipt);
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_plan_get_dispatch_target_member(
+    const DartPlantHookPlan* plan, size_t index, DartPlantDispatchTargetMember* out_member);
+DARTPLANT_EXPORT DartPlantStatus dartplant_hook_handle_get_dispatch_target_member(
+    const DartPlantHookHandle* handle, size_t index, DartPlantDispatchTargetMember* out_member);
 
 // Counts are cumulative through quiescent unhook, including after retirement.
 // Serialize queries with handle mutation/release. During concurrent calls the

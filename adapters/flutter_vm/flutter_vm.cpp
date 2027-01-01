@@ -23,6 +23,8 @@
 #include "core/internal.h"
 #include "dart_api_dl.h"
 #include "vm/abi/resolver.h"
+#include "vm/live_heap_observation_scope.h"
+#include "vm/receiver_type.h"
 #include "vm/runtime_profiles.h"
 
 namespace {
@@ -2430,6 +2432,146 @@ DartPlantStatus EndLiveHeapObservation(void* user_data, const DartPlantIsolateId
     return DARTPLANT_OK;
 }
 
+template <typename Info, typename Result, typename Read>
+DartPlantStatus ObserveReceiver(void* user_data, const DartPlantIsolateIdentity* identity,
+                                void* receiver_roots, uint32_t receiver_root_index,
+                                void* expected_type_handle, Info* out_info, uint64_t capability,
+                                Read read, bool Result::* comparison,
+                                uint8_t Info::* info_comparison, const char* diagnostic) {
+    auto* state = static_cast<State*>(user_data);
+    auto* expected = static_cast<RealHandle*>(expected_type_handle);
+    if (state == nullptr || identity == nullptr || expected == nullptr || out_info == nullptr ||
+        out_info->struct_size < sizeof(*out_info)) {
+        return DARTPLANT_INVALID_ARGUMENT;
+    }
+    *out_info = {};
+    out_info->struct_size = sizeof(*out_info);
+    if (identity->isolate != state->identity.isolate ||
+        identity->isolate_group != state->identity.isolate_group ||
+        identity->generation != state->identity.generation) {
+        return DARTPLANT_VM_ISOLATE_MISMATCH;
+    }
+    const auto found =
+        std::find_if(state->leases.begin(), state->leases.end(),
+                     [receiver_roots](const auto& lease) { return &lease == receiver_roots; });
+    if (found == state->leases.end() || !found->used.load(std::memory_order_acquire) ||
+        found->owner != state || receiver_root_index >= found->count ||
+        found->slots[receiver_root_index] >= state->roots.size() || expected->owner != state ||
+        expected->strength != DARTPLANT_OBJECT_STRONG ||
+        expected->root_slot >= state->roots.size() ||
+        !state->roots[expected->root_slot].used.load(std::memory_order_acquire)) {
+        return DARTPLANT_OBJECT_HANDLE_INVALID;
+    }
+    if (!HasCapability(*state, capability) || HasFailedCapability(*state, capability)) {
+        return DARTPLANT_VM_BRIDGE_UNAVAILABLE;
+    }
+    void* observation = nullptr;
+    const auto begin = BeginLiveHeapObservation(user_data, identity, state->thread, &observation);
+    if (begin != DARTPLANT_OK) return begin;
+    dartplant::ScopedLiveHeapObservation observation_scope(user_data, identity, observation,
+                                                           EndLiveHeapObservation);
+
+    // Load both movable targets only after leaving the native safepoint. The
+    // receiver stays in its original generated-root slot throughout; it is
+    // never copied through an unrooted raw value before acquiring this lease.
+    const auto observe = [&]() -> DartPlantStatus {
+        const auto owner = ValidateCurrentOwner(*state);
+        if (owner != DARTPLANT_OK) return owner;
+        const uint64_t receiver = RootRaw(state->roots[found->slots[receiver_root_index]]);
+        const uint64_t expected_type = RootRaw(state->roots[expected->root_slot]);
+        std::vector<bool> compatible;
+        compatible.reserve(state->abi_candidates.profiles.size());
+        std::vector<Result> results(state->abi_candidates.profiles.size());
+        for (size_t index = 0; index < state->abi_candidates.profiles.size(); ++index) {
+            const auto* candidate = state->abi_candidates.profiles[index];
+            dartplant::ReceiverTypeReadContext context{};
+            context.read_memory = [](void*, uint64_t address, void* output, size_t size) {
+                return ReadSelfBytes(static_cast<uintptr_t>(address), output, size);
+            };
+            context.canonical_null = state->null_raw;
+            uint64_t class_table = 0;
+            int64_t class_count = 0;
+            const bool valid =
+                candidate != nullptr && CandidatePassedRootProof(*state, index) &&
+                ReadSelf(state->thread + candidate->live_vm.thread_heap_base_offset,
+                         &context.heap_base) &&
+                ReadNativePointer(state->identity.isolate_group +
+                                      candidate->live_vm.isolate_group_class_table_offset,
+                                  &class_table) &&
+                ReadNativePointer(
+                    state->identity.isolate_group +
+                        candidate->live_vm.isolate_group_cached_class_table_table_offset,
+                    &context.class_table) &&
+                ReadSelf(class_table + candidate->live_vm.class_table_num_cids_offset,
+                         &class_count) &&
+                class_count > 0 && static_cast<uint64_t>(class_count) <= UINT32_MAX;
+            if (valid) context.class_count = static_cast<uint32_t>(class_count);
+            compatible.push_back(
+                valid && read(*candidate, context, receiver, expected_type, &results[index]));
+        }
+        const auto selection = dartplant::vm_abi::SelectCapabilityAbiSet(state->abi_candidates,
+                                                                         capability, compatible);
+        if (!selection.passed()) {
+            // Unsupported input is not an ABI failure for this incarnation.
+            // In particular a nullable Type or a Closure must not poison later
+            // observations of supported ordinary objects.
+            dartplant::SetLastError(
+                selection.ambiguous() ? "receiver type layout is ambiguous"
+                                      : "receiver or expected Type has no supported native proof");
+            return selection.ambiguous() ? DARTPLANT_PROFILE_MISMATCH : DARTPLANT_UNSUPPORTED_ABI;
+        }
+        if (!state->capability_bindings.Bind(capability, selection)) {
+            return DARTPLANT_PROFILE_MISMATCH;
+        }
+        const auto selected =
+            std::find(state->abi_candidates.profiles.begin(), state->abi_candidates.profiles.end(),
+                      selection.representative);
+        if (selected == state->abi_candidates.profiles.end()) return DARTPLANT_PROFILE_MISMATCH;
+        const auto index = static_cast<size_t>(selected - state->abi_candidates.profiles.begin());
+        if (!compatible[index]) return DARTPLANT_PROFILE_MISMATCH;
+        const auto& result = results[index];
+        SetProofRecordDomains(*state, capability, *selection.representative,
+                              selection.abi_domain_key);
+        const bool first = !HasVerifiedCapability(*state, capability);
+        MarkCapabilityVerified(*state, capability);
+        if (first) {
+            LogCapabilityDiagnostic(*state, capability, "verified", &selection);
+            LogCapabilityTransition(*state, capability, diagnostic, "verified");
+        }
+        out_info->class_id = result.class_id;
+        out_info->type_parameter_count = result.type_parameter_count;
+        out_info->*info_comparison = static_cast<uint8_t>(result.*comparison);
+        return DARTPLANT_OK;
+    };
+    const auto status = observation_scope.Complete(observe);
+    if (status != DARTPLANT_OK) {
+        *out_info = {};
+        out_info->struct_size = sizeof(*out_info);
+    }
+    return status;
+}
+
+DartPlantStatus ProveReceiverType(void* user_data, const DartPlantIsolateIdentity* identity,
+                                  void* receiver_roots, uint32_t receiver_root_index,
+                                  void* expected_type_handle, DartPlantReceiverTypeInfo* out_info) {
+    return ObserveReceiver(
+        user_data, identity, receiver_roots, receiver_root_index, expected_type_handle, out_info,
+        dartplant::vm_abi::kCapabilityReceiverTypeLayout, dartplant::ReadReceiverExactType,
+        &dartplant::ReceiverExactTypeResult::exact_match, &DartPlantReceiverTypeInfo::exact_match,
+        "receiver-type");
+}
+
+DartPlantStatus ProveReceiverSubtype(void* user_data, const DartPlantIsolateIdentity* identity,
+                                     void* receiver_roots, uint32_t receiver_root_index,
+                                     void* expected_type_handle,
+                                     DartPlantReceiverSubtypeInfo* out_info) {
+    return ObserveReceiver(
+        user_data, identity, receiver_roots, receiver_root_index, expected_type_handle, out_info,
+        dartplant::vm_abi::kCapabilityReceiverSubtypeLayout, dartplant::ReadReceiverSubtype,
+        &dartplant::ReceiverSubtypeResult::is_subtype, &DartPlantReceiverSubtypeInfo::is_subtype,
+        "receiver-subtype");
+}
+
 const DartPlantVmAdapterCallbacks kCallbacks = {
     .struct_size = sizeof(DartPlantVmAdapterCallbacks),
     .adapter_version = 5,
@@ -2454,6 +2596,8 @@ const DartPlantVmAdapterCallbacks kCallbacks = {
     .prove_capability = ProveCapability,
     .begin_live_heap_observation = BeginLiveHeapObservation,
     .end_live_heap_observation = EndLiveHeapObservation,
+    .prove_receiver_type = ProveReceiverType,
+    .prove_receiver_subtype = ProveReceiverSubtype,
 };
 
 }  // namespace

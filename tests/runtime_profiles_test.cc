@@ -172,7 +172,7 @@ TEST_CASE(RuntimeProfileCandidatesDistinguishProductAndNonProductWithSameSnapsho
 
 TEST_CASE(RuntimeProfileAbiIdentityTracksPrivateLayoutNotArtifactIdentity) {
     const auto* profiles = dartplant::RuntimeProfiles();
-    EXPECT_EQ("dart-vm-arm64-product-compressed/abi-3d4873fd60ab8c3cb14dcc80",
+    EXPECT_EQ("dart-vm-arm64-product-compressed/abi-39a885d5326eaeca1ea3c6aa",
               std::string_view(profiles[0].abi_identity.full));
     EXPECT_TRUE(std::string_view(profiles[0].abi_id) != std::string_view(profiles[1].abi_id));
     EXPECT_TRUE(std::string_view(profiles[0].abi_id) != std::string_view(profiles[2].abi_id));
@@ -181,7 +181,7 @@ TEST_CASE(RuntimeProfileAbiIdentityTracksPrivateLayoutNotArtifactIdentity) {
               std::string_view(profiles[0].abi_identity.core));
     EXPECT_EQ("dart-vm-arm64-product-compressed/abi-call-273aebdc747bafdd341f2e18",
               std::string_view(profiles[0].abi_identity.call));
-    EXPECT_EQ("dart-vm-arm64-product-compressed/abi-object-47eafc42d1ca14df28d8ec52",
+    EXPECT_EQ("dart-vm-arm64-product-compressed/abi-object-3372b942f86d761316151151",
               std::string_view(profiles[0].abi_identity.object));
     EXPECT_EQ("dart-vm-arm64-product-compressed/abi-transition-13e6a36c40f82036520fe423",
               std::string_view(profiles[0].abi_identity.transition));
@@ -328,7 +328,7 @@ TEST_CASE(RuntimeProfileDependentDomainsRejectMixedCallAndObjectRows) {
 }
 
 TEST_CASE(VmCapabilityRegistryDefinesColdAndEagerMasks) {
-    EXPECT_EQ(19U, dartplant::vm_abi::CapabilityRegistrySize());
+    EXPECT_EQ(21U, dartplant::vm_abi::CapabilityRegistrySize());
     uint64_t all = 0;
     for (size_t index = 0; index < dartplant::vm_abi::CapabilityRegistrySize(); ++index) {
         const auto& capability = dartplant::vm_abi::CapabilityRegistry()[index];
@@ -341,7 +341,7 @@ TEST_CASE(VmCapabilityRegistryDefinesColdAndEagerMasks) {
         EXPECT_EQ(0U, all & capability.capability);
         all |= capability.capability;
     }
-    EXPECT_EQ(UINT64_C(0x7ffff), all);
+    EXPECT_EQ(UINT64_C(0x1fffff), all);
     EXPECT_EQ(UINT64_C(0xfff7), dartplant::vm_abi::ColdRequiredCapabilityMask());
     EXPECT_EQ(UINT64_C(0x237), dartplant::vm_abi::VerifiedAfterCreateCapabilityMask());
     EXPECT_EQ(UINT64_C(0x37), dartplant::vm_abi::ProfileAbiSelectableCapabilityMask(
@@ -472,6 +472,45 @@ TEST_CASE(DeferredLoadingUnitCapabilityOwnsLoadingUnitPrivateLayout) {
         candidates, dartplant::vm_abi::kCapabilityDeferredLoadingUnitLayout, {true, true});
     EXPECT_TRUE(instructions_table.ambiguous());
     EXPECT_EQ(2U, instructions_table.distinct_domain_sets);
+}
+
+TEST_CASE(LiveFunctionIndexCapabilityOwnsRootInstructionsTableProofIndependently) {
+    for (size_t index = 0; index < dartplant::RuntimeProfileCount(); ++index) {
+        const auto& base = dartplant::RuntimeProfiles()[index];
+        const auto live = dartplant::vm_abi::kCapabilityLiveFunctionIndexLayout;
+        const auto roots = dartplant::vm_abi::kCapabilityRuntimeRoots;
+        const auto code = dartplant::vm_abi::kCapabilityFunctionCodeLayout;
+        const auto expect_split = [&](auto mutate) {
+            auto profiles = std::array<dartplant::RuntimeProfileRecord, 2>{base, base};
+            mutate(profiles[1].instructions_table);
+            EXPECT_TRUE(dartplant::vm_abi::BuildCapabilityAbiKey(profiles[0], live) !=
+                        dartplant::vm_abi::BuildCapabilityAbiKey(profiles[1], live));
+            EXPECT_TRUE(dartplant::vm_abi::BuildCapabilityAbiKey(profiles[0], roots) ==
+                        dartplant::vm_abi::BuildCapabilityAbiKey(profiles[1], roots));
+            EXPECT_TRUE(dartplant::vm_abi::BuildCapabilityAbiKey(profiles[0], code) ==
+                        dartplant::vm_abi::BuildCapabilityAbiKey(profiles[1], code));
+
+            dartplant::vm_abi::AbiCandidateSet candidates{};
+            candidates.profiles = {&profiles[0], &profiles[1]};
+            candidates.representative = &profiles[0];
+            const auto selected_roots =
+                dartplant::vm_abi::SelectCapabilityAbiSet(candidates, roots, {true, true});
+            EXPECT_TRUE(selected_roots.passed());
+            EXPECT_EQ(1U, selected_roots.distinct_domain_sets);
+            const auto selected_live =
+                dartplant::vm_abi::SelectCapabilityAbiSet(candidates, live, {true, true});
+            EXPECT_TRUE(selected_live.ambiguous());
+            EXPECT_EQ(2U, selected_live.distinct_domain_sets);
+            EXPECT_TRUE(selected_live.selected_rows.empty());
+        };
+        expect_split([](auto& table) { ++table.object_store_offset; });
+        expect_split([](auto& table) { ++table.cid; });
+        expect_split([](auto& table) { ++table.code_objects_offset; });
+        expect_split([](auto& table) { ++table.length_offset; });
+        expect_split([](auto& table) { ++table.start_pc_offset; });
+        expect_split([](auto& table) { ++table.end_pc_offset; });
+        expect_split([](auto& table) { ++table.instance_size; });
+    }
 }
 
 TEST_CASE(VmCapabilitySelectionRetainsEveryRowForTheSelectedKey) {
@@ -625,6 +664,122 @@ TEST_CASE(RuntimeProfileArgumentsDescriptorFingerprintCoversObjectIdentityFields
     expect_shared_change([](auto& p) { ++p.live_vm.cid_two_byte_string; });
     expect_shared_change([](auto& p) { ++p.live_vm.string_length_offset; });
     expect_shared_change([](auto& p) { ++p.live_vm.string_data_offset; });
+}
+
+TEST_CASE(RuntimeProfileReceiverSubtypeFingerprintCoversIndependentTraversalProof) {
+    const auto& base = dartplant::RuntimeProfiles()[0];
+    const auto exact = dartplant::vm_abi::kCapabilityReceiverTypeLayout;
+    const auto subtype = dartplant::vm_abi::kCapabilityReceiverSubtypeLayout;
+    const auto baseline = dartplant::vm_abi::BuildCapabilityAbiKey(base, subtype);
+    const auto exact_baseline = dartplant::vm_abi::BuildCapabilityAbiKey(base, exact);
+    EXPECT_FALSE(baseline.empty());
+    const auto expect_change = [&](auto mutate) {
+        auto profile = base;
+        mutate(profile);
+        EXPECT_TRUE(dartplant::vm_abi::BuildCapabilityAbiKey(profile, subtype) != baseline);
+    };
+    const auto expect_subtype_change = [&](auto mutate) {
+        auto profile = base;
+        mutate(profile);
+        EXPECT_TRUE(dartplant::vm_abi::BuildCapabilityAbiKey(profile, subtype) != baseline);
+        EXPECT_TRUE(dartplant::vm_abi::BuildCapabilityAbiKey(profile, exact) == exact_baseline);
+    };
+
+    expect_change([](auto& p) { ++p.machine.pointer_size; });
+    expect_change([](auto& p) { p.machine.compressed_pointers = false; });
+    expect_change([](auto& p) { ++p.raw_object.heap_object_tag; });
+    expect_change([](auto& p) { ++p.raw_object.smi_tag; });
+    expect_change([](auto& p) { ++p.raw_object.smi_tag_mask; });
+    expect_change([](auto& p) { ++p.raw_object.smi_tag_shift; });
+    expect_change([](auto& p) { ++p.raw_object.class_id_tag_shift; });
+    expect_change([](auto& p) { ++p.raw_object.class_id_tag_bits; });
+    expect_change([](auto& p) { ++p.raw_object.compressed_word_size; });
+    expect_change([](auto& p) { ++p.live_vm.thread_heap_base_offset; });
+    expect_change([](auto& p) { ++p.live_vm.isolate_group_class_table_offset; });
+    expect_change([](auto& p) { ++p.live_vm.isolate_group_cached_class_table_table_offset; });
+    expect_change([](auto& p) { ++p.live_vm.class_table_num_cids_offset; });
+    expect_change([](auto& p) { ++p.live_vm.cid_class; });
+    expect_change([](auto& p) { ++p.live_vm.cid_array; });
+    expect_change([](auto& p) { ++p.live_vm.cid_immutable_array; });
+    expect_change([](auto& p) { ++p.live_vm.array_length_offset; });
+    expect_change([](auto& p) { ++p.type_arguments.cid; });
+    expect_change([](auto& p) { ++p.type_arguments.length_offset; });
+    expect_change([](auto& p) { ++p.type_arguments.types_offset; });
+    expect_change([](auto& p) { ++p.receiver_type.class_id_offset; });
+    expect_change([](auto& p) { ++p.receiver_type.class_type_parameters_offset; });
+    expect_change([](auto& p) { ++p.receiver_type.class_num_type_arguments_offset; });
+    expect_change([](auto& p) { ++p.receiver_type.class_state_bits_offset; });
+    expect_change([](auto& p) { ++p.receiver_type.class_instance_size_in_words_offset; });
+    expect_change(
+        [](auto& p) { ++p.receiver_type.class_type_arguments_field_offset_in_words_offset; });
+    expect_change([](auto& p) { ++p.receiver_type.type_arguments_offset; });
+    expect_change([](auto& p) { ++p.receiver_type.type_parameters_names_offset; });
+    expect_change([](auto& p) { ++p.receiver_type.cid_type_parameters; });
+    expect_change([](auto& p) { ++p.receiver_type.first_user_cid; });
+    expect_change([](auto& p) { ++p.receiver_type.tags_canonical_mask; });
+    expect_change([](auto& p) { ++p.receiver_type.type_state_shift; });
+    expect_change([](auto& p) { ++p.receiver_type.type_state_mask; });
+    expect_change([](auto& p) { ++p.receiver_type.finalized_instantiated; });
+    expect_change([](auto& p) { ++p.receiver_type.nullability_mask; });
+    expect_change([](auto& p) { ++p.receiver_type.non_nullable; });
+    expect_change([](auto& p) { ++p.receiver_type.class_finalized_mask; });
+    expect_change([](auto& p) { ++p.receiver_type.class_finalized_min; });
+    expect_change([](auto& p) { ++p.receiver_type.class_type_finalized_mask; });
+    expect_change([](auto& p) { ++p.receiver_type.class_type_finalized_value; });
+    expect_change([](auto& p) { ++p.receiver_type.cid_number; });
+    expect_change([](auto& p) { ++p.function_type.abstract_type_flags_offset; });
+    expect_change([](auto& p) { ++p.function_type.cid_type; });
+    expect_change([](auto& p) { ++p.function_type.cid_function_type; });
+    expect_change([](auto& p) { ++p.function_type.cid_record_type; });
+    expect_change([](auto& p) { ++p.function_type.cid_dynamic; });
+    expect_change([](auto& p) { ++p.function_type.type_class_id_shift; });
+
+    expect_subtype_change([](auto& p) { ++p.receiver_subtype.class_super_type_offset; });
+    expect_subtype_change([](auto& p) { ++p.receiver_subtype.class_interfaces_offset; });
+    expect_subtype_change([](auto& p) { ++p.receiver_subtype.type_parameter_owner_offset; });
+    expect_subtype_change([](auto& p) { ++p.receiver_subtype.cid_object; });
+    expect_subtype_change([](auto& p) { ++p.receiver_subtype.cid_future_or; });
+    expect_subtype_change([](auto& p) { ++p.receiver_subtype.cid_illegal; });
+    expect_subtype_change([](auto& p) { ++p.receiver_subtype.finalized_uninstantiated; });
+    expect_subtype_change(
+        [](auto& p) { ++p.receiver_subtype.class_transformed_mixin_application_mask; });
+    expect_subtype_change([](auto& p) { ++p.function_type.cid_type_parameter; });
+    expect_subtype_change([](auto& p) { ++p.function_type.cid_null; });
+    expect_subtype_change([](auto& p) { ++p.function_type.cid_void; });
+    expect_subtype_change([](auto& p) { ++p.function_type.cid_never; });
+    expect_subtype_change([](auto& p) { ++p.function_type.type_parameter_base_offset; });
+    expect_subtype_change([](auto& p) { ++p.function_type.type_parameter_index_offset; });
+    expect_subtype_change([](auto& p) { ++p.function_type.type_parameter_function_bit; });
+    expect_subtype_change([](auto& p) { ++p.live_vm.class_library_offset; });
+    expect_subtype_change([](auto& p) { ++p.live_vm.library_url_offset; });
+    expect_subtype_change([](auto& p) { ++p.live_vm.cid_library; });
+    expect_subtype_change([](auto& p) { ++p.live_vm.cid_one_byte_string; });
+    expect_subtype_change([](auto& p) { ++p.live_vm.cid_two_byte_string; });
+    expect_subtype_change([](auto& p) { ++p.live_vm.string_length_offset; });
+    expect_subtype_change([](auto& p) { ++p.live_vm.string_data_offset; });
+    expect_subtype_change([](auto& p) { ++p.live_vm.array_elements_offset; });
+
+    auto unrelated = base;
+    ++unrelated.function_type.function_signature_offset;
+    ++unrelated.function_type.parameter_types_offset;
+    EXPECT_TRUE(dartplant::vm_abi::BuildCapabilityAbiKey(unrelated, subtype) == baseline);
+}
+
+TEST_CASE(RuntimeProfileReceiverSubtypeSelectionIsIndependentOfExactEquality) {
+    auto profiles = std::array<dartplant::RuntimeProfileRecord, 2>{dartplant::RuntimeProfiles()[0],
+                                                                   dartplant::RuntimeProfiles()[0]};
+    ++profiles[1].receiver_subtype.class_interfaces_offset;
+    dartplant::vm_abi::AbiCandidateSet candidates{};
+    candidates.profiles = {&profiles[0], &profiles[1]};
+    candidates.representative = &profiles[0];
+    EXPECT_TRUE(dartplant::vm_abi::SelectCapabilityAbiSet(
+                    candidates, dartplant::vm_abi::kCapabilityReceiverTypeLayout, {true, true})
+                    .passed());
+    EXPECT_TRUE(dartplant::vm_abi::SelectCapabilityAbiSet(
+                    candidates, dartplant::vm_abi::kCapabilityReceiverSubtypeLayout, {true, true})
+                    .ambiguous());
+    EXPECT_EQ(0U, dartplant::vm_abi::ColdRequiredCapabilityMask() &
+                      dartplant::vm_abi::kCapabilityReceiverSubtypeLayout);
 }
 
 TEST_CASE(RuntimeProfileTypeArgumentsFingerprintCoversElementStorage) {

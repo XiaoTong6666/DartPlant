@@ -26,6 +26,11 @@ _ENTRY_POINT_RE = re.compile(
     r"^\s*\[code\+0x[0-9a-fA-F]+\]\s+(?P<address>[0-9a-fA-F]+)\s+"
     r"(?P<kind>kNormal|kUnchecked|kMonomorphic|kMonomorphicUnchecked)$"
 )
+_STATIC_CALL_RE = re.compile(
+    r"^\s+0x(?P<return_pc>[0-9a-fA-F]+): (?P<target>.+), "
+    r"\((?P<kind>pc-relative-call|pc-relative-tail-call|pc-relative-tts-call|call-via-code)\)"
+    r"(?P<unchecked> <unchecked-entry>)?$"
+)
 _PARAMETER_RE = re.compile(
     r"^\s*v(?P<value>\d+) <- Parameter\((?P<index>\d+) @(?P<location>[^)]+)\)(?P<tail>.*)$"
 )
@@ -94,6 +99,57 @@ class AbiEvidence:
 class CodeIdentityEvidence:
     proof: str
     physical_entry_alias_count: int
+    library_uri: str = ""
+    class_name: str = ""
+    function_name: str = ""
+    script_uri: str = ""
+
+
+def _unmangle_private_name(name: str) -> str:
+    # String::ScrubName removes '@' followed by decimal private-key digits.
+    # Keep every other character, and reject duplicate normalized identities
+    # below instead of selecting one private scope by its display name.
+    return re.sub(r"@[0-9]+", "", name)
+
+
+def _resolve_mixin_member_identity(
+    path: Path, library_uri: str, class_name: str, function_name: str
+) -> tuple[str, str]:
+    document = json.loads(path.read_text())
+    if document.get("format") != 1 or document.get("source") != "vm.unboxing-info.metadata":
+        raise ValueError("ABI oracle JSON has an unsupported format/source")
+    matches = []
+    for function in document.get("functions", []):
+        if not isinstance(function, dict) or function.get("function_name") != function_name:
+            continue
+        origins = function.get("mixin_origins", [])
+        if not isinstance(origins, list):
+            raise ValueError("ABI oracle mixin origin list is invalid")
+        proven = [
+            origin for origin in origins
+            if isinstance(origin, dict)
+            and origin.get("proof") == "anonymous-mixin-implemented-member-source-interval"
+            and origin.get("library_uri") == library_uri
+            and origin.get("class_name") == class_name
+            and origin.get("function_name") == function_name
+            and isinstance(origin.get("member_file_uri"), str)
+            and bool(origin["member_file_uri"])
+            and isinstance(origin.get("file_offset"), int)
+            and isinstance(origin.get("file_end_offset"), int)
+            and 0 <= origin["file_offset"] < origin["file_end_offset"]
+        ]
+        if len(proven) == 1 and len(origins) == 1:
+            matches.append(function)
+    if len(matches) != 1:
+        raise ValueError(
+            "ABI oracle did not prove exactly one lowered mixin member for "
+            f"{library_uri}/{class_name}/{function_name}: {len(matches)} candidates"
+        )
+    function = matches[0]
+    owner_library, owner_class = function.get("library_uri"), function.get("class_name")
+    if not isinstance(owner_library, str) or not owner_library or not isinstance(owner_class, str) or not owner_class:
+        raise ValueError("ABI oracle mixin member has no exact executable owner")
+    return owner_library, owner_class
 
 
 def _expected_register_representations(abi: AbiEvidence) -> dict[tuple[str, int], str]:
@@ -330,56 +386,71 @@ def _parse_elf64(data: bytes) -> ElfIdentity:
     return ElfIdentity(build_id, next(iter(hashes)), tuple(segments))
 
 
+def _compiler_printed_name(
+    library_uri: str,
+    class_name: str,
+    function_name: str,
+    function_kind: str = "RegularFunction",
+) -> str:
+    # Function::ToFullyQualifiedCString joins the exact Library/Class/Function
+    # names, preserving the library URL and replacing ':' in Function names.
+    # An implicit tear-off has a same-named child of the source Function.
+    owner = "::" if class_name == "Global" else class_name
+    member = function_name.replace(":", "_")
+    ordinary = f"{library_uri}_{owner}_{member}"
+    if function_kind == "RegularFunction":
+        return ordinary
+    if function_kind == "ImplicitClosureFunction":
+        return f"{ordinary}_{member}"
+    raise ValueError(
+        f"{function_kind} requires an exact compiler lexical Function identity; "
+        "a source member alone does not identify its nested closures"
+    )
+
+
 def _extract_machine_code(
-    log: str, function_name: str, expected_kind: str | None = None
+    log: str, printed_name: str, expected_kind: str = "RegularFunction"
 ) -> MachineCodeEvidence:
-    # Current Dart printer prefixes private/top-level names with an underscore.
-    # Ordinary functions can be selected by their exact suffix. A closure
-    # artifact additionally supplies the compiler Function kind; in that mode
-    # require exactly one disassembly of that kind whose printed identity
-    # contains the source member name instead of guessing a register/opcode
-    # signature.
-    suffixes = (f"_::{function_name}", f"_::_{function_name}")
     lines = log.splitlines()
-    matches: list[MachineCodeEvidence] = []
-    position = 0
-    while position < len(lines):
-        header = _CODE_HEADER_RE.match(lines[position])
-        if header is None:
-            position += 1
-            continue
-        candidate = header.group("name")
-        kind = header.group("kind")
-        ordinary_match = any(candidate.endswith(suffix) for suffix in suffixes)
-        kind_match = expected_kind is not None and kind == expected_kind and function_name in candidate
-        position += 1
-        words: list[int] = []
-        start_address = 0
-        while position < len(lines) and lines[position].strip() != "}":
-            instruction = _INSTRUCTION_RE.match(lines[position])
-            if instruction is not None:
-                if start_address == 0:
-                    start_address = int(instruction.group("address"), 16)
-                words.append(int(instruction.group("word"), 16))
-            position += 1
-        if (expected_kind is None and ordinary_match) or kind_match:
-            if not words or start_address == 0:
-                raise ValueError(f"empty machine code for {candidate}")
-            matches.append(
-                MachineCodeEvidence(
-                    b"".join(struct.pack("<I", word) for word in words),
-                    start_address,
-                    candidate,
-                    kind,
-                )
-            )
-        position += 1
+    matches = [
+        position
+        for position, line in enumerate(lines)
+        if (header := _CODE_HEADER_RE.match(line)) is not None
+        and header["name"] == printed_name
+        and header["kind"] == expected_kind
+    ]
     if len(matches) != 1:
         raise ValueError(
             "gen_snapshot did not identify exactly one compiler Function for "
-            f"{function_name!r} kind={expected_kind or 'ordinary'}: {len(matches)}"
+            f"{printed_name!r} kind={expected_kind}: {len(matches)}"
         )
-    return matches[0]
+    words: list[int] = []
+    start_address = 0
+    closed = False
+    for line in lines[matches[0] + 1:]:
+        if line.strip() == "}":
+            closed = True
+            break
+        if _CODE_HEADER_RE.match(line) or _CFG_HEADER_RE.match(line):
+            break
+        instruction = _INSTRUCTION_RE.match(line)
+        if instruction is not None:
+            address = int(instruction["address"], 16)
+            if not words:
+                start_address = address
+            if not address or address % 4 or address != start_address + len(words) * 4:
+                raise ValueError(f"non-contiguous disassembly for {printed_name!r}")
+            words.append(int(instruction["word"], 16))
+    if not closed:
+        raise ValueError(f"unterminated machine code for {printed_name!r}")
+    if not words:
+        raise ValueError(f"empty machine code for {printed_name!r}")
+    return MachineCodeEvidence(
+        b"".join(struct.pack("<I", word) for word in words),
+        start_address,
+        printed_name,
+        expected_kind,
+    )
 
 
 def _compiler_call_evidence(
@@ -425,10 +496,12 @@ def _compiler_call_evidence(
         r"Static call target functions \{\n(.*?)^\}"
     )
     calls = []
-    for pc, target in re.findall(
-        r"^ +0x([0-9a-fA-F]+): (.+?), \(pc-relative-call\)$", targets or "", re.MULTILINE
-    ):
-        offset = int(pc, 16) - machine.start_address - 4
+    for line in (targets or "").splitlines():
+        match = _STATIC_CALL_RE.fullmatch(line)
+        if match is None or match["kind"] != "pc-relative-call":
+            continue
+        target = match["target"]
+        offset = int(match["return_pc"], 16) - machine.start_address - 4
         if target.startswith("[Stub]"):
             continue
         edges = [
@@ -460,30 +533,179 @@ def _compiler_call_evidence(
 
 
 def _extract_entry_points(log: str, printed_name: str) -> dict[str, int]:
+    lines = log.splitlines()
+    header = f"Entry points for function '{printed_name}' {{"
+    if sum(line == header for line in lines) != 1:
+        raise ValueError(f"missing or duplicate compiler entry-point family for {printed_name!r}")
     collecting = False
+    closed = False
     entries: dict[str, int] = {}
-    for line in log.splitlines():
+    for line in lines:
         if not collecting:
-            match = _ENTRY_POINTS_HEADER_RE.match(line)
-            if match is None or match.group("name") != printed_name:
-                continue
-            collecting = True
+            collecting = line == header
             continue
         if line.strip() == "}":
+            closed = True
             break
-        match = _ENTRY_POINT_RE.match(line)
-        if match is None:
+        if not line.strip():
             continue
-        kind = match.group("kind")
+        match = _ENTRY_POINT_RE.fullmatch(line)
+        if match is None:
+            raise ValueError(
+                f"invalid compiler entry-point record for {printed_name!r}: {line!r}"
+            )
+        kind = match["kind"]
         if kind in entries:
             raise ValueError(f"duplicate compiler entry-point record for {kind}")
-        entries[kind] = int(match.group("address"), 16)
-    required = {"kNormal", "kUnchecked", "kMonomorphic", "kMonomorphicUnchecked"}
-    if set(entries) != required:
+        entries[kind] = int(match["address"], 16)
+    if not closed:
+        raise ValueError(f"compiler entry-point family for {printed_name!r} is unterminated")
+    if set(entries) != set(_ENTRY_KIND_LABELS.values()):
         raise ValueError(
             f"compiler entry-point family for {printed_name!r} is incomplete: {sorted(entries)}"
         )
     return entries
+
+
+def _compiler_entry_family(
+    log: str, machine: MachineCodeEvidence, payload_va: int
+) -> dict[str, object]:
+    """Relocate printed machine entries without inferring them from IR call annotations."""
+    printed = _extract_entry_points(log, machine.printed_name)
+    entries = {}
+    physical: dict[int, list[str]] = {}
+    for kind, label in _ENTRY_KIND_LABELS.items():
+        offset = printed[label] - machine.start_address
+        if offset % 4 or not 0 <= offset < len(machine.code):
+            raise ValueError(f"compiler {kind} entry outside aligned Code for {machine.printed_name}")
+        va = payload_va + offset
+        entries[kind] = va
+        physical.setdefault(va, []).append(kind)
+    return {
+        "entry_points": entries,
+        "entry_summary": {
+            "identity_count": len(entries),
+            "physical_entry_count": len(physical),
+            "default_unchecked": "alias" if entries["default"] == entries["unchecked"] else "distinct",
+            "physical_entries": [
+                {"va": va, "entry_kinds": kinds} for va, kinds in sorted(physical.items())
+            ],
+        },
+    }
+
+
+def _compiler_direct_call_receipts(
+    log: str, machine: MachineCodeEvidence, payload: bytes, payload_va: int
+) -> list[dict[str, object]]:
+    """Bind compiler-named static call sites to exact final-ELF BL words.
+
+    This does not infer CFG reachability or semantic target ownership. A
+    consumer must independently locate the named callee and compare its
+    selected entry with target_va before accepting the relationship.
+    """
+    tables = re.findall(
+        rf"^Entry points for function '{re.escape(machine.printed_name)}' \{{\n[^}}]*^\}}\n"
+        r"Static call target functions \{\n(.*?)^\}", log, re.M | re.S,
+    )
+    if not tables:
+        return []
+    if len(tables) != 1:
+        raise ValueError("missing or duplicate compiler static-call table")
+    receipts = []
+    seen = set()
+    for line in tables[0].splitlines():
+        match = _STATIC_CALL_RE.fullmatch(line)
+        if match is None:
+            raise ValueError("invalid compiler static-call record")
+        if match["kind"] != "pc-relative-call":
+            continue
+        offset = int(match["return_pc"], 16) - machine.start_address - 4
+        if offset in seen or offset % 4 or not 0 <= offset <= len(payload) - 4:
+            raise ValueError("compiler call site outside unique aligned Code span")
+        seen.add(offset)
+        word = struct.unpack_from("<I", payload, offset)[0]
+        if word & 0xFC000000 != 0x94000000:
+            raise ValueError("compiler static call is not an ARM64 BL in the final ELF")
+        displacement = word & 0x03FFFFFF
+        if displacement & 0x02000000:
+            displacement -= 1 << 26
+        receipts.append({
+            "offset": offset,
+            "return_offset": offset + 4,
+            "printed_target": match["target"],
+            "target_entry_kind": "unchecked" if match["unchecked"] else "default",
+            "target_va": payload_va + offset + displacement * 4,
+        })
+    return receipts
+
+
+def _compiler_self_call_code(
+    log: str, machine: MachineCodeEvidence
+) -> tuple[bytes, dict[int, int]]:
+    """Relocate only exact compiler-proven self calls before locating the ELF."""
+    entries = _extract_entry_points(log, machine.printed_name)
+    lines = log.splitlines()
+    header = f"Entry points for function '{machine.printed_name}' {{"
+    position = lines.index(header) + 1
+    while lines[position].strip() != "}":
+        position += 1
+    position += 1
+    if position == len(lines) or lines[position] != "Static call target functions {":
+        return machine.code, {}
+
+    code = bytearray(machine.code)
+    self_calls: dict[int, int] = {}
+    seen = set()
+    for line in lines[position + 1:]:
+        if line == "}":
+            return bytes(code), self_calls
+        record = _STATIC_CALL_RE.fullmatch(line)
+        if record is None:
+            raise ValueError(f"invalid compiler static-call record for {machine.printed_name!r}")
+        offset = int(record["return_pc"], 16) - machine.start_address - 4
+        if offset in seen:
+            raise ValueError(f"duplicate compiler static-call offset for {machine.printed_name!r}")
+        seen.add(offset)
+        if record["target"] != machine.printed_name:
+            continue
+        if record["kind"] != "pc-relative-call":
+            raise ValueError("compiler self call is not a supported pc-relative BL")
+        if offset % 4 or not 0 <= offset <= len(code) - 4:
+            raise ValueError("compiler self-call offset is outside aligned Code")
+        word = struct.unpack_from("<I", machine.code, offset)[0]
+        if word & 0xFC000000 != 0x94000000:
+            raise ValueError("compiler self-call relocation is not an ARM64 BL")
+        # CodeRelocator::ScanCallTargets reads the pre-link BL distance as an
+        # offset into the callee, then adds its normal/unchecked entry offset.
+        # Reconstruct the exact in-payload destination for this proven self
+        # call; ordinary internal branches remain identity-bearing bytes.
+        distance = word & 0x03FFFFFF
+        if distance & 0x02000000:
+            distance -= 1 << 26
+        entry_kind = "kUnchecked" if record["unchecked"] else "kNormal"
+        target = entries[entry_kind] - machine.start_address + distance * 4
+        if target % 4 or not 0 <= target < len(code):
+            raise ValueError("compiler self-call target is outside aligned Code")
+        displacement = (target - offset) // 4
+        if not -(1 << 25) <= displacement < (1 << 25):
+            raise ValueError("compiler self-call target is outside ARM64 BL range")
+        struct.pack_into("<I", code, offset, 0x94000000 | (displacement & 0x03FFFFFF))
+        self_calls[offset] = target
+    raise ValueError(f"unterminated compiler static-call table for {machine.printed_name!r}")
+
+
+def _validate_self_call_targets(
+    code: bytes, payload_va: int, self_calls: dict[int, int]
+) -> None:
+    for offset, target in self_calls.items():
+        word = struct.unpack_from("<I", code, offset)[0]
+        displacement = word & 0x03FFFFFF
+        if displacement & 0x02000000:
+            displacement -= 1 << 26
+        if word & 0xFC000000 != 0x94000000 or (
+            payload_va + offset + displacement * 4 != payload_va + target
+        ):
+            raise ValueError("final ELF self-call target disagrees with compiler relocation")
 
 
 def _representation_from_text(text: str) -> str:
@@ -514,22 +736,56 @@ def _suspendable_locator_code(log: str, machine: MachineCodeEvidence) -> bytes:
     return bytes(code)
 
 
+def _extract_cfg_lines(log: str, printed_name: str, expected_kind: str) -> list[str]:
+    lines = log.splitlines()
+    matches = [
+        position
+        for position, line in enumerate(lines)
+        if (header := _CFG_HEADER_RE.match(line)) is not None
+        and header["name"] == printed_name
+        and header["kind"] == expected_kind
+    ]
+    if len(matches) != 1:
+        raise ValueError(
+            "optimized CFG did not identify exactly one compiler Function for "
+            f"{printed_name!r} kind={expected_kind}: {len(matches)}"
+        )
+    body = []
+    for line in lines[matches[0] + 1:]:
+        if line == "*** END CFG":
+            return body
+        if _CFG_HEADER_RE.match(line) or _CODE_HEADER_RE.match(line):
+            break
+        body.append(line)
+    raise ValueError(f"unterminated optimized CFG for {printed_name!r} kind={expected_kind}")
+
+
 def _validate_suspendable_cfg(log: str, printed_name: str, abi: AbiEvidence) -> None:
-    # The suspendable prologue copies boxed arguments from the caller's stack.
-    # Parameter() nodes in catch/resume blocks are not entry formals.
-    graphs = re.findall(
-        rf"^==== {re.escape(printed_name)} \(RegularFunction\)\n(.*?)^\*\*\* END CFG",
-        log, re.M | re.S,
-    )
-    if len(graphs) != 1:
-        raise ValueError("expected one exact suspendable Function CFG")
-    init = re.search(r"Call1ArgStub(?::\d+)?\(Init(?:AsyncStar|SyncStar|Async)\(", graphs[0])
-    if not init or not abi.must_use_stack_calling_convention or abi.max_parameters_in_registers or (
+    # Parameter() nodes in catch/resume blocks are not entry formals. Prove
+    # only the initial prologue, using this member's own compiler metadata.
+    graph = "\n".join(_extract_cfg_lines(log, printed_name, "RegularFunction"))
+    init = re.search(r"Call1ArgStub(?::\d+)?\(Init(?:AsyncStar|SyncStar|Async)\(", graph)
+    if not init or (
         abi.has_optional_parameters or abi.result != "tagged" or not abi.parameters
         or any(rep != "tagged" for rep in abi.parameters)
     ):
-        raise ValueError("missing suspendable boxed stack ABI proof")
-    prologue = graphs[0][:init.start()]
+        raise ValueError("missing suspendable boxed entry ABI proof")
+    prologue = graph[:init.start()]
+    if not abi.must_use_stack_calling_convention:
+        parameters = [match for line in prologue.splitlines()
+                      if (match := _PARAMETER_RE.match(line)) is not None]
+        expected_registers = (1, 2, 3, 5, 6, 7)[:len(abi.parameters)]
+        if (abi.max_parameters_in_registers != len(abi.parameters)
+                or len(expected_registers) != len(abi.parameters)
+                or [int(match["index"]) for match in parameters]
+                != list(range(abi.implicit_parameter_count, len(abi.parameters) + abi.implicit_parameter_count))
+                or [match["location"] for match in parameters]
+                != [f"r{register}" for register in expected_registers]
+                or any(_representation_from_text(match["tail"]) != "tagged" for match in parameters)):
+            raise ValueError("suspendable entry registers disagree with compiler ABI")
+        return
+    if abi.max_parameters_in_registers:
+        raise ValueError("suspendable stack ABI unexpectedly uses register parameters")
     zeros = set(re.findall(r"(v\d+) <- Constant\(#0\)", prologue))
     loads = re.findall(r"LoadIndexedUnsafe\(fp\[(v\d+) \+ (\d+)\]\)([^\n]*)", prologue)
     if (any(base not in zeros or _representation_from_text(tail) != "tagged"
@@ -541,33 +797,22 @@ def _validate_suspendable_cfg(log: str, printed_name: str, abi: AbiEvidence) -> 
 
 def _extract_abi(
     log: str,
-    function_name: str,
+    printed_name: str,
+    expected_kind: str = "RegularFunction",
     *,
-    exact_printed_name: str | None = None,
     allow_sparse_parameter_indexes: bool = False,
 ) -> AbiEvidence:
-    suffixes = (f"_::{function_name}", f"_::_{function_name}")
-    in_function = False
     parameters: dict[int, tuple[str, str]] = {}
     values: dict[int, str] = {}
     result = "unknown"
     uses_arguments_descriptor = False
     loads_entry_stack = False
-    for line in log.splitlines():
-        if not in_function:
-            match = _CFG_HEADER_RE.match(line)
-            if match is None:
-                continue
-            if exact_printed_name is not None:
-                if match.group("name") != exact_printed_name:
-                    continue
-            elif not any(match.group("name").endswith(suffix) for suffix in suffixes):
-                continue
-            in_function = True
-            continue
-        if line == "*** END CFG":
-            break
-
+    in_entry_parameters = True
+    for line in _extract_cfg_lines(log, printed_name, expected_kind):
+        if re.search(r"\bB\d+\[", line):
+            in_entry_parameters = "[function entry]" in line
+        elif line.strip() == "}":
+            in_entry_parameters = False
         if "ArgumentsDescriptor." in line:
             uses_arguments_descriptor = True
         if "LoadIndexedUnsafe(fp[" in line:
@@ -575,6 +820,8 @@ def _extract_abi(
 
         parameter = _PARAMETER_RE.match(line)
         if parameter is not None:
+            if not in_entry_parameters:
+                continue
             index = int(parameter.group("index"))
             location = parameter.group("location")
             representation = _representation_from_text(parameter.group("tail"))
@@ -596,8 +843,8 @@ def _extract_abi(
         if returned is not None:
             result = values.get(int(returned.group("value")), "unknown")
 
-    if not in_function or not parameters:
-        raise ValueError(f"optimized CFG did not expose parameters for {function_name!r}")
+    if not parameters:
+        raise ValueError(f"optimized CFG did not expose parameters for {printed_name!r}")
     ordered_indexes = sorted(parameters)
     if not allow_sparse_parameter_indexes and ordered_indexes != list(range(len(ordered_indexes))):
         raise ValueError(f"non-contiguous formal parameter indexes: {ordered_indexes}")
@@ -803,8 +1050,21 @@ def _find_unique_executable_code(
     data: bytes,
     identity: ElfIdentity,
     code: bytes,
-    required_direct_call_target_va: int | None = None,
+    required_direct_call_target_va: int | frozenset[int] | None = None,
 ) -> tuple[int, bytes, str]:
+    # A compiler-named callee can have several independently proven physical
+    # entries. Keep every candidate until the final ELF BL selects one; matching
+    # more than one caller still fails the ordinary uniqueness check below.
+    required_targets = (
+        required_direct_call_target_va
+        if isinstance(required_direct_call_target_va, frozenset)
+        else frozenset((required_direct_call_target_va,))
+        if required_direct_call_target_va is not None else frozenset()
+    )
+
+    def has_relation(candidate: bytes, entry_va: int) -> bool:
+        return any(_aarch64_has_direct_call_to(candidate, entry_va, target) for target in required_targets)
+
     matches: list[int] = []
     for segment in identity.load_segments:
         if segment.flags & 0x1 == 0:  # PF_X
@@ -825,9 +1085,7 @@ def _find_unique_executable_code(
                 if segment.virtual_address <= entry_va < segment.virtual_address + segment.file_size:
                     file_offset = segment.file_offset + (entry_va - segment.virtual_address)
                     candidate = data[file_offset : file_offset + len(code)]
-                    if _aarch64_has_direct_call_to(
-                        candidate, entry_va, required_direct_call_target_va
-                    ):
+                    if has_relation(candidate, entry_va):
                         filtered.append(entry_va)
                     break
         matches = filtered
@@ -861,13 +1119,11 @@ def _find_unique_executable_code(
         normalized_matches = [
             (entry_va, candidate)
             for entry_va, candidate in normalized_matches
-            if _aarch64_has_direct_call_to(
-                candidate, entry_va, required_direct_call_target_va
-            )
+            if has_relation(candidate, entry_va)
         ]
     if len(normalized_matches) != 1:
         relation = (
-            f" with required BL target 0x{required_direct_call_target_va:x}"
+            f" with required BL target in {[hex(target) for target in sorted(required_targets)]}"
             if required_direct_call_target_va is not None
             else ""
         )
@@ -925,6 +1181,7 @@ def _extract_code_identity_profile(
     function_owner: dict[int, int] = {}
     function_code: dict[int, int] = {}
     class_library: dict[int, int] = {}
+    class_script: dict[int, int] = {}
     code_functions: dict[int, list[int]] = {}
     edge_position = 0
     for source, count in enumerate(edge_counts):
@@ -944,17 +1201,21 @@ def _extract_code_identity_profile(
                 elif edge_name == "code_":
                     function_code[source] = target
                     code_functions.setdefault(target, []).append(source)
-            elif types[source] == "Class" and edge_name == "library_":
-                class_library[source] = target
+            elif types[source] == "Class":
+                if edge_name == "library_":
+                    class_library[source] = target
+                elif edge_name == "script_":
+                    class_script[source] = target
             edge_position += 1
 
     profile_class_name = "::" if class_name == "Global" else class_name
     candidates: list[tuple[int, int]] = []
     for function, code in function_code.items():
-        if names[function] != function_name:
+        if _unmangle_private_name(names[function]) != _unmangle_private_name(function_name):
             continue
         owner = function_owner.get(function)
-        if owner is None or types[owner] != "Class" or names[owner] != profile_class_name:
+        if (owner is None or types[owner] != "Class"
+                or _unmangle_private_name(names[owner]) != _unmangle_private_name(profile_class_name)):
             continue
         library = class_library.get(owner)
         if library is None or types[library] != "Library" or names[library] != library_uri:
@@ -966,7 +1227,9 @@ def _extract_code_identity_profile(
             "snapshot profile did not identify exactly one compiler Function for "
             f"{library_uri}/{class_name}/{function_name}: {len(candidates)} candidates"
         )
-    _, code = candidates[0]
+    function, code = candidates[0]
+    owner = function_owner[function]
+    script = class_script.get(owner)
     aliases = code_functions.get(code, [])
     if not aliases:
         raise ValueError("snapshot profile target Code has no Function.code_ references")
@@ -974,6 +1237,10 @@ def _extract_code_identity_profile(
     return CodeIdentityEvidence(
         proof="unique" if alias_count == 1 else "shared",
         physical_entry_alias_count=alias_count,
+        library_uri=names[class_library[owner]],
+        class_name="Global" if names[owner] == "::" else names[owner],
+        function_name=names[function],
+        script_uri=names[script] if script is not None and types[script] == "Script" else "",
     )
 
 
@@ -1082,6 +1349,9 @@ def _write_header(
 #include \"dartplant/advanced/artifact.h\"
 
  {compatibility_macro}{evidence_macro}
+
+inline constexpr unsigned k{symbol_prefix}ImplicitParameterCount = {int(record.get('implicit_parameter_count', 0))}u;
+inline constexpr bool k{symbol_prefix}MixinOriginProven = {str(bool(record.get('mixin_origin_proven', False))).lower()};
 
 inline constexpr DartPlantSnapshotFunctionInfo {functions_symbol}[] = {{{{
     .struct_size = sizeof(DartPlantSnapshotFunctionInfo),
@@ -1258,6 +1528,10 @@ def main() -> int:
     parser.add_argument("--library-uri", required=True)
     parser.add_argument("--class-name", required=True)
     parser.add_argument("--function-name", required=True)
+    parser.add_argument(
+        "--resolve-mixin-owner", action="store_true",
+        help="resolve the exact lowered owner using transformed-Kernel mixin origin proof",
+    )
     parser.add_argument("--suspendable", action="store_true", help="verify live suspendable entry ABI only")
     parser.add_argument(
         "--artifact-function-name",
@@ -1296,16 +1570,29 @@ def main() -> int:
 
     libapp = args.libapp.read_bytes()
     identity = _parse_elf64(libapp)
+    owner_library, owner_class = args.library_uri, args.class_name
+    if args.resolve_mixin_owner:
+        owner_library, owner_class = _resolve_mixin_member_identity(
+            args.abi_oracle_json, args.library_uri, args.class_name, args.function_name
+        )
     artifact_function_name = args.artifact_function_name or args.function_name
     log, code_identity = _run_gen_snapshot(
         args.gen_snapshot,
         args.dill,
-        args.library_uri,
-        args.class_name,
+        owner_library,
+        owner_class,
         args.function_name,
         artifact_function_name,
     )
-    machine = _extract_machine_code(log, args.function_name, args.compiler_function_kind)
+    if args.resolve_mixin_owner and code_identity.script_uri != args.library_uri:
+        raise ValueError("snapshot profile mixin owner script disagrees with source declaration")
+    compiler_function_kind = args.compiler_function_kind or "RegularFunction"
+    compiler_member_name = code_identity.function_name.removeprefix("[tear-off] ")
+    printed_name = _compiler_printed_name(
+        code_identity.library_uri, code_identity.class_name, compiler_member_name,
+        compiler_function_kind
+    )
+    machine = _extract_machine_code(log, printed_name, compiler_function_kind)
     entry_points = _extract_entry_points(log, machine.printed_name)
     closure_call_entry_only = machine.function_kind in {
         "ClosureFunction",
@@ -1327,15 +1614,15 @@ def main() -> int:
     if not args.identity_only:
         parent_abi = _load_abi_oracle(
             args.abi_oracle_json,
-            args.library_uri,
-            args.class_name,
+            owner_library,
+            owner_class,
             args.function_name,
         )
         if closure_call_entry_only:
             closure_cfg = _extract_abi(
                 log,
-                args.function_name,
-                exact_printed_name=machine.printed_name,
+                machine.printed_name,
+                machine.function_kind,
                 allow_sparse_parameter_indexes=parent_abi.has_optional_parameters,
             )
             abi = _derive_closure_abi_from_cfg(parent_abi, closure_cfg)
@@ -1350,26 +1637,41 @@ def main() -> int:
         if args.suspendable:
             _validate_suspendable_cfg(log, machine.printed_name, abi)
         elif not closure_call_entry_only:
-            cfg_abi = _extract_abi(log, args.function_name)
+            cfg_abi = _extract_abi(log, machine.printed_name, machine.function_kind)
             _validate_cfg_cross_check(abi, cfg_abi)
     required_direct_call_target_va: int | None = None
     if closure_call_entry_only and args.compiler_function_kind == "ImplicitClosureFunction":
-        ordinary_machine = _extract_machine_code(log, args.function_name, "RegularFunction")
-        ordinary_entry_points = _extract_entry_points(log, ordinary_machine.printed_name)
-        ordinary_payload_va, _, _ = _find_unique_executable_code(
-            libapp, identity, ordinary_machine.code
+        ordinary_printed_name = _compiler_printed_name(
+            code_identity.library_uri, code_identity.class_name, compiler_member_name
         )
+        ordinary_machine = _extract_machine_code(log, ordinary_printed_name)
+        ordinary_entry_points = _extract_entry_points(log, ordinary_machine.printed_name)
+        ordinary_locator_code, ordinary_self_calls = _compiler_self_call_code(log, ordinary_machine)
+        ordinary_payload_va, ordinary_payload, _ = _find_unique_executable_code(
+            libapp, identity, ordinary_locator_code
+        )
+        _validate_self_call_targets(ordinary_payload, ordinary_payload_va, ordinary_self_calls)
         ordinary_normal_offset = (
             ordinary_entry_points["kNormal"] - ordinary_machine.start_address
         )
         if ordinary_normal_offset < 0 or ordinary_normal_offset >= len(ordinary_machine.code):
             raise ValueError("related ordinary Function normal entry is outside its Code payload")
         required_direct_call_target_va = ordinary_payload_va + ordinary_normal_offset
+    locator_code, self_calls = _compiler_self_call_code(log, machine)
+    # Write-barrier wrapper relocations also occur in ordinary instance
+    # members. Normalize only the stub calls explicitly reported by the VM.
+    locator_code = _suspendable_locator_code(
+        log,
+        MachineCodeEvidence(
+            locator_code, machine.start_address, machine.printed_name, machine.function_kind
+        ),
+    )
     payload_va, actual_payload, location_mode = _find_unique_executable_code(
         libapp, identity,
-        _suspendable_locator_code(log, machine) if args.suspendable else machine.code,
+        locator_code,
         required_direct_call_target_va
     )
+    _validate_self_call_targets(actual_payload, payload_va, self_calls)
     entry_va = payload_va + selected_offset
     actual_code = actual_payload[selected_offset:]
     if not actual_code:
@@ -1380,10 +1682,14 @@ def main() -> int:
         if abi is not None:
             _validate_machine_code_cross_check(abi, structural)
     record: dict[str, object] = {
-        "library_uri": args.library_uri,
-        "class_name": args.class_name,
-        "function_name": artifact_function_name,
+        "library_uri": code_identity.library_uri,
+        "class_name": code_identity.class_name,
+        "function_name": code_identity.function_name,
         "source_function_name": args.function_name,
+        "declaring_library_uri": args.library_uri,
+        "declaring_class_name": args.class_name,
+        "mixin_origin_proven": args.resolve_mixin_owner,
+        "owner_script_uri": code_identity.script_uri,
         "suspendable": args.suspendable,
         "entry_kind": args.entry_kind,
         "entry_va": entry_va,
@@ -1397,6 +1703,8 @@ def main() -> int:
         "physical_entry_alias_count": code_identity.physical_entry_alias_count,
         "function_kind": _FUNCTION_KIND_VALUES.get(machine.function_kind, 0),
         "function_kind_name": machine.function_kind,
+        "compiler_printed_name": machine.printed_name,
+        "compiler_entry_points": _compiler_entry_family(log, machine, payload_va)["entry_points"],
         "closure_call_entry_only": closure_call_entry_only,
         "related_direct_call_target_va": required_direct_call_target_va,
     }
@@ -1411,6 +1719,7 @@ def main() -> int:
                 "has_overrides_with_less_direct_parameters": (
                     abi.has_overrides_with_less_direct_parameters
                 ),
+                "implicit_parameter_count": abi.implicit_parameter_count,
             }
         )
     if structural is not None:
@@ -1434,6 +1743,9 @@ def main() -> int:
     else:
         _write_header(args.output_header, record, args.symbol_prefix)
     if args.output_json is not None:
+        record["compiler_direct_call_receipts"] = _compiler_direct_call_receipts(
+            log, machine, actual_payload, payload_va
+        )
         if structural is not None:
             record["compiler_calls"] = _compiler_call_evidence(log, machine, payload_va, structural)
         args.output_json.parent.mkdir(parents=True, exist_ok=True)

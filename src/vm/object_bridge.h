@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -47,8 +48,16 @@ struct DartPlantVmAdapter {
     std::atomic_bool admission_open{true};
     VmAbiBindingState abi_binding;
     std::vector<DartPlantObjectHandle*> released_handles;
+    DartPlantObjectHandle* pending_owned_releases = nullptr;
     bool attached = false;
     bool isolate_entered = false;
+};
+
+// Independent wrapper handles may share one rooted backend handle. Its release
+// callback runs only when the last live wrapper is released, under adapter.mutex.
+// No movable raw object address is read when a strong handle is cloned.
+struct DartPlantObjectBackendLease {
+    void* backend_handle = nullptr;
 };
 
 struct DartPlantObjectHandle {
@@ -58,6 +67,8 @@ struct DartPlantObjectHandle {
     DartPlantObjectStrength strength = DARTPLANT_OBJECT_STRONG;
     DartPlantObjectKind kind = DARTPLANT_OBJECT_UNKNOWN;
     void* backend_handle = nullptr;
+    std::shared_ptr<DartPlantObjectBackendLease> backend_lease;
+    DartPlantObjectHandle* next_owned_release = nullptr;
     bool released = false;
 };
 
@@ -109,9 +120,23 @@ void VmAdapterInvalidateAbiBinding(DartPlantVmAdapter* adapter);
 DartPlantStatus VmAdapterRetainObject(DartPlantVmAdapter* adapter, uint64_t raw,
                                       DartPlantObjectStrength strength,
                                       DartPlantObjectHandle** out_handle);
+DartPlantStatus VmAdapterCloneStrongHandle(const DartPlantObjectHandle* handle, uint64_t thread,
+                                           DartPlantObjectHandle** out_handle);
+// Consume a private wrapper. Failed backend releases remain adapter-owned and
+// are retried in VM scopes, quiescence checks and isolate detach, without
+// allocating recovery storage.
+void VmAdapterReleaseOwnedHandle(DartPlantObjectHandle* handle) noexcept;
 DartPlantStatus VmAdapterSetRaw(const DartPlantObjectHandle* handle, uint64_t* out_raw);
 DartPlantStatus VmAdapterCheckHandle(const DartPlantVmAdapter* adapter,
                                      const DartPlantObjectHandle* handle);
+DartPlantStatus VmAdapterProveReceiverType(DartPlantVmAdapter* adapter, void* receiver_roots,
+                                           uint32_t receiver_root_index,
+                                           const DartPlantObjectHandle* expected_type,
+                                           DartPlantReceiverTypeInfo* out_info);
+DartPlantStatus VmAdapterProveReceiverSubtype(DartPlantVmAdapter* adapter, void* receiver_roots,
+                                              uint32_t receiver_root_index,
+                                              const DartPlantObjectHandle* expected_type,
+                                              DartPlantReceiverSubtypeInfo* out_info);
 
 }  // namespace dartplant
 

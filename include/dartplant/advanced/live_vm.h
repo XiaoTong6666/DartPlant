@@ -212,6 +212,9 @@ typedef struct DartPlantLiveVmFunctionInfo {
     uint8_t code_owner_matches_function;
     uint8_t reserved_flags[5];
 
+    // Lookup identity retaining the VM's private-name suffix. Implicit
+    // closures use the VM's "[tear-off] " disambiguator before Function.name
+    // so a tear-off cannot be mistaken for its parent Function.
     char function_name[DARTPLANT_LIVE_VM_FUNCTION_NAME_MAX];
     char class_name[DARTPLANT_LIVE_VM_CLASS_NAME_MAX];
     char library_uri[DARTPLANT_LIVE_VM_LIBRARY_URI_MAX];
@@ -257,8 +260,8 @@ typedef struct DartPlantLiveVmFunctionInfo {
 
     // V5 append-only stable owner slot. Ordinary Classes use their ClassTable
     // slot id; top-level Classes use a disjoint encoded ObjectStore.libraries
-    // slot because they are not required to appear in ClassTable. Deferred
-    // implicit/synthetic Functions that are absent from Class.functions use a
+    // slot because they are not required to appear in ClassTable. Retained
+    // root/deferred Functions that are absent from Class.functions use a
     // second disjoint encoded loading-unit owner id plus the source-verified
     // InstructionsTable.code_objects[] index. This is not the Class object's
     // header CID. The pair is an immutable semantic slot receipt and survives

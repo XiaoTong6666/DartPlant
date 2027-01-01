@@ -281,6 +281,13 @@ inline void AppendLiveFunctionIndexLayoutFields(std::string& key, const RuntimeP
     AppendCapabilityValue(key, profile.live_vm.cid_one_byte_string);  // cids.one_byte_string
     AppendCapabilityValue(key, profile.live_vm.cid_two_byte_string);  // cids.two_byte_string
     AppendCapabilityValue(key, profile.function_type.cid_null);  // function_type.cid_null
+    AppendCapabilityValue(key, profile.instructions_table.object_store_offset);  // object_store.instructions_tables
+    AppendCapabilityValue(key, profile.instructions_table.cid);  // instructions_table.cid
+    AppendCapabilityValue(key, profile.instructions_table.code_objects_offset);  // instructions_table.code_objects
+    AppendCapabilityValue(key, profile.instructions_table.length_offset);  // instructions_table.length
+    AppendCapabilityValue(key, profile.instructions_table.start_pc_offset);  // instructions_table.start_pc
+    AppendCapabilityValue(key, profile.instructions_table.end_pc_offset);  // instructions_table.end_pc
+    AppendCapabilityValue(key, profile.instructions_table.instance_size);  // instructions_table.instance_size
     AppendCapabilityValue(key, profile.live_vm.cid_function);  // cids.function
     AppendCapabilityValue(key, profile.live_vm.cid_code);  // cids.code
     AppendCapabilityValue(key, profile.live_vm.function_entry_point_offset);  // function.entry_point
@@ -408,6 +415,82 @@ inline void AppendFunctionTypeLayoutFields(std::string& key, const RuntimeProfil
     AppendCapabilityValue(key, profile.function_type.nullability_bits);  // function_type.nullability_bits
     AppendCapabilityValue(key, profile.function_type.type_class_id_shift);  // function_type.type_class_id_shift
     AppendCapabilityValue(key, profile.function_type.type_parameter_function_bit);  // function_type.type_parameter_function_bit
+}
+inline void AppendReceiverTypeLayoutFields(std::string& key, const RuntimeProfileRecord& profile) {
+    AppendCapabilityValue(key, profile.receiver_type.class_id_offset);  // receiver_type.class_id
+    AppendCapabilityValue(key, profile.receiver_type.class_type_parameters_offset);  // receiver_type.class_type_parameters
+    AppendCapabilityValue(key, profile.receiver_type.class_num_type_arguments_offset);  // receiver_type.class_num_type_arguments
+    AppendCapabilityValue(key, profile.receiver_type.class_state_bits_offset);  // receiver_type.class_state_bits
+    AppendCapabilityValue(key, profile.receiver_type.class_instance_size_in_words_offset);  // receiver_type.class_instance_size_in_words
+    AppendCapabilityValue(key, profile.receiver_type.class_type_arguments_field_offset_in_words_offset);  // receiver_type.class_type_arguments_field_offset_in_words
+    AppendCapabilityValue(key, profile.receiver_type.type_arguments_offset);  // receiver_type.type_arguments
+    AppendCapabilityValue(key, profile.receiver_type.type_parameters_names_offset);  // receiver_type.type_parameters_names
+    AppendCapabilityValue(key, profile.receiver_type.cid_type_parameters);  // receiver_type.cid_type_parameters
+    AppendCapabilityValue(key, profile.receiver_type.first_user_cid);  // receiver_type.first_user_cid
+    AppendCapabilityValue(key, profile.receiver_type.tags_canonical_mask);  // receiver_type.tags_canonical_mask
+    AppendCapabilityValue(key, profile.receiver_type.type_state_shift);  // receiver_type.type_state_shift
+    AppendCapabilityValue(key, profile.receiver_type.type_state_mask);  // receiver_type.type_state_mask
+    AppendCapabilityValue(key, profile.receiver_type.finalized_instantiated);  // receiver_type.finalized_instantiated
+    AppendCapabilityValue(key, profile.receiver_type.nullability_mask);  // receiver_type.nullability_mask
+    AppendCapabilityValue(key, profile.receiver_type.non_nullable);  // receiver_type.non_nullable
+    AppendCapabilityValue(key, profile.receiver_type.class_finalized_mask);  // receiver_type.class_finalized_mask
+    AppendCapabilityValue(key, profile.receiver_type.class_finalized_min);  // receiver_type.class_finalized_min
+    AppendCapabilityValue(key, profile.receiver_type.class_type_finalized_mask);  // receiver_type.class_type_finalized_mask
+    AppendCapabilityValue(key, profile.receiver_type.class_type_finalized_value);  // receiver_type.class_type_finalized_value
+    AppendCapabilityValue(key, profile.receiver_type.cid_number);  // receiver_type.cid_number
+    AppendCapabilityValue(key, static_cast<uint8_t>(profile.machine.architecture));  // machine.architecture
+    AppendCapabilityValue(key, profile.machine.pointer_size);  // machine.pointer_size
+    AppendCapabilityValue(key, profile.machine.compressed_pointers);  // machine.compressed_pointers
+    AppendCapabilityValue(key, profile.raw_object.heap_object_tag);  // raw_object.heap_object_tag
+    AppendCapabilityValue(key, profile.raw_object.smi_tag);  // raw_object.smi_tag
+    AppendCapabilityValue(key, profile.raw_object.smi_tag_mask);  // raw_object.smi_tag_mask
+    AppendCapabilityValue(key, profile.raw_object.smi_tag_shift);  // raw_object.smi_tag_shift
+    AppendCapabilityValue(key, profile.raw_object.class_id_tag_shift);  // raw_object.class_id_tag_shift
+    AppendCapabilityValue(key, profile.raw_object.class_id_tag_bits);  // raw_object.class_id_tag_bits
+    AppendCapabilityValue(key, profile.raw_object.compressed_word_size);  // raw_object.compressed_word_size
+    AppendCapabilityValue(key, profile.live_vm.thread_heap_base_offset);  // thread.heap_base
+    AppendCapabilityValue(key, profile.live_vm.isolate_group_class_table_offset);  // isolate_group.class_table
+    AppendCapabilityValue(key, profile.live_vm.isolate_group_cached_class_table_table_offset);  // isolate_group.cached_class_table_table
+    AppendCapabilityValue(key, profile.live_vm.class_table_num_cids_offset);  // class_table.num_cids
+    AppendCapabilityValue(key, profile.live_vm.cid_class);  // cids.class
+    AppendCapabilityValue(key, profile.live_vm.cid_array);  // cids.array
+    AppendCapabilityValue(key, profile.live_vm.cid_immutable_array);  // cids.immutable_array
+    AppendCapabilityValue(key, profile.live_vm.array_length_offset);  // array.length
+    AppendCapabilityValue(key, profile.function_type.abstract_type_flags_offset);  // function_type.abstract_type_flags
+    AppendCapabilityValue(key, profile.function_type.cid_type);  // function_type.cid_type
+    AppendCapabilityValue(key, profile.function_type.cid_function_type);  // function_type.cid_function_type
+    AppendCapabilityValue(key, profile.function_type.cid_record_type);  // function_type.cid_record_type
+    AppendCapabilityValue(key, profile.function_type.cid_dynamic);  // function_type.cid_dynamic
+    AppendCapabilityValue(key, profile.function_type.type_class_id_shift);  // function_type.type_class_id_shift
+    AppendCapabilityValue(key, profile.type_arguments.cid);  // type_arguments.cid
+    AppendCapabilityValue(key, profile.type_arguments.length_offset);  // type_arguments.length
+    AppendCapabilityValue(key, profile.type_arguments.types_offset);  // type_arguments.types
+}
+inline void AppendReceiverSubtypeLayoutFields(std::string& key, const RuntimeProfileRecord& profile) {
+    AppendReceiverTypeLayoutFields(key, profile);
+    AppendCapabilityValue(key, profile.receiver_subtype.class_super_type_offset);  // receiver_subtype.class_super_type
+    AppendCapabilityValue(key, profile.receiver_subtype.class_interfaces_offset);  // receiver_subtype.class_interfaces
+    AppendCapabilityValue(key, profile.receiver_subtype.type_parameter_owner_offset);  // receiver_subtype.type_parameter_owner
+    AppendCapabilityValue(key, profile.receiver_subtype.cid_object);  // receiver_subtype.cid_object
+    AppendCapabilityValue(key, profile.receiver_subtype.cid_future_or);  // receiver_subtype.cid_future_or
+    AppendCapabilityValue(key, profile.receiver_subtype.cid_illegal);  // receiver_subtype.cid_illegal
+    AppendCapabilityValue(key, profile.receiver_subtype.finalized_uninstantiated);  // receiver_subtype.finalized_uninstantiated
+    AppendCapabilityValue(key, profile.receiver_subtype.class_transformed_mixin_application_mask);  // receiver_subtype.class_transformed_mixin_application_mask
+    AppendCapabilityValue(key, profile.function_type.cid_type_parameter);  // function_type.cid_type_parameter
+    AppendCapabilityValue(key, profile.function_type.cid_null);  // function_type.cid_null
+    AppendCapabilityValue(key, profile.function_type.cid_void);  // function_type.cid_void
+    AppendCapabilityValue(key, profile.function_type.cid_never);  // function_type.cid_never
+    AppendCapabilityValue(key, profile.function_type.type_parameter_base_offset);  // function_type.type_parameter_base
+    AppendCapabilityValue(key, profile.function_type.type_parameter_index_offset);  // function_type.type_parameter_index
+    AppendCapabilityValue(key, profile.function_type.type_parameter_function_bit);  // function_type.type_parameter_function_bit
+    AppendCapabilityValue(key, profile.live_vm.class_library_offset);  // class.library
+    AppendCapabilityValue(key, profile.live_vm.library_url_offset);  // library.url
+    AppendCapabilityValue(key, profile.live_vm.cid_library);  // cids.library
+    AppendCapabilityValue(key, profile.live_vm.cid_one_byte_string);  // cids.one_byte_string
+    AppendCapabilityValue(key, profile.live_vm.cid_two_byte_string);  // cids.two_byte_string
+    AppendCapabilityValue(key, profile.live_vm.string_length_offset);  // string.length
+    AppendCapabilityValue(key, profile.live_vm.string_data_offset);  // string.data
+    AppendCapabilityValue(key, profile.live_vm.array_elements_offset);  // array.elements
 }
 
 }  // namespace dartplant::vm_abi::generated

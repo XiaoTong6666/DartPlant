@@ -885,16 +885,50 @@ void ReplaceModules(std::vector<ModuleImage> modules) {
     State().modules = std::move(modules);
 }
 
-std::string FingerprintCodeWithManagedPatches(const void* address, size_t size) {
-    if (address == nullptr || size == 0) return FingerprintCode(address, size);
+bool ReadCodeWithManagedPatches(const void* address, size_t size, std::vector<uint8_t>* out_bytes) {
+    if (out_bytes == nullptr) return false;
+    out_bytes->clear();
+    if (address == nullptr || size == 0) return false;
     const uintptr_t start = reinterpret_cast<uintptr_t>(address);
-    if (start > UINTPTR_MAX - size) return {};
+    if (start > UINTPTR_MAX - size) return false;
     // Hook installation/unhook and the managed-patch registry are serialized by
     // State().mutex. Copy the live bytes under the same lock so the snapshot and
     // patch overlay describe one coherent DartPlant hook lifecycle state.
     std::lock_guard state_lock(State().mutex);
     std::vector<uint8_t> normalized;
-    if (!NormalizeManagedCodeBytesLocked(start, size, &normalized)) return {};
+    if (!NormalizeManagedCodeBytesLocked(start, size, &normalized)) return false;
+    *out_bytes = std::move(normalized);
+    return true;
+}
+
+bool Arm64ProofRangeHasManagedCodeLocked(uintptr_t address, size_t size) {
+    if (address == 0 || size == 0 || address > UINTPTR_MAX - size) return true;
+    const uintptr_t end = address + size;
+    const auto overlaps = [address, end](uintptr_t start, size_t length) {
+        return length != 0 && start < end &&
+               (start > UINTPTR_MAX - length || start + length > address);
+    };
+    for (const auto& hook : Hooks()) {
+        std::lock_guard hook_lock(hook->mutex);
+        if (hook->state == HookRecordState::kUnhooked || !hook->code_target) continue;
+        const auto& target = *hook->code_target;
+        if (overlaps(target.entry, target.code_size)) return true;
+        for (const auto& patch : hook->managed_backend_patches)
+            if (overlaps(patch.address, patch.original_bytes.size())) return true;
+        // State().mutex serializes return consumers with hook installation.
+        // Avoid taking a second payload lock: the preparing caller may already
+        // hold the same shared payload's mutex through another entry.
+        if (hook->payload_return_consumer && target.payload &&
+            overlaps(target.payload->start, target.payload->instructions_length))
+            return true;
+    }
+    return false;
+}
+
+std::string FingerprintCodeWithManagedPatches(const void* address, size_t size) {
+    if (address == nullptr || size == 0) return FingerprintCode(address, size);
+    std::vector<uint8_t> normalized;
+    if (!ReadCodeWithManagedPatches(address, size, &normalized)) return {};
     return FingerprintCode(normalized.data(), normalized.size());
 }
 
@@ -1511,7 +1545,18 @@ DartPlantStatus InstallCallbackHook(
             hook->replacement_entry_size = 0;
             return published_status;
         }
-        published_status = InstallPublishedHostHook(hook->published_entry_hook.get(), &original);
+        // Runtime entry points hold runtime->mutex from their full
+        // IsCurrentRuntimeMethod check through installation. HookPlan repeats
+        // that current-image/owner check before arming the logical group.
+        // Recheck the owner-stamped physical terminal windows at this separate
+        // boundary before the host can publish the entry patch.
+        if (!ValidateArm64ReturnGraphProofs(hook.get())) {
+            SetLastError("ARM64 terminal-call proof changed before entry publication");
+            published_status = DARTPLANT_FINGERPRINT_MISMATCH;
+        } else {
+            published_status =
+                InstallPublishedHostHook(hook->published_entry_hook.get(), &original);
+        }
         hook->backend_installed.store(hook->published_entry_hook->backend_installed,
                                       std::memory_order_release);
         hook->entry_published.store(hook->published_entry_hook->ever_published,
@@ -1571,7 +1616,8 @@ DartPlantStatus InstallCallbackHook(
 
     hook->backup.store(original, std::memory_order_release);
     hook->entry_ready.store(true, std::memory_order_release);
-    if (!CaptureManagedPatchedBytes(hook.get())) {
+    const bool return_proofs_current = ValidateArm64ReturnGraphProofs(hook.get());
+    if (!return_proofs_current || !CaptureManagedPatchedBytes(hook.get())) {
         bool backend_restored = false;
         if (real_dart) {
             // The callback was never armed, so close INSTALLING directly before
@@ -1603,7 +1649,9 @@ DartPlantStatus InstallCallbackHook(
         } else {
             retain_failed();
         }
-        SetLastError("failed to record callback backend code patches");
+        SetLastError(return_proofs_current
+                         ? "failed to record callback backend code patches"
+                         : "ARM64 terminal-call proof changed before callback admission");
         return DARTPLANT_HOOK_FAILED;
     }
     if (real_dart) RegisterArm64ExceptionBridgeConsumer(hook.get());
@@ -1626,6 +1674,7 @@ DartPlantStatus InstallCallbackHook(
 
 bool ArmCallbackHook(DartPlantHook* hook) {
     if (hook == nullptr) return false;
+    std::lock_guard state_lock(State().mutex);
     std::lock_guard lock(hook->mutex);
     if (hook->state != HookRecordState::kInstalled) {
         return false;
@@ -1633,7 +1682,8 @@ bool ArmCallbackHook(DartPlantHook* hook) {
     // Synthetic/raw hooks have no publication gate; their backend entry is
     // already callable once the HookRecord is installed.
     if (hook->published_entry_hook == nullptr) return true;
-    if (!hook->entry_ready.load(std::memory_order_acquire)) return false;
+    if (!hook->entry_ready.load(std::memory_order_acquire) || !ValidateArm64ReturnGraphProofs(hook))
+        return false;
     ArmPublishedHostHook(hook->published_entry_hook.get());
     return true;
 }

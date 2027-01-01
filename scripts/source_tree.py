@@ -42,6 +42,8 @@ IGNORED_PARTS = {
     "tests/flutter_fixture/build",
     "tests/flutter_fixture/.dart_tool",
     "tests/flutter_fixture/android/.gradle",
+    "tests/libxposed_fixture_module/app/build",
+    "tests/libxposed_fixture_module/.gradle",
     "src/vm/generated",
 }
 

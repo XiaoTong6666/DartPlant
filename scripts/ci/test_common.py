@@ -11,8 +11,17 @@ from common import (
     APK_BASE_NATIVE_ENTRIES,
     APK_DEFERRED_NATIVE_ENTRIES,
     APK_NATIVE_ENTRIES,
+    AOT_SCENARIOS,
+    COMMON_RUNTIME_SCENARIOS,
     ELF_MACHINE_AARCH64,
+    FRAMEWORK_BACK_HOOK_CHECKS,
+    FRAMEWORK_BACK_LEGACY_CHECKS,
+    HOOK_PLAN_SCENARIOS,
+    RUNTIME_SCENARIOS,
     inspect_arm64_apk,
+    framework_back_checks,
+    required_runtime_scenarios,
+    required_scenarios,
     select_fixture_run_window,
 )
 
@@ -22,6 +31,53 @@ def _run_event(event: str, token: str, run_id: str | None = None) -> str:
     if run_id is not None:
         payload["run_id"] = run_id
     return "I/flutter: DPFixtureRun " + json.dumps(payload)
+
+
+class RuntimeScenariosTest(unittest.TestCase):
+    def test_framework_back_checks_are_bound_to_the_exact_flutter_family(self) -> None:
+        for flutter in ("3.22.3", "3.24.0"):
+            self.assertEqual(framework_back_checks(flutter), FRAMEWORK_BACK_LEGACY_CHECKS)
+        self.assertEqual(framework_back_checks("3.44.1"), FRAMEWORK_BACK_HOOK_CHECKS)
+        for flutter in ("", "3.44.0", "3.44.2", "3.99.0"):
+            self.assertIsNone(framework_back_checks(flutter))
+        self.assertIn("relation_proofs", FRAMEWORK_BACK_HOOK_CHECKS)
+        self.assertIn("no_callbacks_after_unhook", FRAMEWORK_BACK_HOOK_CHECKS)
+        self.assertNotIn("relation_proofs", FRAMEWORK_BACK_LEGACY_CHECKS)
+
+    def test_native_receiver_has_independent_and_aggregate_selectors(self) -> None:
+        self.assertIn("receiver_native_type", RUNTIME_SCENARIOS)
+        self.assertEqual(required_runtime_scenarios("receiver_native_type"), ("receiver_native_type",))
+        self.assertEqual(required_runtime_scenarios("hook_plan"),
+                         ("hook_plan", "receiver_native_type", "receiver_native_subtype", "caller_direct_relations"))
+        self.assertEqual(required_scenarios("hook_plan"),
+                         COMMON_RUNTIME_SCENARIOS +
+                         ("hook_plan", "receiver_native_type", "receiver_native_subtype", "caller_direct_relations"))
+        self.assertEqual(required_runtime_scenarios("all"), RUNTIME_SCENARIOS)
+        self.assertEqual(RUNTIME_SCENARIOS.count("receiver_native_type"), 1)
+        self.assertEqual(HOOK_PLAN_SCENARIOS,
+                         ("hook_plan", "hook_plan_async", "receiver_dispatch", *AOT_SCENARIOS))
+
+    def test_native_receiver_subtype_has_independent_and_aggregate_selectors(self) -> None:
+        self.assertIn("receiver_native_subtype", RUNTIME_SCENARIOS)
+        self.assertEqual(required_runtime_scenarios("receiver_native_subtype"),
+                         ("receiver_native_subtype",))
+        self.assertEqual(required_scenarios("receiver_native_subtype"),
+                         COMMON_RUNTIME_SCENARIOS + ("receiver_native_subtype",))
+        for selector in ("hook_plan", "all"):
+            required = required_runtime_scenarios(selector)
+            self.assertEqual(required.count("receiver_native_subtype"), 1)
+            self.assertEqual(required.count("receiver_native_type"), 1)
+            self.assertEqual(len(required), len(set(required)))
+        self.assertEqual(RUNTIME_SCENARIOS.count("receiver_native_subtype"), 1)
+
+    def test_caller_discovery_has_independent_and_aggregate_selectors(self) -> None:
+        self.assertEqual(required_runtime_scenarios("caller_direct_relations"),
+                         ("caller_direct_relations",))
+        self.assertEqual(required_scenarios("caller_direct_relations"),
+                         COMMON_RUNTIME_SCENARIOS + ("caller_direct_relations",))
+        for selector in ("hook_plan", "all"):
+            self.assertEqual(required_runtime_scenarios(selector).count("caller_direct_relations"), 1)
+        self.assertEqual(RUNTIME_SCENARIOS.count("caller_direct_relations"), 1)
 
 
 class FixtureRunWindowTest(unittest.TestCase):

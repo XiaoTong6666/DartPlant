@@ -46,6 +46,46 @@ struct VmTypeArgumentsLayout {
     uint32_t types_offset;
 };
 
+// Private layouts needed to compare an ordinary instance's exact runtime
+// type without invoking Dart or allocating a Type. Values are independently
+// verified against the SDK raw objects and generated AOT offset table.
+struct VmReceiverTypeLayout {
+    uint32_t class_id_offset;
+    uint32_t class_type_parameters_offset;
+    uint32_t class_num_type_arguments_offset;
+    uint32_t class_state_bits_offset;
+    uint32_t class_instance_size_in_words_offset;
+    uint32_t class_type_arguments_field_offset_in_words_offset;
+    uint32_t type_arguments_offset;
+    uint32_t type_parameters_names_offset;
+    uint32_t cid_type_parameters;
+    uint32_t first_user_cid;
+    uint32_t tags_canonical_mask;
+    uint32_t type_state_shift;
+    uint32_t type_state_mask;
+    uint32_t finalized_instantiated;
+    uint32_t nullability_mask;
+    uint32_t non_nullable;
+    uint32_t class_finalized_mask;
+    uint32_t class_finalized_min;
+    uint32_t class_type_finalized_mask;
+    uint32_t class_type_finalized_value;
+    uint32_t cid_number;
+};
+
+// Additional source-verified fields for bounded class/interface subtype
+// traversal. This is an independent capability from exact receiver equality.
+struct VmReceiverSubtypeLayout {
+    uint32_t class_super_type_offset;
+    uint32_t class_interfaces_offset;
+    uint32_t type_parameter_owner_offset;
+    uint32_t cid_object;
+    uint32_t cid_future_or;
+    uint32_t cid_illegal;
+    uint32_t finalized_uninstantiated;
+    uint32_t class_transformed_mixin_application_mask;
+};
+
 // Private Closure object layout used to recover the Function owned by a
 // retained Dart closure. This is emitted by Dart's AOT runtime-offset table
 // and is source-verified per supported SDK/profile; callers must not infer it
@@ -185,6 +225,8 @@ struct RuntimeProfileRecord {
     VmLoadingUnitLayout loading_unit;
     VmInstructionsTableLayout instructions_table;
     VmTransitionLayout transition;
+    VmReceiverTypeLayout receiver_type;
+    VmReceiverSubtypeLayout receiver_subtype;
 };
 
 // Runtime facts narrow a finite, source-verified ABI registry. They never

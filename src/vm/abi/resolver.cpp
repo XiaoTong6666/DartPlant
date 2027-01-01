@@ -10,6 +10,7 @@
 
 #include "vm/generated/capability_fingerprints.generated.h"
 #include "vm/generated/capability_registry.generated.h"
+#include "vm/receiver_type.h"
 
 namespace dartplant::vm_abi {
 namespace {
@@ -54,6 +55,12 @@ uint64_t CandidateCapabilitiesImpl(const RuntimeProfileRecord& profile, const Ca
     if (profile.type_arguments.cid != 0 && profile.type_arguments.length_offset != 0 &&
         profile.type_arguments.types_offset != 0) {
         capabilities |= kCapabilityTypeArgumentsLayout;
+    }
+    if (HasReceiverTypeLayout(profile)) {
+        capabilities |= kCapabilityReceiverTypeLayout;
+    }
+    if (HasReceiverSubtypeLayout(profile)) {
+        capabilities |= kCapabilityReceiverSubtypeLayout;
     }
     if (profile.arguments_descriptor.count_offset != 0 &&
         profile.arguments_descriptor.size_offset != 0 &&
@@ -144,6 +151,8 @@ AbiDomainMask CapabilityDomains(uint64_t capability) {
     case kCapabilityCanonicalNull:
     case kCapabilityTypeArgumentsLayout:
     case kCapabilityFunctionTypeLayout:
+    case kCapabilityReceiverTypeLayout:
+    case kCapabilityReceiverSubtypeLayout:
         return core | object;
     case kCapabilityOwnerIdentity:
     case kCapabilityRegisterSemantics:
@@ -206,6 +215,12 @@ std::string BuildCapabilityAbiKey(const RuntimeProfileRecord& profile, uint64_t 
         break;
     case kCapabilityTypeArgumentsLayout:
         generated::AppendTypeArgumentsLayoutFields(key, profile);
+        break;
+    case kCapabilityReceiverTypeLayout:
+        generated::AppendReceiverTypeLayoutFields(key, profile);
+        break;
+    case kCapabilityReceiverSubtypeLayout:
+        generated::AppendReceiverSubtypeLayoutFields(key, profile);
         break;
     case kCapabilityArgumentsDescriptorLayout:
         generated::AppendArgumentsDescriptorLayoutFields(key, profile);

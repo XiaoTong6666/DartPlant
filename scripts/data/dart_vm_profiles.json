@@ -196,14 +196,14 @@
         "exit_through_runtime_call": 2
       },
       "abi_identity": {
-        "full": "dart-vm-arm64-product-compressed/abi-3d4873fd60ab8c3cb14dcc80",
+        "full": "dart-vm-arm64-product-compressed/abi-39a885d5326eaeca1ea3c6aa",
         "core": "dart-vm-arm64-product-compressed/abi-core-945ec13e0fa0bf5ceab275eb",
         "call": "dart-vm-arm64-product-compressed/abi-call-273aebdc747bafdd341f2e18",
-        "object": "dart-vm-arm64-product-compressed/abi-object-47eafc42d1ca14df28d8ec52",
+        "object": "dart-vm-arm64-product-compressed/abi-object-3372b942f86d761316151151",
         "transition": "dart-vm-arm64-product-compressed/abi-transition-13e6a36c40f82036520fe423",
         "exception": "dart-vm-arm64-product-compressed/abi-exception-8dfdfa0cfa1b4e788769f837"
       },
-      "abi_id": "dart-vm-arm64-product-compressed/abi-3d4873fd60ab8c3cb14dcc80",
+      "abi_id": "dart-vm-arm64-product-compressed/abi-39a885d5326eaeca1ea3c6aa",
       "loading_unit": {
         "cid": 38,
         "parent": 8,
@@ -222,6 +222,39 @@
         "start_pc": 32,
         "end_pc": 40,
         "instance_size": 48
+      },
+      "receiver_type": {
+        "class_id": 64,
+        "class_type_parameters": 40,
+        "class_num_type_arguments": 68,
+        "class_state_bits": 72,
+        "class_instance_size_in_words": 76,
+        "class_type_arguments_field_offset_in_words": 80,
+        "type_arguments": 32,
+        "type_parameters_names": 8,
+        "cid_type_parameters": 8,
+        "first_user_cid": 174,
+        "tags_canonical_mask": 2,
+        "type_state_shift": 2,
+        "type_state_mask": 3,
+        "finalized_instantiated": 1,
+        "nullability_mask": 3,
+        "non_nullable": 1,
+        "class_finalized_mask": 12,
+        "class_finalized_min": 8,
+        "class_type_finalized_mask": 48,
+        "class_type_finalized_value": 32,
+        "cid_number": 57
+      },
+      "receiver_subtype": {
+        "class_super_type": 44,
+        "class_interfaces": 28,
+        "type_parameter_owner": 32,
+        "cid_object": 44,
+        "cid_future_or": 82,
+        "finalized_uninstantiated": 2,
+        "cid_illegal": 0,
+        "class_transformed_mixin_application_mask": 4096
       }
     },
     {
@@ -419,14 +452,14 @@
         "exit_through_runtime_call": 2
       },
       "abi_identity": {
-        "full": "dart-vm-arm64-product-compressed/abi-55f2c7b913e04a6cd69e4481",
+        "full": "dart-vm-arm64-product-compressed/abi-dc95373b354a26811a470706",
         "core": "dart-vm-arm64-product-compressed/abi-core-73a65fdf3ed6715a387126d3",
         "call": "dart-vm-arm64-product-compressed/abi-call-273aebdc747bafdd341f2e18",
-        "object": "dart-vm-arm64-product-compressed/abi-object-275fbe31c06a7ff4fd2522cd",
+        "object": "dart-vm-arm64-product-compressed/abi-object-c2ebc704cf86a05c74244840",
         "transition": "dart-vm-arm64-product-compressed/abi-transition-37d77a6c49a514672a95f1a7",
         "exception": "dart-vm-arm64-product-compressed/abi-exception-f458cbc09509db7e9046a128"
       },
-      "abi_id": "dart-vm-arm64-product-compressed/abi-55f2c7b913e04a6cd69e4481",
+      "abi_id": "dart-vm-arm64-product-compressed/abi-dc95373b354a26811a470706",
       "loading_unit": {
         "cid": 38,
         "parent": 8,
@@ -445,6 +478,39 @@
         "start_pc": 32,
         "end_pc": 40,
         "instance_size": 48
+      },
+      "receiver_type": {
+        "class_id": 64,
+        "class_type_parameters": 40,
+        "class_num_type_arguments": 68,
+        "class_state_bits": 72,
+        "class_instance_size_in_words": 76,
+        "class_type_arguments_field_offset_in_words": 80,
+        "type_arguments": 32,
+        "type_parameters_names": 8,
+        "cid_type_parameters": 8,
+        "first_user_cid": 174,
+        "tags_canonical_mask": 2,
+        "type_state_shift": 1,
+        "type_state_mask": 3,
+        "finalized_instantiated": 1,
+        "nullability_mask": 1,
+        "non_nullable": 1,
+        "class_finalized_mask": 12,
+        "class_finalized_min": 8,
+        "class_type_finalized_mask": 48,
+        "class_type_finalized_value": 32,
+        "cid_number": 57
+      },
+      "receiver_subtype": {
+        "class_super_type": 44,
+        "class_interfaces": 28,
+        "type_parameter_owner": 32,
+        "cid_object": 44,
+        "cid_future_or": 82,
+        "finalized_uninstantiated": 2,
+        "cid_illegal": 0,
+        "class_transformed_mixin_application_mask": 4096
       }
     },
     {
@@ -642,14 +708,14 @@
         "exit_through_runtime_call": 2
       },
       "abi_identity": {
-        "full": "dart-vm-arm64-product-compressed/abi-481826120971bb0229da8228",
+        "full": "dart-vm-arm64-product-compressed/abi-d5625c4e26ac46f291919b30",
         "core": "dart-vm-arm64-product-compressed/abi-core-de3f7a9c46b1e980ff220475",
         "call": "dart-vm-arm64-product-compressed/abi-call-273aebdc747bafdd341f2e18",
-        "object": "dart-vm-arm64-product-compressed/abi-object-9780429813767e2e0e9bb175",
+        "object": "dart-vm-arm64-product-compressed/abi-object-8a365b7b9bc1df761c8977e1",
         "transition": "dart-vm-arm64-product-compressed/abi-transition-6b8ea454fa127df4e127d71b",
         "exception": "dart-vm-arm64-product-compressed/abi-exception-36b6aa25e8ddf9ce95925268"
       },
-      "abi_id": "dart-vm-arm64-product-compressed/abi-481826120971bb0229da8228",
+      "abi_id": "dart-vm-arm64-product-compressed/abi-d5625c4e26ac46f291919b30",
       "loading_unit": {
         "cid": 39,
         "parent": 8,
@@ -668,6 +734,39 @@
         "start_pc": 32,
         "end_pc": 40,
         "instance_size": 48
+      },
+      "receiver_type": {
+        "class_id": 64,
+        "class_type_parameters": 40,
+        "class_num_type_arguments": 68,
+        "class_state_bits": 72,
+        "class_instance_size_in_words": 76,
+        "class_type_arguments_field_offset_in_words": 80,
+        "type_arguments": 32,
+        "type_parameters_names": 8,
+        "cid_type_parameters": 8,
+        "first_user_cid": 175,
+        "tags_canonical_mask": 2,
+        "type_state_shift": 1,
+        "type_state_mask": 3,
+        "finalized_instantiated": 1,
+        "nullability_mask": 1,
+        "non_nullable": 1,
+        "class_finalized_mask": 12,
+        "class_finalized_min": 8,
+        "class_type_finalized_mask": 48,
+        "class_type_finalized_value": 32,
+        "cid_number": 58
+      },
+      "receiver_subtype": {
+        "class_super_type": 44,
+        "class_interfaces": 28,
+        "type_parameter_owner": 32,
+        "cid_object": 45,
+        "cid_future_or": 83,
+        "finalized_uninstantiated": 2,
+        "cid_illegal": 0,
+        "class_transformed_mixin_application_mask": 1024
       }
     },
     {
@@ -865,14 +964,14 @@
         "exit_through_runtime_call": 2
       },
       "abi_identity": {
-        "full": "dart-vm-arm64-nonproduct-compressed/abi-c67ef9db958a8ce3eeffebf5",
+        "full": "dart-vm-arm64-nonproduct-compressed/abi-c6fe2a40b5968d3feefd7f82",
         "core": "dart-vm-arm64-nonproduct-compressed/abi-core-95c106469c08c5a4dd8de524",
         "call": "dart-vm-arm64-nonproduct-compressed/abi-call-efc67d0750a7c885c66ea5ff",
-        "object": "dart-vm-arm64-nonproduct-compressed/abi-object-47eafc42d1ca14df28d8ec52",
+        "object": "dart-vm-arm64-nonproduct-compressed/abi-object-9f1820c18f6d6d8773668b63",
         "transition": "dart-vm-arm64-nonproduct-compressed/abi-transition-13e6a36c40f82036520fe423",
         "exception": "dart-vm-arm64-nonproduct-compressed/abi-exception-8dfdfa0cfa1b4e788769f837"
       },
-      "abi_id": "dart-vm-arm64-nonproduct-compressed/abi-c67ef9db958a8ce3eeffebf5",
+      "abi_id": "dart-vm-arm64-nonproduct-compressed/abi-c6fe2a40b5968d3feefd7f82",
       "loading_unit": {
         "cid": 38,
         "parent": 8,
@@ -891,6 +990,39 @@
         "start_pc": 32,
         "end_pc": 40,
         "instance_size": 48
+      },
+      "receiver_type": {
+        "class_id": 76,
+        "class_type_parameters": 44,
+        "class_num_type_arguments": 80,
+        "class_state_bits": 84,
+        "class_instance_size_in_words": 88,
+        "class_type_arguments_field_offset_in_words": 92,
+        "type_arguments": 32,
+        "type_parameters_names": 8,
+        "cid_type_parameters": 8,
+        "first_user_cid": 174,
+        "tags_canonical_mask": 2,
+        "type_state_shift": 2,
+        "type_state_mask": 3,
+        "finalized_instantiated": 1,
+        "nullability_mask": 3,
+        "non_nullable": 1,
+        "class_finalized_mask": 12,
+        "class_finalized_min": 8,
+        "class_type_finalized_mask": 48,
+        "class_type_finalized_value": 32,
+        "cid_number": 57
+      },
+      "receiver_subtype": {
+        "class_super_type": 48,
+        "class_interfaces": 32,
+        "type_parameter_owner": 32,
+        "cid_object": 44,
+        "cid_future_or": 82,
+        "finalized_uninstantiated": 2,
+        "cid_illegal": 0,
+        "class_transformed_mixin_application_mask": 4096
       }
     },
     {
@@ -1088,14 +1220,14 @@
         "exit_through_runtime_call": 2
       },
       "abi_identity": {
-        "full": "dart-vm-arm64-nonproduct-compressed/abi-4a3096e0c5e8a2dd1f1e8e02",
+        "full": "dart-vm-arm64-nonproduct-compressed/abi-4530042348c4db20f729cf11",
         "core": "dart-vm-arm64-nonproduct-compressed/abi-core-554f025b27ef41a67ce298b0",
         "call": "dart-vm-arm64-nonproduct-compressed/abi-call-efc67d0750a7c885c66ea5ff",
-        "object": "dart-vm-arm64-nonproduct-compressed/abi-object-275fbe31c06a7ff4fd2522cd",
+        "object": "dart-vm-arm64-nonproduct-compressed/abi-object-db80ead93f7ea1e01331a624",
         "transition": "dart-vm-arm64-nonproduct-compressed/abi-transition-37d77a6c49a514672a95f1a7",
         "exception": "dart-vm-arm64-nonproduct-compressed/abi-exception-f458cbc09509db7e9046a128"
       },
-      "abi_id": "dart-vm-arm64-nonproduct-compressed/abi-4a3096e0c5e8a2dd1f1e8e02",
+      "abi_id": "dart-vm-arm64-nonproduct-compressed/abi-4530042348c4db20f729cf11",
       "loading_unit": {
         "cid": 38,
         "parent": 8,
@@ -1114,6 +1246,39 @@
         "start_pc": 32,
         "end_pc": 40,
         "instance_size": 48
+      },
+      "receiver_type": {
+        "class_id": 76,
+        "class_type_parameters": 44,
+        "class_num_type_arguments": 80,
+        "class_state_bits": 84,
+        "class_instance_size_in_words": 88,
+        "class_type_arguments_field_offset_in_words": 92,
+        "type_arguments": 32,
+        "type_parameters_names": 8,
+        "cid_type_parameters": 8,
+        "first_user_cid": 174,
+        "tags_canonical_mask": 2,
+        "type_state_shift": 1,
+        "type_state_mask": 3,
+        "finalized_instantiated": 1,
+        "nullability_mask": 1,
+        "non_nullable": 1,
+        "class_finalized_mask": 12,
+        "class_finalized_min": 8,
+        "class_type_finalized_mask": 48,
+        "class_type_finalized_value": 32,
+        "cid_number": 57
+      },
+      "receiver_subtype": {
+        "class_super_type": 48,
+        "class_interfaces": 32,
+        "type_parameter_owner": 32,
+        "cid_object": 44,
+        "cid_future_or": 82,
+        "finalized_uninstantiated": 2,
+        "cid_illegal": 0,
+        "class_transformed_mixin_application_mask": 4096
       }
     },
     {
@@ -1311,14 +1476,14 @@
         "exit_through_runtime_call": 2
       },
       "abi_identity": {
-        "full": "dart-vm-arm64-nonproduct-compressed/abi-49d9b7a9fe459dcfc69aaf8a",
+        "full": "dart-vm-arm64-nonproduct-compressed/abi-c1b1b4febed2396002c12cfe",
         "core": "dart-vm-arm64-nonproduct-compressed/abi-core-f219bd91c21eced82232cf52",
         "call": "dart-vm-arm64-nonproduct-compressed/abi-call-efc67d0750a7c885c66ea5ff",
-        "object": "dart-vm-arm64-nonproduct-compressed/abi-object-9780429813767e2e0e9bb175",
+        "object": "dart-vm-arm64-nonproduct-compressed/abi-object-5b68c8815a7fb4c43747747c",
         "transition": "dart-vm-arm64-nonproduct-compressed/abi-transition-6b8ea454fa127df4e127d71b",
         "exception": "dart-vm-arm64-nonproduct-compressed/abi-exception-36b6aa25e8ddf9ce95925268"
       },
-      "abi_id": "dart-vm-arm64-nonproduct-compressed/abi-49d9b7a9fe459dcfc69aaf8a",
+      "abi_id": "dart-vm-arm64-nonproduct-compressed/abi-c1b1b4febed2396002c12cfe",
       "loading_unit": {
         "cid": 39,
         "parent": 8,
@@ -1337,6 +1502,39 @@
         "start_pc": 32,
         "end_pc": 40,
         "instance_size": 48
+      },
+      "receiver_type": {
+        "class_id": 76,
+        "class_type_parameters": 44,
+        "class_num_type_arguments": 80,
+        "class_state_bits": 84,
+        "class_instance_size_in_words": 88,
+        "class_type_arguments_field_offset_in_words": 92,
+        "type_arguments": 32,
+        "type_parameters_names": 8,
+        "cid_type_parameters": 8,
+        "first_user_cid": 175,
+        "tags_canonical_mask": 2,
+        "type_state_shift": 1,
+        "type_state_mask": 3,
+        "finalized_instantiated": 1,
+        "nullability_mask": 1,
+        "non_nullable": 1,
+        "class_finalized_mask": 12,
+        "class_finalized_min": 8,
+        "class_type_finalized_mask": 48,
+        "class_type_finalized_value": 32,
+        "cid_number": 58
+      },
+      "receiver_subtype": {
+        "class_super_type": 48,
+        "class_interfaces": 32,
+        "type_parameter_owner": 32,
+        "cid_object": 45,
+        "cid_future_or": 83,
+        "finalized_uninstantiated": 2,
+        "cid_illegal": 0,
+        "class_transformed_mixin_application_mask": 1024
       }
     }
   ]

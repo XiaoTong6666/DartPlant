@@ -897,6 +897,318 @@ constexpr intptr_t kBitsPerWordLog2 = kWordSizeLog2 + kBitsPerByteLog2;
                 "test",
             )
 
+    def test_snapshot_symbols_use_exact_vm_and_isolate_assembly_definitions(self) -> None:
+        # Dart 3.12.1 runtime/include/dart_api.h defines separate VM/isolate
+        # sections; ImageWriter::SectionSymbol selects these assembly symbols.
+        dart_api = '''
+#define kSnapshotBuildIdAsmSymbol "_kDartSnapshotBuildId"
+#define kVmSnapshotDataAsmSymbol "_kDartVmSnapshotData"
+#define kVmSnapshotInstructionsAsmSymbol "_kDartVmSnapshotInstructions"
+#define kVmSnapshotBssAsmSymbol "_kDartVmSnapshotBss"
+#define kIsolateSnapshotDataAsmSymbol "_kDartIsolateSnapshotData"
+#define kIsolateSnapshotInstructionsAsmSymbol \\
+  "_kDartIsolateSnapshotInstructions"
+#define kIsolateSnapshotBssAsmSymbol "_kDartIsolateSnapshotBss"
+'''
+        generate_vm_profiles._verify_snapshot_symbol_contract(dart_api, "current Dart SDK")
+        for macro in (
+            "kSnapshotBuildIdAsmSymbol",
+            "kVmSnapshotDataAsmSymbol",
+            "kVmSnapshotInstructionsAsmSymbol",
+            "kVmSnapshotBssAsmSymbol",
+            "kIsolateSnapshotDataAsmSymbol",
+            "kIsolateSnapshotInstructionsAsmSymbol",
+            "kIsolateSnapshotBssAsmSymbol",
+        ):
+            with self.subTest(macro=macro, change="missing"):
+                with self.assertRaisesRegex(ValueError, macro):
+                    generate_vm_profiles._verify_snapshot_symbol_contract(
+                        dart_api.replace(f"#define {macro}", f"#define unused_{macro}"),
+                        "current Dart SDK",
+                    )
+        with self.assertRaisesRegex(ValueError, "kVmSnapshotBssAsmSymbol"):
+            generate_vm_profiles._verify_snapshot_symbol_contract(
+                dart_api.replace("_kDartVmSnapshotBss", "kDartVmSnapshotBss"),
+                "current Dart SDK",
+            )
+
+    def test_receiver_subtype_owns_object_domain_and_optional_capability(self) -> None:
+        profile = generate_vm_profiles._load_manifest()[0]
+        original = {
+            domain: generate_vm_profiles._canonical_abi_id(profile, domain)
+            for domain in ("full", *generate_vm_profiles.ABI_DOMAIN_FIELDS)
+        }
+        for field in (
+            "class_super_type", "class_interfaces", "type_parameter_owner",
+            "cid_object", "cid_future_or", "finalized_uninstantiated",
+            "cid_illegal",
+            "class_transformed_mixin_application_mask",
+        ):
+            with self.subTest(field=field):
+                mutated = copy.deepcopy(profile)
+                mutated["receiver_subtype"][field] += 1
+                for domain, identity in original.items():
+                    actual = generate_vm_profiles._canonical_abi_id(mutated, domain)
+                    if domain in ("full", "object"):
+                        self.assertNotEqual(identity, actual)
+                    else:
+                        self.assertEqual(identity, actual)
+
+        registry = generate_vm_profiles._load_capability_registry()
+        capability = next(item for item in registry if item["key"] == "receiver_subtype_layout")
+        self.assertEqual(1 << 20, capability["bit"])
+        self.assertEqual("kCapabilityReceiverSubtypeLayout", capability["cpp_symbol"])
+        self.assertEqual("ReceiverSubtype", capability["diagnostic_name"])
+        self.assertFalse(capability["cold_required"])
+        self.assertFalse(capability["verified_after_create"])
+        self.assertFalse(capability["ci_required_event"])
+        fields = set(generate_vm_profiles.CAPABILITY_FINGERPRINT_FIELDS["receiver_subtype_layout"])
+        self.assertTrue(set(generate_vm_profiles.RECEIVER_TYPE_FIELDS) <= fields)
+        self.assertTrue(set(generate_vm_profiles.RECEIVER_SUBTYPE_FIELDS) <= fields)
+        self.assertIn(
+            ("class.library", "profile.live_vm.class_library_offset"), fields
+        )
+        self.assertIn(
+            ("library.url", "profile.live_vm.library_url_offset"), fields
+        )
+
+    def test_receiver_subtype_layout_and_semantics_match_exact_sdk_sources(self) -> None:
+        sdk_root = ROOT.parent / "sdk"
+        if not (sdk_root / ".git").is_dir():
+            self.skipTest("Dart SDK source checkout is unavailable")
+        for profile in generate_vm_profiles._load_manifest():
+            version = str(profile["dart_version"])
+            paths = (
+                "runtime/vm/compiler/runtime_offsets_extracted.h",
+                "runtime/vm/raw_object.h", "runtime/vm/object.h",
+                "runtime/vm/object.cc", "runtime/vm/class_id.h",
+                "runtime/vm/class_finalizer.cc",
+            )
+            sources = [generate_vm_profiles._git_show(sdk_root, version, path) for path in paths]
+
+            def verify(candidate: dict[str, object], evidence: list[str] = sources) -> None:
+                generate_vm_profiles._verify_receiver_subtype_contract(
+                    candidate, *evidence, source_name=version
+                )
+
+            with self.subTest(profile=profile["name"], change="source agreement"):
+                verify(profile)
+                cids = generate_vm_profiles._class_id_map(sources[4])
+                self.assertEqual(cids["InstanceCid"], profile["receiver_subtype"]["cid_object"])
+                self.assertNotEqual(cids["ObjectCid"], profile["receiver_subtype"]["cid_object"])
+                self.assertEqual(
+                    generate_vm_profiles._receiver_subtype_illegal_cid(
+                        sources[4], source_name=version
+                    ),
+                    profile["receiver_subtype"]["cid_illegal"],
+                )
+
+            for section, field in (
+                *(("receiver_subtype", field) for field in profile["receiver_subtype"]
+                  if field != "class_transformed_mixin_application_mask"),
+                ("function_type", "type_parameter_base"),
+                ("function_type", "type_parameter_index"),
+                ("function_type", "type_parameter_function_bit"),
+                ("function_type", "type_class_id_shift"),
+                ("function_type", "abstract_type_flags"),
+            ):
+                with self.subTest(profile=profile["name"], manifest=f"{section}.{field}"):
+                    mutated = copy.deepcopy(profile)
+                    mutated[section][field] += 1
+                    with self.assertRaisesRegex(ValueError, "receiver_subtype|function_type"):
+                        verify(mutated)
+
+            source_mutations = (
+                (1, "COMPRESSED_POINTER_FIELD(ArrayPtr, interfaces)",
+                 "COMPRESSED_POINTER_FIELD(ArrayPtr, unrelated) COMPRESSED_POINTER_FIELD(ArrayPtr, interfaces)"),
+                (1, "COMPRESSED_POINTER_FIELD(TypePtr, super_type)",
+                 "COMPRESSED_POINTER_FIELD(TypePtr, unrelated) COMPRESSED_POINTER_FIELD(TypePtr, super_type)"),
+                (1, "COMPRESSED_POINTER_FIELD(ObjectPtr, owner)",
+                 "COMPRESSED_POINTER_FIELD(ArrayPtr, owner)"),
+                (1, "uint16_t base_;", "uint32_t base_;"),
+                (1, "uint32_t padding_;", "uint64_t padding_;"),
+                (2, "bool IsObjectType() const { return type_class_id() == kInstanceCid; }",
+                 "bool IsObjectType() const { return type_class_id() == kObjectCid; }"),
+                (3, "return Smi::Value(Smi::RawCast(untag()->owner()));",
+                 "return kObjectCid;"),
+                (5, "parameterized_class.NumTypeArguments() -",
+                 "parameterized_class.NumTypeArguments() +"),
+                (5, "type_parameter.index() + offset", "type_parameter.index() - offset"),
+                (5, "type_parameter.set_base(offset);", "type_parameter.set_base(0);"),
+                (5, "type_parameter.set_index(index);", "type_parameter.set_index(offset);"),
+                (5, "if (type_parameter.IsClassTypeParameter())",
+                 "if (type_parameter.IsFunctionTypeParameter())"),
+                (5, ".IsNullableObjectType())", ".IsObjectType())"),
+                (5, "type_parameter.set_parameterized_class_id(kIllegalCid);",
+                 "type_parameter.set_parameterized_class_id(kInstanceCid);"),
+                (3, "result = instantiator_type_arguments.TypeAt(index());",
+                 "result = instantiator_type_arguments.TypeAt(index() - base());"),
+                (3, "if (instantiator_type_arguments.Length() <= index())",
+                 "if (instantiator_type_arguments.Length() < index())"),
+                (3, "result = result.SetInstantiatedNullability(*this, space);",
+                 "result = result.ToNullability(Nullability::kNonNullable, space);"),
+            )
+            for index, before, after in source_mutations:
+                with self.subTest(profile=profile["name"], source=before):
+                    self.assertIn(before, sources[index])
+                    mutated_sources = list(sources)
+                    mutated_sources[index] = sources[index].replace(before, after)
+                    with self.assertRaisesRegex(ValueError, "receiver-subtype|UntaggedClass"):
+                        verify(profile, mutated_sources)
+
+    def test_receiver_subtype_mixin_flag_and_synthetic_library_are_source_proven(self) -> None:
+        sdk_root = ROOT.parent / "sdk"
+        if not (sdk_root / ".git").is_dir():
+            self.skipTest("Dart SDK source checkout is unavailable")
+        for profile in generate_vm_profiles._load_manifest():
+            version = str(profile["dart_version"])
+            sources = {
+                name: generate_vm_profiles._git_show(sdk_root, version, path)
+                for name, path in generate_vm_profiles.RECEIVER_MIXIN_SOURCE_PATHS.items()
+            }
+
+            def verify(candidate: dict[str, object], evidence: dict[str, str] = sources) -> None:
+                generate_vm_profiles._verify_receiver_subtype_mixin_contract(
+                    candidate, evidence, source_name=version
+                )
+
+            with self.subTest(profile=profile["name"], change="source agreement"):
+                verify(profile)
+                self.assertEqual(
+                    generate_vm_profiles._receiver_subtype_mixin_mask(
+                        sources["object_header"], source_name=version
+                    ),
+                    profile["receiver_subtype"]["class_transformed_mixin_application_mask"],
+                )
+                mutated = copy.deepcopy(profile)
+                mutated["receiver_subtype"]["class_transformed_mixin_application_mask"] <<= 1
+                with self.assertRaisesRegex(ValueError, "class_transformed_mixin_application_mask"):
+                    verify(mutated)
+
+            mutations = [
+                ("object_header", "return TransformedMixinApplicationBit::decode(state_bits());",
+                 "return EnumBit::decode(state_bits());"),
+                ("object_impl", "set_state_bits(TransformedMixinApplicationBit::update(true, state_bits()));",
+                 "set_state_bits(TransformedMixinApplicationBit::update(false, state_bits()));"),
+                ("kernel_translation", "return (flags_ & Flag::kIsEliminatedMixin) != 0;",
+                 "return (flags_ & Flag::kIsAnonymousMixin) != 0;"),
+                ("kernel_translation", "kIsEliminatedMixin = 1 << 3,",
+                 "kIsEliminatedMixin = 1 << 4,"),
+                ("kernel_loader", "if (class_helper->is_transformed_mixin_application())",
+                 "if (class_helper->is_mixin_class())"),
+                ("app_snapshot", "s->Write<uint32_t>(cls->untag()->state_bits_);",
+                 "s->Write<uint32_t>(cls->untag()->state_bits_ & 0xff);"),
+                ("app_snapshot", "cls->untag()->state_bits_ = d.Read<uint32_t>();",
+                 "cls->untag()->state_bits_ = d.Read<uint32_t>() & 0xff;"),
+                ("mixin_resolution", "class_.isEliminatedMixin = true;",
+                 "class_.isEliminatedMixin = false;"),
+                ("mixin_resolution", "class_.implementedTypes.add(class_.mixedInType!);",
+                 "class_.implementedTypes.clear();"),
+            ]
+            if "using TransformedMixinApplicationBit =" in sources["object_header"]:
+                mutations.extend([
+                    ("object_header", "bool, EnumBit::kNextBit>",
+                     "bool, EnumBit::kNextBit + 1>"),
+                    ("mixin_deduplication", "'dart:mixin_deduplication'",
+                     "'dart:mixin_deduplication_other'"),
+                    ("mixin_deduplication", "if (cls.enclosingLibrary.importUri.isScheme('dart')) continue;",
+                     "if (false) continue;"),
+                    ("mixin_deduplication", "if (!c.isAnonymousMixin)",
+                     "if (c.isAnonymousMixin)"),
+                    ("mixin_deduplication", "deduplicateMixins._canonicalMixins.values,",
+                     "libraries.expand((lib) => lib.classes),"),
+                    ("mixin_deduplication", "Uri.parse(_dedupLibraryName),",
+                     "Uri.parse('dart:core'),"),
+                ])
+            else:
+                mutations.extend([
+                    ("object_header", "kMixinTypeAppliedBit,",
+                     "kMixinTypeAppliedBit, kUnexpectedBit,"),
+                    ("mixin_deduplication", "final referenceUpdater = ReferenceUpdater(deduplicateMixins);",
+                     "final referenceUpdater = ReferenceUpdater(deduplicateMixins); relocateClasses(component);"),
+                ])
+            for name, before, after in mutations:
+                with self.subTest(profile=profile["name"], source=name, change=before):
+                    self.assertIn(before, sources[name])
+                    mutated_sources = dict(sources)
+                    mutated_sources[name] = sources[name].replace(before, after)
+                    with self.assertRaisesRegex(ValueError, "receiver-subtype"):
+                        verify(profile, mutated_sources)
+
+    def test_receiver_subtype_illegal_cid_is_proven_from_each_enum_spelling(self) -> None:
+        legacy = """
+enum ClassId : intptr_t {
+  kIllegalCid = 0,
+  kNativePointer,
+  kFreeListElement,
+  kForwardingCorpse,
+};
+"""
+        modern = r"""
+#define CLASS_ID_LIST \
+  CID(IllegalCid) \
+  CID(NativePointer) \
+  CID(FreeListElement) \
+  CID(ForwardingCorpse) \
+  CLASS_LIST(DEFINE_CLASS_ID)
+enum ClassId : intptr_t {
+#define CID(cid) k##cid,
+  CLASS_ID_LIST
+#undef CID
+  kNumPredefinedCids,
+};
+"""
+        for source in (legacy, modern):
+            self.assertEqual(
+                0, generate_vm_profiles._receiver_subtype_illegal_cid(source, source_name="test")
+            )
+        for source in (
+            legacy.replace("kIllegalCid = 0", "kIllegalCid = 1"),
+            legacy.replace("kIllegalCid = 0,", "kFirstCid = 0, kIllegalCid,"),
+            modern.replace("CID(IllegalCid)", "CID(FirstCid) CID(IllegalCid)"),
+            modern.replace("#define CID(cid) k##cid,", "#define CID(cid) k##cid = 1,"),
+        ):
+            with self.subTest(source=source):
+                with self.assertRaisesRegex(ValueError, "receiver-subtype IllegalCid"):
+                    generate_vm_profiles._receiver_subtype_illegal_cid(source, source_name="test")
+
+    def test_receiver_number_bypasses_exact_sdk_syntactical_normalization(self) -> None:
+        sdk_root = ROOT.parent / "sdk"
+        if not (sdk_root / ".git").is_dir():
+            self.skipTest("Dart SDK source checkout is unavailable")
+        profiles = generate_vm_profiles._load_manifest()
+        for version in sorted({str(profile["dart_version"]) for profile in profiles}):
+            source = generate_vm_profiles._git_show(sdk_root, version, "runtime/vm/object.cc")
+            class_ids = generate_vm_profiles._git_show(sdk_root, version, "runtime/vm/class_id.h")
+            with self.subTest(version=version):
+                number_cid = generate_vm_profiles._verify_receiver_number_contract(
+                    source, class_ids, source_name=version
+                )
+                self.assertEqual(
+                    next(profile["receiver_type"]["cid_number"] for profile in profiles
+                         if profile["dart_version"] == version),
+                    number_cid,
+                )
+                with self.assertRaisesRegex(ValueError, "number normalization"):
+                    generate_vm_profiles._verify_receiver_number_contract(
+                        source.replace("return cid;", "return kNumberCid;"),
+                        class_ids,
+                        source_name=version,
+                    )
+                with self.assertRaisesRegex(ValueError, "IsIntegerClassId"):
+                    generate_vm_profiles._verify_receiver_number_contract(
+                        source,
+                        class_ids.replace("index >= kIntegerCid", "index >= kNumberCid"),
+                        source_name=version,
+                    )
+                renumbered = class_ids.replace("V(Number)", "V(SwapNumber)")
+                renumbered = renumbered.replace("V(Integer)", "V(Number)")
+                renumbered = renumbered.replace("V(SwapNumber)", "V(Integer)")
+                with self.assertRaisesRegex(ValueError, "NumberCid no longer bypasses"):
+                    generate_vm_profiles._verify_receiver_number_contract(
+                        source, renumbered, source_name=version
+                    )
+
     def test_manifest_snapshot_hash_recomputes_from_exact_sdk_tag_sources(self) -> None:
         sdk_root = ROOT.parent / "sdk"
         if not (sdk_root / ".git").is_dir():

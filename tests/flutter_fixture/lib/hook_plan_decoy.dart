@@ -11,3 +11,9 @@ int hookPlanAlias(int value) => value - 53;
 
 @pragma('vm:never-inline')
 int hookPlanDirect(int value) => hookPlanAlias(value) + 1;
+
+// Deliberately matches the name and type-parameter count in another library.
+class ReceiverTypeBox<T> {
+  ReceiverTypeBox(this.marker);
+  final Object marker;
+}

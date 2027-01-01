@@ -47,7 +47,9 @@ def _printed_calls(log: str, name: str) -> list[str]:
     )
     if len(tables) != 1:
         return []
-    return re.findall(r"^ +0x[0-9a-fA-F]+: (.+?), \(pc-relative-call\)$", tables[0], re.M)
+    return [match["target"] for line in tables[0].splitlines()
+            if (match := oracle._STATIC_CALL_RE.fullmatch(line))
+            and match["kind"] == "pc-relative-call"]
 
 
 def build_inventory(log: str, lib: bytes, analyzer: Path) -> dict:
@@ -56,12 +58,14 @@ def build_inventory(log: str, lib: bytes, analyzer: Path) -> dict:
     functions = {}
     rejected = {}
     pending = {}
+    entry_offsets = {}
     for name, count in Counter(_regular_functions(log)).items():
         if count != 1:
             rejected[name] = "ambiguous compiler identity"
             continue
         try:
             machine, start = _machine(log, name)
+            entry_offsets[name] = oracle._compiler_entry_family(log, machine, 0)["entry_points"]
             code = oracle._suspendable_locator_code(log, machine)
             pending[name] = (machine, start, code)
         except ValueError as exc:
@@ -76,17 +80,24 @@ def build_inventory(log: str, lib: bytes, analyzer: Path) -> dict:
             located[name] = oracle._find_unique_executable_code(lib, identity, code)
         except ValueError as exc:
             rejected[name] = str(exc)
-    normal = {name: record[0] + pending[name][1] for name, record in located.items()}
-    multiplicity = Counter(normal.values())
+    independent = dict(located)
+    entry_owners = {}
+    for name, record in independent.items():
+        for offset in set(entry_offsets[name].values()):
+            entry_owners.setdefault(record[0] + offset, set()).add(name)
     for name, (_, _, code) in pending.items():
         if name in located:
             continue
-        anchors = {normal[t] for t in _printed_calls(log, name)
-                   if t in normal and multiplicity[normal[t]] == 1}
-        if len(anchors) != 1:
+        callees = {t for t in _printed_calls(log, name) if t in independent}
+        if len(callees) != 1:
+            continue
+        callee, = callees
+        anchors = frozenset(independent[callee][0] + offset for offset in entry_offsets[callee].values()
+                            if len(entry_owners[independent[callee][0] + offset]) == 1)
+        if not anchors:
             continue
         try:
-            located[name] = oracle._find_unique_executable_code(lib, identity, code, anchors.pop())
+            located[name] = oracle._find_unique_executable_code(lib, identity, code, anchors)
             del rejected[name]
         except ValueError as exc:
             rejected[name] = str(exc)
@@ -101,13 +112,23 @@ def build_inventory(log: str, lib: bytes, analyzer: Path) -> dict:
                 raise ValueError("shared normal entry in compiler log")
             graph = oracle._run_machine_code_analyzer(analyzer, code, va)
             evidence = oracle._compiler_call_evidence(log, machine, va, graph)
+            family = oracle._compiler_entry_family(log, machine, va)
         except ValueError as exc:
             rejected[name] = str(exc)
             continue
         functions[name] = dict(
             caller_va=va, normal_entry_va=va + start, size=len(code),
             fingerprint=oracle._fnv1a64(code), locator=locator, evidence=evidence,
+            **family,
         )
+
+    # Alias identities of one Function are supported. A physical entry shared
+    # by distinct compiler Functions remains ambiguous even when a printed
+    # call names one of them.
+    entry_owners = {}
+    for name, (va, _, _) in located.items():
+        for offset in set(entry_offsets[name].values()):
+            entry_owners.setdefault(va + offset, set()).add(name)
 
     # Source-map ranges can split a single inlining across several intervals.
     # Keep the exact intervals and stacks, never infer distinct invocations.
@@ -117,12 +138,20 @@ def build_inventory(log: str, lib: bytes, analyzer: Path) -> dict:
         evidence = row["evidence"]
         for call in evidence["direct_calls"] or []:
             target = functions.get(call["printed_target"])
+            call["target_entry_kinds"] = []
             if target is None:
                 call["relation"] = "unknown"
-            elif target["normal_entry_va"] != call["target_va"]:
-                call["relation"] = "normal_entry_mismatch"
             else:
-                call["relation"] = "matched_normal_entry"
+                kinds = [kind for kind, va in target["entry_points"].items() if va == call["target_va"]]
+                call["target_entry_kinds"] = kinds
+                if not kinds:
+                    call["relation"] = "normal_entry_mismatch"
+                    continue
+                if len(entry_owners[call["target_va"]]) != 1:
+                    call["relation"] = "ambiguous_entry"
+                    continue
+                # Keep the original relation for existing normal-entry readers.
+                call["relation"] = "matched_normal_entry" if "default" in kinds else "matched_entry"
                 callers.setdefault(call["printed_target"], []).append(dict(
                     caller=name, offset=call["offset"], return_va=row["caller_va"] + call["offset"] + 4,
                 ))
@@ -149,15 +178,20 @@ def _fixture_sites(inventory: dict) -> list[dict]:
         evidence = source["evidence"]
         stack = [name]
         target_va = 0
+        target_entry_kinds = []
         if name in ("hookPlanDirect", "hookPlanOptimized"):
             if not evidence["direct_calls"] or evidence["inline_ranges"] is None:
                 raise ValueError(f"{name}: missing call or source map")
             call, = evidence["direct_calls"]
             offset = call["offset"]
-            if (call["printed_target"] != prefix + "hookPlanAlias"
-                    or call["relation"] != "matched_normal_entry"):
+            kinds = call.get("target_entry_kinds")
+            matched = (call["relation"] == "matched_normal_entry" if kinds is None else
+                       call["relation"] in ("matched_normal_entry", "matched_entry")
+                       and bool({"default", "unchecked"}.intersection(kinds)))
+            if call["printed_target"] != prefix + "hookPlanAlias" or not matched:
                 raise ValueError(f"{name}: compiler/ELF target mismatch")
             target_va = call["target_va"]
+            target_entry_kinds = call.get("target_entry_kinds", ["default"])
             frames = [span["frames"] for span in evidence["inline_ranges"]
                       if span["start"] <= offset < span["end_exclusive"]]
             if frames:
@@ -181,7 +215,8 @@ def _fixture_sites(inventory: dict) -> list[dict]:
         rows.append(dict(kind=kind, build_id=inventory["build_id"], snapshot=inventory["snapshot"],
                          caller=name, va=source["caller_va"], size=source["size"],
                          fingerprint=source["fingerprint"], offset=offset, target_va=target_va,
-                         frames=stack, evidence=evidence))
+                         frames=stack, evidence=evidence,
+                         target_entry_kinds=target_entry_kinds))
     return rows
 
 

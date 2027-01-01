@@ -42,8 +42,8 @@ constexpr uint64_t kMaxClassFunctions = 1ULL << 20;
 // Stable owner ids share one uint32_t namespace. Ordinary Classes use their
 // ClassTable slot id. Top-level Classes are not required to have a ClassTable
 // slot, so reserve bit 31 and encode their ObjectStore.libraries slot.
-// Deferred implicit/synthetic Functions may not occur in Class.functions at
-// all; reserve bit 30 for an InstructionsTable loading-unit identity and pair
+// Retained AOT Functions may not occur in Class.functions at all; reserve
+// bit 30 for an InstructionsTable loading-unit identity and pair
 // it with code_objects[index]. Current VM class ids are bounded by
 // class_id_tag_bits (20 in supported profiles), leaving all three namespaces
 // disjoint by construction.
@@ -81,7 +81,7 @@ std::optional<uint32_t> StableTopLevelOwnerId(uint64_t library_index) {
 }
 
 std::optional<uint32_t> StableInstructionsTableOwnerId(uint32_t loading_unit_id) {
-    if (loading_unit_id <= 1 || loading_unit_id >= kInstructionsTableOwnerIdBit) {
+    if (loading_unit_id == 0 || loading_unit_id >= kInstructionsTableOwnerIdBit) {
         return std::nullopt;
     }
     return kInstructionsTableOwnerIdBit | loading_unit_id;
@@ -616,14 +616,37 @@ bool IsClosureFunction(const ProcessMemoryReader& reader, const DartPlantLiveVmP
            IsClosureFunctionKind(profile.profile_version, kind);
 }
 
+bool DisambiguateFunctionName(const DartPlantLiveVmProfile& profile, uint32_t kind, char* name,
+                              size_t capacity) {
+    const RuntimeProfileRecord* runtime_profile =
+        FindRuntimeProfileByVersion(profile.profile_version);
+    if (runtime_profile == nullptr || name == nullptr || capacity == 0) return false;
+    if (kind != runtime_profile->function_kind.implicit_closure) return true;
+    // FunctionPrintNameHelper(disambiguate_names) gives an implicit closure
+    // the tear-off prefix. Its raw Function.name is also its parent's name;
+    // using that alone would merge two independent Function identities.
+    constexpr std::string_view prefix = "[tear-off] ";
+    const size_t length = std::strlen(name);
+    if (prefix.size() >= capacity || length >= capacity - prefix.size()) return false;
+    std::memmove(name + prefix.size(), name, length + 1);
+    std::memcpy(name, prefix.data(), prefix.size());
+    return true;
+}
+
 bool FunctionNameMatches(const ProcessMemoryReader& reader, const DartPlantLiveVmProfile& profile,
                          uint64_t heap_base, uint64_t tagged_function, const char* expected_name) {
     if (expected_name == nullptr || expected_name[0] == '\0') return true;
     uint64_t tagged_name = 0;
+    uint32_t kind_tag = 0;
+    uint32_t kind = 0;
     char name[DARTPLANT_LIVE_VM_FUNCTION_NAME_MAX] = {};
     return ReadCompressedObject(reader, Untag(profile, tagged_function), profile,
                                 profile.function_name_offset, heap_base, &tagged_name) &&
            ReadDartString(reader, profile, tagged_name, name, sizeof(name)) &&
+           reader.Read(Untag(profile, tagged_function) + profile.function_kind_tag_offset,
+                       &kind_tag) &&
+           DecodeFunctionKind(profile, kind_tag, &kind) &&
+           DisambiguateFunctionName(profile, kind, name, sizeof(name)) &&
            std::strcmp(name, expected_name) == 0;
 }
 
@@ -1108,6 +1131,10 @@ bool CollectProvenLiveFunction(const ProcessMemoryReader& reader,
     }
 
     const bool closure_call_entry_only = IsClosureFunctionKind(profile.profile_version, kind);
+    if (!DisambiguateFunctionName(profile, kind, collected.info.function_name,
+                                  sizeof(collected.info.function_name))) {
+        return FailFunctionCollection(out_stage, "function-fields");
+    }
     uint64_t code_owner = 0;
     const uintptr_t code_address = Untag(profile, collected.info.code);
     ObjectFieldWindow code_fields;
@@ -1224,13 +1251,16 @@ bool CollectProvenLiveFunction(const ProcessMemoryReader& reader,
     return true;
 }
 
-bool CollectFunctionsInClass(
-    const ProcessMemoryReader& reader, const DartPlantLiveVmProfile& profile, uint64_t heap_base,
-    uint64_t tagged_class, uint32_t owner_class_id, bool is_top_level,
-    const DartPlantFlutterSnapshotInfo& root_snapshot,
-    std::span<const LiveVmInstructionImage> images, LiveLibraryUriCache* library_uri_cache,
-    std::unordered_set<uint64_t>* seen_functions, std::vector<CollectedLiveFunction>* functions,
-    uint32_t* skipped_function_count, uint32_t* function_rejection_logs, const char** out_stage) {
+bool CollectFunctionsInClass(const ProcessMemoryReader& reader,
+                             const DartPlantLiveVmProfile& profile, uint64_t heap_base,
+                             uint64_t tagged_class, uint32_t owner_class_id, bool is_top_level,
+                             const DartPlantFlutterSnapshotInfo& root_snapshot,
+                             std::span<const LiveVmInstructionImage> images,
+                             LiveLibraryUriCache* library_uri_cache,
+                             std::unordered_map<uint64_t, size_t>* seen_functions,
+                             std::vector<CollectedLiveFunction>* functions,
+                             uint32_t* skipped_function_count, uint32_t* function_rejection_logs,
+                             const char** out_stage) {
     if (out_stage != nullptr) *out_stage = "class-cid";
     uint32_t class_object_cid = 0;
     if (library_uri_cache == nullptr || seen_functions == nullptr || functions == nullptr ||
@@ -1313,7 +1343,7 @@ bool CollectFunctionsInClass(
                             profile.code_instructions_length_offset);
                     }
                 } else {
-                    seen_functions->insert(function);
+                    seen_functions->emplace(function, functions->size() - 1);
                 }
                 return ArrayVisitDecision::kContinue;
             })) {
@@ -1362,28 +1392,33 @@ bool ResolveFunctionOwnerSlot(const ProcessMemoryReader& reader,
     return visited && found;
 }
 
-bool CollectDeferredFunction(
+bool CollectCodeOwnerFunction(
     const ProcessMemoryReader& reader, const DartPlantLiveVmProfile& profile, uint64_t heap_base,
     uint64_t function, uint64_t expected_code, const LiveVmInstructionImage& target_image,
     const DartPlantFlutterSnapshotInfo& root_snapshot,
     std::span<const LiveVmInstructionImage> images,
     const std::unordered_map<uint64_t, uint32_t>& class_ids_by_object, uint32_t fallback_owner_id,
     uint32_t fallback_owner_index, LiveLibraryUriCache* library_uri_cache,
-    std::unordered_set<uint64_t>* seen_functions, std::vector<CollectedLiveFunction>* functions,
-    const char** out_stage) {
+    std::unordered_map<uint64_t, size_t>* seen_functions,
+    std::vector<CollectedLiveFunction>* functions, const char** out_stage) {
     if (out_stage != nullptr) *out_stage = "function-cid";
     if (library_uri_cache == nullptr || seen_functions == nullptr || functions == nullptr ||
         !RequireCid(reader, profile, function, profile.cid_function)) {
         return false;
     }
-    if (seen_functions->contains(function)) {
-        const auto found = std::find_if(functions->begin(), functions->end(),
-                                        [function](const CollectedLiveFunction& existing) {
-                                            return existing.info.function == function;
-                                        });
-        if (found == functions->end() || found->info.code != expected_code ||
-            found->info.runtime_image_id != target_image.runtime_image_id ||
-            found->info.loading_unit_id != target_image.loading_unit_id) {
+    const auto existing = seen_functions->find(function);
+    if (existing != seen_functions->end()) {
+        if (existing->second >= functions->size()) {
+            return FailFunctionCollection(out_stage, "duplicate-index-conflict");
+        }
+        const auto& found = (*functions)[existing->second].info;
+        if (found.function != function || found.code != expected_code ||
+            found.runtime_image_id != target_image.runtime_image_id ||
+            found.loading_unit_id != target_image.loading_unit_id ||
+            found.runtime_image_incarnation_epoch != target_image.runtime_image_incarnation_epoch ||
+            found.engine_incarnation_epoch != target_image.engine_incarnation_epoch ||
+            found.isolate_group_incarnation_epoch != target_image.isolate_group_incarnation_epoch ||
+            found.runtime_generation != target_image.runtime_generation) {
             return FailFunctionCollection(out_stage, "duplicate-image-conflict");
         }
         if (out_stage != nullptr) *out_stage = "already-covered";
@@ -1419,8 +1454,8 @@ bool CollectDeferredFunction(
     uint32_t owner_class_id = 0;
     uint32_t owner_function_index = UINT32_MAX;
     // Prefer the semantic Class.functions slot whenever Dart publishes one.
-    // Some deferred implicit/synthetic Functions are Code.owner values but do
-    // not occur in Class.functions. For those, the source-verified
+    // PRODUCT may drop Class.functions while retaining Code.owner Functions.
+    // For those, the source-verified
     // InstructionsTable.code_objects[index] relation is the durable slot:
     // EndInstructions() appends one table per loaded unit and SetCodeAt()
     // fills the fixed index while deserializing that image.
@@ -1448,14 +1483,233 @@ bool CollectDeferredFunction(
                                    images, functions, out_stage)) {
         return false;
     }
-    if (functions->size() != before + 1 ||
+    if (functions->size() != before + 1 || functions->back().info.code != expected_code ||
         functions->back().info.runtime_image_id != target_image.runtime_image_id ||
         functions->back().info.loading_unit_id != target_image.loading_unit_id) {
         functions->resize(before);
-        return FailFunctionCollection(out_stage, "deferred-image");
+        return FailFunctionCollection(out_stage, "code-owner-image");
     }
-    seen_functions->insert(function);
+    seen_functions->emplace(function, functions->size() - 1);
     return true;
+}
+
+enum class InstructionsTableCollection {
+    kUnavailable,
+    kCollected,
+    kInvalid,
+};
+
+// EndInstructions() publishes one VM-maintained table per deserialized AOT
+// image. This includes the root image: PRODUCT DropFunctions() may clear an
+// entire Class.functions array while its retained Functions remain Code.owner
+// values in this table. All table and Code fields belong to the independently
+// selected live-function-index capability, including on the deferred path.
+InstructionsTableCollection CollectInstructionsTableFunctions(
+    const ProcessMemoryReader& reader, const RuntimeProfileRecord& live_index_profile_record,
+    const DartPlantLiveVmContext& context, const LiveVmInstructionImage& image,
+    const DartPlantFlutterSnapshotInfo& root_snapshot,
+    std::span<const LiveVmInstructionImage> images,
+    const std::unordered_map<uint64_t, uint32_t>& class_ids_by_object,
+    std::unordered_map<uint64_t, size_t>* seen_functions,
+    std::vector<CollectedLiveFunction>* functions, uint32_t* skipped_function_count) {
+    const auto& profile = live_index_profile_record.live_vm;
+    const auto& layout = live_index_profile_record.instructions_table;
+    const auto table_owner_id = StableInstructionsTableOwnerId(image.loading_unit_id);
+    if (seen_functions == nullptr || functions == nullptr || skipped_function_count == nullptr ||
+        !table_owner_id.has_value()) {
+        return InstructionsTableCollection::kInvalid;
+    }
+    if (layout.object_store_offset == 0 || layout.cid == 0 || layout.code_objects_offset == 0) {
+        return InstructionsTableCollection::kUnavailable;
+    }
+
+    uint64_t tables = 0;
+    if (!reader.Read(static_cast<uintptr_t>(context.object_store) + layout.object_store_offset,
+                     &tables)) {
+        return InstructionsTableCollection::kInvalid;
+    }
+    // A VM without a published table still permits the existing bounded
+    // Class.functions/base_objects paths. A present malformed table never
+    // falls back after accepting a prefix of its Code owners.
+    if (tables == 0) return InstructionsTableCollection::kUnavailable;
+    uint32_t tables_cid = 0;
+    if (!ReadCid(reader, profile, tables, &tables_cid)) {
+        return InstructionsTableCollection::kInvalid;
+    }
+    if (tables_cid == live_index_profile_record.function_type.cid_null) {
+        return InstructionsTableCollection::kUnavailable;
+    }
+    if (tables_cid != profile.cid_growable_object_array) {
+        return InstructionsTableCollection::kInvalid;
+    }
+    const uintptr_t growable = Untag(profile, tables);
+    uint64_t table_count = 0;
+    uint64_t table_data = 0;
+    uint64_t table_capacity = 0;
+    if (!ReadPositiveCompressedSmi(reader, growable + profile.growable_object_array_length_offset,
+                                   profile, &table_count) ||
+        table_count > kMaxClassFunctions ||
+        !ReadCompressedObject(reader, growable, profile, profile.growable_object_array_data_offset,
+                              context.heap_base, &table_data) ||
+        !RequireCid(reader, profile, table_data, profile.cid_array) ||
+        !ReadArrayLength(reader, profile, table_data, &table_capacity) ||
+        table_capacity < table_count || table_capacity > kMaxClassFunctions) {
+        return InstructionsTableCollection::kInvalid;
+    }
+
+    const uint64_t image_start = image.snapshot.isolate_instructions_runtime;
+    const uint64_t image_size = image.snapshot.isolate_instructions_size;
+    if (image_size == 0 || image_start > UINT64_MAX - image_size) {
+        return InstructionsTableCollection::kInvalid;
+    }
+    const uint64_t image_end = image_start + image_size;
+    uint64_t matching_table = 0;
+    uint64_t matching_start = 0;
+    uint64_t matching_end = 0;
+    for (uint64_t table_index = 0; table_index < table_count; ++table_index) {
+        uint64_t table = 0;
+        if (!ReadArrayElement(reader, profile, context.heap_base, table_data, table_index,
+                              &table) ||
+            !RequireCid(reader, profile, table, layout.cid)) {
+            return InstructionsTableCollection::kInvalid;
+        }
+        const uintptr_t table_address = Untag(profile, table);
+        uint64_t start_pc = 0;
+        uint64_t end_pc = 0;
+        if (layout.instance_size == 0 || !reader.Contains(table_address, layout.instance_size) ||
+            !reader.Read(table_address + layout.start_pc_offset, &start_pc) ||
+            !reader.Read(table_address + layout.end_pc_offset, &end_pc) || start_pc >= end_pc) {
+            return InstructionsTableCollection::kInvalid;
+        }
+        if (end_pc <= image_start || start_pc >= image_end) continue;
+        uint64_t table_va = 0;
+        if (matching_table != 0 || ResolveRuntimeInstructionImage(
+                                       images, start_pc, end_pc - start_pc, &table_va) != &image) {
+            return InstructionsTableCollection::kInvalid;
+        }
+        matching_table = table;
+        matching_start = start_pc;
+        matching_end = end_pc;
+    }
+    if (matching_table == 0) return InstructionsTableCollection::kUnavailable;
+
+    const uintptr_t table_address = Untag(profile, matching_table);
+    uint64_t code_objects = 0;
+    uint64_t table_length = 0;
+    uint64_t code_count = 0;
+    if (!reader.Read(table_address + layout.code_objects_offset, &code_objects) ||
+        !RequireCid(reader, profile, code_objects, profile.cid_array) ||
+        !reader.Read(table_address + layout.length_offset, &table_length) ||
+        table_length > kMaxClassFunctions ||
+        !ReadArrayLength(reader, profile, code_objects, &code_count) ||
+        code_count != table_length) {
+        return InstructionsTableCollection::kInvalid;
+    }
+
+    LiveLibraryUriCache library_uri_cache;
+    const RawObjectLayout* raw = FindRawObjectLayout(profile.profile_version);
+    if (raw == nullptr) return InstructionsTableCollection::kInvalid;
+    std::unordered_set<uint64_t> seen_codes;
+    seen_codes.reserve(static_cast<size_t>(code_count));
+    uint64_t previous_payload_end = 0;
+    uint32_t accepted = 0;
+    const bool valid = VisitArrayRawElements(
+        reader, profile, code_objects, kMaxClassFunctions,
+        [&](uint64_t code_index, uint32_t compressed) {
+            const auto reject_code = [&](const char* stage) {
+                LogLiveIndex("InstructionsTable Code rejected unit=%u index=%llu stage=%s",
+                             image.loading_unit_id, static_cast<unsigned long long>(code_index),
+                             stage);
+                return ArrayVisitDecision::kFail;
+            };
+            if ((compressed & raw->smi_tag_mask) != raw->heap_object_tag) {
+                return reject_code("code-tag");
+            }
+            const uint64_t code = DecompressObject(context.heap_base, compressed);
+            if (!RequireCid(reader, profile, code, profile.cid_code) ||
+                !seen_codes.insert(code).second) {
+                return reject_code("code-cid-or-duplicate");
+            }
+            uint64_t entry = 0;
+            uint64_t monomorphic_entry = 0;
+            uint32_t code_size = 0;
+            uint64_t function = 0;
+            const uintptr_t code_address = Untag(profile, code);
+            if (!reader.Read(code_address + profile.code_entry_point_offset, &entry) ||
+                !reader.Read(code_address + profile.code_monomorphic_entry_point_offset,
+                             &monomorphic_entry) ||
+                !reader.Read(code_address + profile.code_instructions_length_offset, &code_size) ||
+                !reader.Read(code_address + profile.code_owner_offset, &function)) {
+                return reject_code("code-fields");
+            }
+            AotCodePayloadRange payload{};
+            uint64_t payload_va = 0;
+            if (!ComputeAotCodePayloadRange(profile.profile_version, entry, monomorphic_entry,
+                                            code_size, &payload) ||
+                payload.start < matching_start || payload.end > matching_end ||
+                ResolveRuntimeInstructionImage(images, payload.start, code_size, &payload_va) !=
+                    &image) {
+                return reject_code("code-payload");
+            }
+            // ReadInstructions()/EndInstructions() use physical payload order
+            // to assign each Code its length. Reordered/overlapping members
+            // cannot provide a stable InstructionsTable slot receipt.
+            if (code_index != 0 && payload.start < previous_payload_end) {
+                return reject_code("code-payload-order");
+            }
+            previous_payload_end = payload.end;
+            // PRODUCT DropFunctions() may serialize Code.owner as the
+            // dropped owner's class-id Smi instead of retaining a Function.
+            // The Code range still participates in table ordering, but this
+            // replacement carries no live Function identity to enumerate.
+            if ((function & raw->smi_tag_mask) == raw->smi_tag) {
+                return ArrayVisitDecision::kContinue;
+            }
+            uint32_t owner_cid = 0;
+            if (!ReadCid(reader, profile, function, &owner_cid)) return reject_code("owner-cid");
+            // Allocation/type-test stubs and other VM Code owners are valid
+            // table members. They do not imply a missing Dart Function.
+            if (owner_cid != profile.cid_function) return ArrayVisitDecision::kContinue;
+            uint64_t function_code = 0;
+            if (!ReadCompressedObject(reader, Untag(profile, function), profile,
+                                      profile.function_code_offset, context.heap_base,
+                                      &function_code) ||
+                function_code != code) {
+                return reject_code("function-code-roundtrip");
+            }
+            const char* stage = "unknown";
+            if (CollectCodeOwnerFunction(reader, profile, context.heap_base, function, code, image,
+                                         root_snapshot, images, class_ids_by_object,
+                                         *table_owner_id, static_cast<uint32_t>(code_index),
+                                         &library_uri_cache, seen_functions, functions, &stage)) {
+                ++accepted;
+            } else {
+                // Names, owning Class/Library metadata and Function fields may
+                // be unavailable independently of a retained Code object. A
+                // contradicted Code/entry/image proof is a malformed table
+                // member and must not publish the preceding valid prefix.
+                const std::string_view failure = stage;
+                if (failure != "function-cid" && failure != "function-owner" &&
+                    failure != "function-library" && failure != "class-name" &&
+                    failure != "function-fields") {
+                    return reject_code(stage);
+                }
+                ++*skipped_function_count;
+                if (*skipped_function_count <= 20) {
+                    LogLiveIndex(
+                        "Code owner function rejected unit=%u index=%llu code=0x%llx "
+                        "function=0x%llx stage=%s",
+                        image.loading_unit_id, static_cast<unsigned long long>(code_index),
+                        static_cast<unsigned long long>(code),
+                        static_cast<unsigned long long>(function), stage);
+                }
+            }
+            return ArrayVisitDecision::kContinue;
+        });
+    if (!valid) return InstructionsTableCollection::kInvalid;
+    LogLiveIndex("unit id=%u instructions_table_codes=%llu functions=%u", image.loading_unit_id,
+                 static_cast<unsigned long long>(code_count), accepted);
+    return InstructionsTableCollection::kCollected;
 }
 
 bool CollectDeferredLoadingUnitFunctions(
@@ -1465,8 +1719,8 @@ bool CollectDeferredLoadingUnitFunctions(
     std::span<const LiveVmInstructionImage> images,
     std::span<const uint64_t> target_runtime_image_ids,
     const std::unordered_map<uint64_t, uint32_t>& class_ids_by_object,
-    std::unordered_set<uint64_t>* seen_functions, std::vector<CollectedLiveFunction>* functions,
-    uint32_t* skipped_function_count) {
+    std::unordered_map<uint64_t, size_t>* seen_functions,
+    std::vector<CollectedLiveFunction>* functions, uint32_t* skipped_function_count) {
     if (images.size() <= 1) return true;
     if (seen_functions == nullptr || functions == nullptr || skipped_function_count == nullptr) {
         return false;
@@ -1543,140 +1797,14 @@ bool CollectDeferredLoadingUnitFunctions(
             continue;
         }
 
-        // In bare-instructions AOT, Dart publishes one InstructionsTable for
-        // the root image and appends one table for every deserialized deferred
-        // image. Its code_objects array is already the exact VM-maintained Code
-        // set for that instruction image. Prefer it over classifying every
-        // LoadingUnit.base_objects slot by CID; retain the base-object walk as
-        // a conservative fallback if the table cannot be proven uniquely.
-        const auto& instructions_table = deferred_profile_record.instructions_table;
-        bool used_instructions_table = false;
-        if (instructions_table.object_store_offset != 0 && instructions_table.cid != 0 &&
-            instructions_table.code_objects_offset != 0) {
-            uint64_t tables = 0;
-            if (reader.Read(static_cast<uintptr_t>(context.object_store) +
-                                instructions_table.object_store_offset,
-                            &tables) &&
-                RequireCid(reader, profile, tables, profile.cid_growable_object_array)) {
-                const uintptr_t growable = Untag(profile, tables);
-                uint64_t table_count = 0;
-                uint64_t table_data = 0;
-                if (ReadPositiveCompressedSmi(
-                        reader, growable + profile.growable_object_array_length_offset, profile,
-                        &table_count) &&
-                    table_count <= kMaxClassFunctions &&
-                    ReadCompressedObject(reader, growable, profile,
-                                         profile.growable_object_array_data_offset,
-                                         context.heap_base, &table_data)) {
-                    uint64_t matching_table = 0;
-                    uint32_t matching_table_count = 0;
-                    const uint64_t image_start = image.snapshot.isolate_instructions_runtime;
-                    const uint64_t image_end =
-                        image_start + image.snapshot.isolate_instructions_size;
-                    if (image_end >= image_start) {
-                        for (uint64_t table_index = 0; table_index < table_count; ++table_index) {
-                            uint64_t table = 0;
-                            if (!ReadArrayElement(reader, profile, context.heap_base, table_data,
-                                                  table_index, &table) ||
-                                !RequireCid(reader, profile, table, instructions_table.cid)) {
-                                continue;
-                            }
-                            const uintptr_t table_address = Untag(profile, table);
-                            uint64_t start_pc = 0;
-                            uint64_t end_pc = 0;
-                            if (!reader.Read(table_address + instructions_table.start_pc_offset,
-                                             &start_pc) ||
-                                !reader.Read(table_address + instructions_table.end_pc_offset,
-                                             &end_pc) ||
-                                start_pc >= end_pc || start_pc < image_start ||
-                                end_pc > image_end) {
-                                continue;
-                            }
-                            matching_table = table;
-                            ++matching_table_count;
-                        }
-                    }
-
-                    if (matching_table_count == 1) {
-                        const uintptr_t table_address = Untag(profile, matching_table);
-                        const auto table_owner_id =
-                            StableInstructionsTableOwnerId(image.loading_unit_id);
-                        uint64_t code_objects_array = 0;
-                        uint64_t table_length = 0;
-                        uint64_t code_object_count = 0;
-                        if (table_owner_id.has_value() &&
-                            reader.Read(table_address + instructions_table.code_objects_offset,
-                                        &code_objects_array) &&
-                            RequireCid(reader, profile, code_objects_array, profile.cid_array) &&
-                            reader.Read(table_address + instructions_table.length_offset,
-                                        &table_length) &&
-                            table_length <= kMaxClassFunctions &&
-                            ReadArrayLength(reader, profile, code_objects_array,
-                                            &code_object_count) &&
-                            code_object_count == table_length) {
-                            uint32_t accepted = 0;
-                            uint32_t code_objects = 0;
-                            bool table_valid = true;
-                            for (uint64_t code_index = 0; code_index < code_object_count;
-                                 ++code_index) {
-                                uint64_t code = 0;
-                                if (!ReadArrayElement(reader, profile, context.heap_base,
-                                                      code_objects_array, code_index, &code) ||
-                                    !RequireCid(reader, profile, code, profile.cid_code)) {
-                                    table_valid = false;
-                                    break;
-                                }
-                                ++code_objects;
-                                uint64_t entry = 0;
-                                uint64_t entry_va = 0;
-                                if (!reader.Read(
-                                        Untag(profile, code) + profile.code_entry_point_offset,
-                                        &entry) ||
-                                    ResolveRuntimeInstructionImage(images, entry, 4, &entry_va) !=
-                                        &image) {
-                                    table_valid = false;
-                                    break;
-                                }
-                                uint64_t function = 0;
-                                if (!reader.Read(Untag(profile, code) + profile.code_owner_offset,
-                                                 &function) ||
-                                    !RequireCid(reader, profile, function, profile.cid_function)) {
-                                    ++*skipped_function_count;
-                                    continue;
-                                }
-                                const char* stage = "unknown";
-                                if (CollectDeferredFunction(
-                                        reader, live_index_profile_record.live_vm,
-                                        context.heap_base, function, code, image, root_snapshot,
-                                        images, class_ids_by_object, *table_owner_id,
-                                        static_cast<uint32_t>(code_index), &library_uri_cache,
-                                        seen_functions, functions, &stage)) {
-                                    ++accepted;
-                                } else {
-                                    ++*skipped_function_count;
-                                    if (*skipped_function_count <= 20) {
-                                        LogLiveIndex(
-                                            "deferred function rejected unit=%u index=%llu "
-                                            "code=0x%llx function=0x%llx stage=%s",
-                                            image.loading_unit_id,
-                                            static_cast<unsigned long long>(code_index),
-                                            static_cast<unsigned long long>(code),
-                                            static_cast<unsigned long long>(function), stage);
-                                    }
-                                }
-                            }
-                            if (table_valid) {
-                                LogLiveIndex(
-                                    "deferred unit id=%u instructions_table_codes=%u functions=%u",
-                                    image.loading_unit_id, code_objects, accepted);
-                                used_instructions_table = true;
-                            }
-                        }
-                    }
-                }
-            }
+        const auto table_result = CollectInstructionsTableFunctions(
+            reader, live_index_profile_record, context, image, root_snapshot, images,
+            class_ids_by_object, seen_functions, functions, skipped_function_count);
+        if (table_result == InstructionsTableCollection::kInvalid) {
+            LogLiveIndex("deferred InstructionsTable rejected id=%u", image.loading_unit_id);
+            return false;
         }
-        if (used_instructions_table) continue;
+        if (table_result == InstructionsTableCollection::kCollected) continue;
 
         uint32_t base_objects_cid = 0;
         uint64_t base_object_count = 0;
@@ -1744,7 +1872,7 @@ bool CollectDeferredLoadingUnitFunctions(
                     continue;
                 }
                 const char* stage = "unknown";
-                if (CollectDeferredFunction(
+                if (CollectCodeOwnerFunction(
                         reader, live_index_profile_record.live_vm, context.heap_base, function,
                         code, image, root_snapshot, images, class_ids_by_object, 0, UINT32_MAX,
                         &library_uri_cache, seen_functions, functions, &stage)) {
@@ -1787,7 +1915,7 @@ bool CollectAllLiveFunctions(const ProcessMemoryReader& reader,
     const auto& profile = profile_record.live_vm;
     functions->clear();
     uint32_t skipped = 0;
-    std::unordered_set<uint64_t> seen_functions;
+    std::unordered_map<uint64_t, size_t> seen_functions;
 
     const uint64_t max_cids = MaxCidCount(profile);
     uint64_t num_cids = 0;
@@ -1962,6 +2090,16 @@ bool CollectAllLiveFunctions(const ProcessMemoryReader& reader,
                      static_cast<unsigned long long>(library_count),
                      static_cast<unsigned long long>(library_data_length));
         return false;
+    }
+
+    for (const auto& image : images) {
+        if (image.loading_unit_id != 1) continue;
+        if (CollectInstructionsTableFunctions(
+                reader, profile_record, context, image, root_snapshot, images, class_ids_by_object,
+                &seen_functions, functions, &skipped) == InstructionsTableCollection::kInvalid) {
+            LogLiveIndex("root InstructionsTable traversal failed profile=%s", profile.name);
+            return false;
+        }
     }
 
     const RuntimeProfileRecord& deferred_profile =
@@ -3275,7 +3413,7 @@ DartPlantStatus CollectLiveVmDeferredFunctionSnapshotRecordsForImages(
             "library owner identity array is inconsistent for deferred Function delta");
     }
 
-    std::unordered_set<uint64_t> seen_functions;
+    std::unordered_map<uint64_t, size_t> seen_functions;
     std::vector<CollectedLiveFunction> functions;
     uint32_t skipped = 0;
     const auto started = std::chrono::steady_clock::now();
@@ -3453,6 +3591,8 @@ extern "C" DartPlantStatus dartplant_live_vm_probe_invocation(
 
     const uintptr_t function = dartplant::Untag(profile, info.function);
     uint64_t function_name = 0;
+    uint32_t function_kind_tag = 0;
+    uint32_t function_kind = 0;
     uint64_t function_owner = 0;
     uint64_t function_code = 0;
     if (!reader.Read(function + profile.function_entry_point_offset, &info.function_entry_point) ||
@@ -3469,7 +3609,11 @@ extern "C" DartPlantStatus dartplant_live_vm_probe_invocation(
                                              &info.selected_entry_point) ||
         info.selected_entry_point != target_entry ||
         !dartplant::ReadDartString(reader, profile, function_name, info.function_name,
-                                   sizeof(info.function_name))) {
+                                   sizeof(info.function_name)) ||
+        !reader.Read(function + profile.function_kind_tag_offset, &function_kind_tag) ||
+        !dartplant::DecodeFunctionKind(profile, function_kind_tag, &function_kind) ||
+        !dartplant::DisambiguateFunctionName(profile, function_kind, info.function_name,
+                                             sizeof(info.function_name))) {
         return dartplant::FailProbe("Function selected-entry/name semantic validation failed");
     }
 

@@ -22,6 +22,7 @@ try:
         METHOD_SCENARIOS,
         RUNTIME_SCENARIOS,
         FixtureRunWindow,
+        framework_back_checks,
         select_fixture_run_window,
         is_method_test,
         required_scenarios,
@@ -37,6 +38,7 @@ except ImportError:
         METHOD_SCENARIOS,
         RUNTIME_SCENARIOS,
         FixtureRunWindow,
+        framework_back_checks,
         select_fixture_run_window,
         is_method_test,
         required_scenarios,
@@ -159,6 +161,11 @@ class Analysis:
                     case["target"] = hook_plan.target_receipt(name, case["native"] or [])
                 elif name == "hook_plan_async":
                     case["tickets"] = hook_plan.ticket_receipts(case["native"] or [])
+                elif name == "framework_back":
+                    case["framework_hook"] = (hook_plan.framework_back_receipt(case["native"] or [])
+                                              if self.flutter == "3.44.1" else None)
+                    case["hook_scope"] = ((case["receipt"] or {}).get("hook_scope", "not_established")
+                                          if self.flutter == "3.44.1" else "channel_behavior")
             result.update(hook_plan.path_coverage(result["scenarios"]))
         functions = hook_plan.function_coverage(result, verified)
         if functions:
@@ -175,6 +182,8 @@ class Analysis:
         scenario_names = {f"Scenario {name}" for name in required}
         dart_names = {f"Scenario {name}" for name in METHOD_SCENARIOS}
         plan_names = {f"Scenario {name}" for name in HOOK_PLAN_SCENARIOS}
+        if self.flutter == "3.44.1":
+            plan_names.add("Scenario framework_back")
         passed_names = {
             check.name
             for check in self.checks
@@ -483,19 +492,24 @@ def _behavior_passed(name: str, event: dict, native: list[str], flutter: str) ->
     fields = {"event", "name", "state", "scope", "checks"}
     expected = []
     if name == "framework_back":
-        policy = {"3.22.3": "first", "3.24.0": "first", "3.44.1": "all"}.get(flutter)
-        if not policy or event.get("observer_policy") != policy:
+        checks = framework_back_checks(flutter)
+        if checks is None:
+            return False
+        if flutter == "3.44.1":
+            return hook_plan.framework_back_passed(event, native)
+        if event.get("observer_policy") != "first":
             return False
         fields.add("observer_policy")
     elif name == "future_boundary":
         expected = ["op=63 step=0 pass=1"]
     elif name == "receiver_dispatch":
-        expected = [
-            "op=60 step=0 pass=1",
-            *(f"op=64 step={step} pass=1" for step in range(1, 8)),
-            "op=61 step=0 pass=1",
-            "op=62 step=0 pass=1",
-        ]
+        fields.update(("relation_scope", "abi_source", "complete_target_set"))
+        if (event.get("relation_scope") != "observed_exact_receiver"
+                or event.get("abi_source") != "artifact_assisted"
+                or event.get("complete_target_set") is not False
+                or not hook_plan.dispatch_target_set_passed(native)):
+            return False
+        expected = native
     proof = event.get("checks")
     return (set(event) == fields and event.get("scope") == scope and native == expected
             and isinstance(proof, dict) and set(proof) == set(checks)
@@ -520,6 +534,15 @@ def _check_scenarios(
                         and all(value is True for value in proof.values()))
             if name in BEHAVIOR_SCENARIOS:
                 return len(named) == 1 and _behavior_passed(name, event, aot_native.get(name, []), expected_flutter)
+            if name == "receiver_native_type":
+                return (len(named) == 1
+                        and hook_plan.receiver_native_type_passed(event, aot_native.get(name, [])))
+            if name == "receiver_native_subtype":
+                return (len(named) == 1
+                        and hook_plan.receiver_native_subtype_passed(event, aot_native.get(name, [])))
+            if name == "caller_direct_relations":
+                return (len(named) == 1
+                        and hook_plan.caller_direct_relations_passed(event, aot_native.get(name, [])))
             if name in HOOK_PLAN_SCENARIOS and (len(named) != 1 or "error" in event):
                 return False
             if name in AOT_SCENARIOS:
@@ -583,7 +606,8 @@ def _check_scenarios(
                        f"leaves={case.get('leaves')} exceptions={case.get('exceptions')}")
             if name == "aot_returns":
                 detail += f" source_branch_identity={case.get('source_branch_identity')}"
-        if not passed and (name in HOOK_PLAN_SCENARIOS or name in BEHAVIOR_SCENARIOS):
+        if not passed and (name in HOOK_PLAN_SCENARIOS or name in BEHAVIOR_SCENARIOS
+                           or name in ("receiver_native_type", "receiver_native_subtype", "caller_direct_relations")):
             if named:
                 detail += f" receipt={json.dumps(named[0], sort_keys=True)}"
             if name == "hook_plan" and plan_receipts:
@@ -858,7 +882,8 @@ def analyze(
     aot_native = hook_plan.aot_native_receipts(evidence_log)
     receipts = {}
     for name in required:
-        if name in BEHAVIOR_SCENARIOS or name in AOT_SCENARIOS or name == "hook_plan_async":
+        if (name in BEHAVIOR_SCENARIOS or name in AOT_SCENARIOS
+                or name in ("hook_plan_async", "receiver_native_type", "receiver_native_subtype", "caller_direct_relations")):
             matches = [event for event in events if event["event"] == "scenario" and event.get("name") == name]
             receipts[name] = matches[0] if len(matches) == 1 else None
     fixture_phase = _fixture_phase_receipt(evidence_log, events)
@@ -995,12 +1020,14 @@ def _markdown(analysis: Analysis) -> str:
                  if name in BEHAVIOR_SCENARIOS}
     if behaviors:
         lines.extend(["### Receiver, Future and framework behavior", "",
-                      "| Scenario | Scope | Observer policy | Behavior verified |",
-                      "| --- | --- | --- | --- |"])
+                      "| Scenario | Scope | Observer policy | Hook scope | Async scope | Behavior verified |",
+                      "| --- | --- | --- | --- | --- | --- |"])
         for name, case in behaviors.items():
             scope, _ = BEHAVIOR_SCENARIOS[name]
             policy = (case["receipt"] or {}).get("observer_policy", "–")
-            lines.append(f"| {name} | {scope} | {policy} | {case['behavior_verified']} |")
+            hook_scope = case.get("hook_scope", "–")
+            async_scope = (case["receipt"] or {}).get("async_scope", "–")
+            lines.append(f"| {name} | {scope} | {policy} | {hook_scope} | {async_scope} | {case['behavior_verified']} |")
         lines.append("")
     targets = {name: case["target"] for name, case in coverage.get("scenarios", {}).items()
                if "target" in case}

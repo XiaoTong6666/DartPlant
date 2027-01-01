@@ -66,6 +66,29 @@ current enumeration. `has_optional_parameters` is emitted so the runtime-side
 consumer can keep typed frames fail-closed until optional argument transport is
 implemented.
 
+For a lowered mixin member, pass the declaring library/class/member together
+with `--resolve-mixin-owner`. The producer records the anonymous class's
+implemented-type relationship and requires the copied member's private Name
+scope, source URI and source interval to match the declaration. The builder
+selects exactly one current owner from that proof and uses that generated
+member's own ABI metadata. The matching snapshot profile must independently
+name the declaring script. Generated records keep the exact snapshot-private
+class/member names, including private keys, for runtime identity checks.
+Missing or ambiguous relationships fail closed; generated class-name suffixes
+are never used to guess the owner.
+
+Headers also expose the compiler's implicit parameter count and whether mixin
+origin proof was required. These facts describe the exact compiler member;
+they do not claim a live `FunctionType` signature survived PRODUCT AOT. The
+optional Framework back-gesture fixture publishes its combined include only
+after its receiver seed, four handlers and caller all have unique Code and
+complete compiler evidence. An unavailable target leaves that corpus disabled
+without changing the existing fixture corpus for other Flutter families.
+Its caller receipts match compiler-named static-call return PCs to final-ELF
+ARM64 `BL` words, then require each decoded target to equal the independently
+proven callee entry. The combined header exports those return offsets for
+runtime LR checks. These receipts do not claim whole-CFG reachability.
+
 ## AOT caller and handler diagnostics
 
 Use the matching ARM64 `gen_snapshot`, transformed DILL, final ELF and

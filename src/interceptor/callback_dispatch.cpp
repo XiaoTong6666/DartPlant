@@ -10,6 +10,7 @@
 #endif
 
 #include "android_logging.h"
+#include "interceptor/hook_plan.h"
 #include "runtime/runtime_internal.h"
 
 namespace {
@@ -971,6 +972,17 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
     frame.invocation.call_layout = hook->call_layout.get();
     RefreshIdentityState(&frame.invocation);
     frame.invocation.context = &frame.context;
+    if (frame.sibling_entry)
+        frame.invocation.entry_context_tainted =
+            stack->frames[stack->depth - 2].invocation.entry_context_tainted;
+    frame.invocation.entry_return_pc = static_cast<uintptr_t>(context->x[30]);
+    const auto* entry_profile = hook->method_storage && hook->method_storage->function
+                                    ? dartplant::FindRuntimeProfileByVersion(
+                                          hook->method_storage->function->runtime_profile_version)
+                                    : nullptr;
+    if (entry_profile && entry_profile->live_vm.thr_register < 31)
+        frame.invocation.entry_thread =
+            CanonicalNativePointer(context->x[entry_profile->live_vm.thr_register]);
     frame.invocation.phase = DARTPLANT_INVOCATION_ENTER;
     frame.invocation.depth = stack->depth;
     frame.invocation.validated_null_value = hook->validated_null_value;
@@ -1121,16 +1133,28 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
         return result;
     }
 
-    for (const auto& listener : frame.invocation.entered_listeners) {
+    size_t visited_listeners = 0;
+    for (; visited_listeners < frame.invocation.entered_listeners.size(); ++visited_listeners) {
+        const auto listener = frame.invocation.entered_listeners[visited_listeners];
         SelectListenerIdentity(&frame.invocation, listener);
         if (frame.invocation.identity_ambiguous && !hook->shared_code_opt_in) break;
+        if (listener->dispatch_member && !dartplant::InvocationMatchesDispatchMember(
+                                             &frame.invocation, *listener->dispatch_member)) {
+            listener->in_flight.fetch_sub(1, std::memory_order_acq_rel);
+            dartplant::ReleaseListenerVmAdapterIfIdle(listener);
+            continue;
+        }
         listener->ObserveCaller(context->x[30]);
         listener->entry_hits.fetch_add(1, std::memory_order_relaxed);
+        frame.invocation.entered_listeners[frame.entered_count] = listener;
         ++frame.entered_count;
         InvokeCallback(listener->options.on_enter, &frame.invocation, listener->options.user_data);
-        if (frame.invocation.skip_original) break;
+        if (frame.invocation.skip_original) {
+            ++visited_listeners;
+            break;
+        }
     }
-    for (size_t index = frame.entered_count; index < frame.invocation.entered_listeners.size();
+    for (size_t index = visited_listeners; index < frame.invocation.entered_listeners.size();
          ++index) {
         const auto& listener = frame.invocation.entered_listeners[index];
         listener->in_flight.fetch_sub(1, std::memory_order_acq_rel);

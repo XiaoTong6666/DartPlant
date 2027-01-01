@@ -39,6 +39,30 @@ DartPlantDevicePlanEnd:
 .size DartPlantDevicePlanDefault, .-DartPlantDevicePlanDefault
 .size DartPlantDevicePlanUnchecked, .-DartPlantDevicePlanUnchecked
 
+// Synthetic AAPCS64 direct sites. Keep a real BL and its return PC visible to
+// the production relation validator and the callback listener's LR filter.
+.macro direct_plan_caller name, target
+.p2align 2
+.global \name
+.global \name\()Site
+.type \name, %function
+\name:
+  stp x29, x30, [sp, #-16]!
+  mov x29, sp
+\name\()Site:
+  bl \target
+  ldp x29, x30, [sp], #16
+  ret
+.size \name, .-\name
+.endm
+
+direct_plan_caller DartPlantDeviceDirectDefault, DartPlantDevicePlanDefault
+direct_plan_caller DartPlantDeviceDirectUnchecked, DartPlantDevicePlanUnchecked
+direct_plan_caller DartPlantDeviceDirectOther, DartPlantDevicePlanDefault
+direct_plan_caller DartPlantDeviceDirectUnmatched, DartPlantDevicePlanDefault+4
+.global DartPlantDeviceDirectEnd
+DartPlantDeviceDirectEnd:
+
 .align 2
 .global DartPlantDeviceInvokeDartCallbackWithOddSp
 .type DartPlantDeviceInvokeDartCallbackWithOddSp, %function

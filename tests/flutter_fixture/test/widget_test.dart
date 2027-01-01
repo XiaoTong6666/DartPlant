@@ -26,14 +26,32 @@ void main() {
     expect(hookPlanChecked(HookPlanBase<num>(), 1.5), 1001);
   });
 
-  test('polymorphic checks require all seven receipts and restore', () {
+  test('polymorphic checks require all nine receipts and restore', () {
     final operations = <int>[];
     final checks = runReceiverDispatch((op, [expected = 0, value = 0]) {
       operations.add(op == 64 ? expected : op);
       return 1;
     });
     expect(checks.values, everyElement(isTrue));
-    expect(operations, [60, 1, 2, 3, 4, 5, 6, 7, 61, 62]);
+    expect(operations, [
+      60,
+      65,
+      ...List.filled(9, 66),
+      67,
+      69,
+      68,
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      61,
+      62,
+    ]);
     final miss = runReceiverDispatch(
         (op, [expected = 0, value = 0]) => op == 64 && expected == 5 ? 0 : 1);
     expect(miss['edges'], isFalse);
@@ -65,6 +83,36 @@ void main() {
     final expectAll =
         policy.isEmpty ? all['observer_policy']! : policy == '3.44.1';
     expect((expectAll ? all : first).values, everyElement(isTrue));
+  });
+
+  testWidgets('framework checkpoints follow every completed message',
+      (tester) async {
+    await tester.pumpWidget(const DartPlantFixtureApp());
+    const policy = String.fromEnvironment('DARTPLANT_CI_FLUTTER_VERSION');
+    final all =
+        (await tester.runAsync(() => runFrameworkBack(notifyAll: true)))!;
+    expect(all['cleanup'], isTrue);
+    final notifyAll =
+        policy.isEmpty ? all['observer_policy']! : policy == '3.44.1';
+    final steps = <int>[];
+    final result = (await tester.runAsync(() => runFrameworkBack(
+          notifyAll: notifyAll,
+          checkpoint: (step) {
+            steps.add(step);
+            return step != 5;
+          },
+        )))!;
+    expect(steps, [1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(result['native_checkpoints'], isFalse);
+    expect(
+        result.entries
+            .where((entry) => entry.key != 'native_checkpoints')
+            .map((entry) => entry.value),
+        everyElement(isTrue));
+    final next =
+        (await tester.runAsync(() => runFrameworkBack(notifyAll: notifyAll)))!;
+    expect(next.values, everyElement(isTrue));
+    expect(next.containsKey('native_checkpoints'), isFalse);
   });
 
   test('only the two intended callers share the main library leaf', () {

@@ -30,6 +30,37 @@ String representationName(UnboxingType type, {required bool isReturn}) {
   }
 }
 
+List<Map<String, Object?>> mixinOrigins(Member member) {
+  final owner = member.parent;
+  if (member is! Procedure || owner is! Class || !owner.isAnonymousMixin) {
+    return const <Map<String, Object?>>[];
+  }
+  // Mixin lowering copies the member into an anonymous class and retains its
+  // private Name scope and source interval. The implemented type supplies the
+  // declaration relationship; a generated class-name suffix is not evidence.
+  return <Map<String, Object?>>[
+    for (final interface in owner.implementedTypes)
+      for (final origin in interface.classNode.procedures)
+        if (origin.name == member.name &&
+            origin.kind == member.kind &&
+            origin.fileUri == member.fileUri &&
+            origin.fileOffset == member.fileOffset &&
+            origin.fileEndOffset == member.fileEndOffset &&
+            member.fileOffset >= 0 &&
+            member.fileEndOffset > member.fileOffset)
+          <String, Object?>{
+            'proof': 'anonymous-mixin-implemented-member-source-interval',
+            'library_uri': interface.classNode.enclosingLibrary.importUri
+                .toString(),
+            'class_name': interface.classNode.name,
+            'function_name': origin.name.text,
+            'member_file_uri': member.fileUri.toString(),
+            'file_offset': member.fileOffset,
+            'file_end_offset': member.fileEndOffset,
+          },
+  ];
+}
+
 Map<String, Object?>? encodeMember(
   Library library,
   String className,
@@ -99,6 +130,7 @@ Map<String, Object?>? encodeMember(
     'must_use_stack_calling_convention': mustUseStack,
     'has_overrides_with_less_direct_parameters': hasOverrides,
     'max_parameters_in_registers': maxParametersInRegisters,
+    'mixin_origins': mixinOrigins(member),
   };
 }
 

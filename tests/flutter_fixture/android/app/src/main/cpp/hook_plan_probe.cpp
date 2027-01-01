@@ -2,6 +2,7 @@
 
 #include <android/log.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -12,9 +13,14 @@
 #include "dart_api_adapter.h"
 #include "dartplant/invocation.h"
 #include "dartplant/runtime.h"
+#include "dispatch_target_set_probe.h"
 #include "fixture_host.h"
+#include "framework_back_probe.h"
 #include "hook_plan_sites.h"
 #include "member_probe.h"
+#include "receiver_subtype_probe.h"
+#include "receiver_type_probe.h"
+#include "runtime/runtime_internal.h"
 
 namespace {
 
@@ -319,6 +325,278 @@ struct SiteProbe {
 };
 SiteProbe sites[4];
 
+// Discovery consumes only the live directory and machine code. kSites is read
+// afterwards as an independent compiler oracle, never as discovery input.
+struct CallerDiscoveryProbe {
+    DartPlantCallRelationSet* relations = nullptr;
+    DartPlantCallRelationSetReceipt receipt{};
+    std::array<DartPlantDiscoveredCallRelation, 2> selected{};
+    std::array<DartPlantHookPlan*, 2> plans{};
+    std::array<DartPlantHookHandle*, 2> handles{};
+    std::array<std::atomic_uint32_t, 2> enters{};
+    std::array<std::atomic_uint32_t, 2> leaves{};
+    std::atomic_uint32_t failures{0};
+    uint32_t checkpoints = 0;
+    bool active = false;
+} caller_discovery;
+
+void CallerDiscoveryEnter(DartPlantInvocation* invocation, void* data) {
+    auto& probe = caller_discovery;
+    const auto index =
+        static_cast<size_t>(static_cast<std::atomic_uint32_t*>(data) - probe.enters.data());
+    const auto* method = dartplant_invocation_requested_method(invocation);
+    if (index >= probe.enters.size() || !method ||
+        method->record.library_uri != "package:dartplant_fixture/main.dart" ||
+        method->record.function_name != "hookPlanAlias" ||
+        dartplant_invocation_phase(invocation) != DARTPLANT_INVOCATION_ENTER) {
+        ++probe.failures;
+        return;
+    }
+    ++probe.enters[index];
+}
+
+void CallerDiscoveryLeave(DartPlantInvocation*, void* data) {
+    auto& probe = caller_discovery;
+    const auto index =
+        static_cast<size_t>(static_cast<std::atomic_uint32_t*>(data) - probe.enters.data());
+    if (index < probe.leaves.size())
+        ++probe.leaves[index];
+    else
+        ++probe.failures;
+}
+
+bool CloseCallerDiscovery() {
+    auto& probe = caller_discovery;
+    bool ok = true;
+    for (auto& handle : probe.handles) {
+        if (handle && probe.active) {
+            DartPlantSemanticCoverageReceipt receipt{};
+            receipt.struct_size = sizeof(receipt);
+            if (dartplant_unhook_handle(handle) != DARTPLANT_OK ||
+                dartplant_hook_handle_get_semantic_coverage(handle, &receipt) != DARTPLANT_OK ||
+                !receipt.has_site || receipt.site_installed || receipt.site_hits != 16 ||
+                receipt.leave_count != 16)
+                ok = false;
+        }
+        if (!Remove(&handle)) ok = false;
+    }
+    probe.active = !ok;
+    return ok;
+}
+
+bool PrepareCallerDiscovery(DartPlantRuntime* runtime) {
+#if defined(DARTPLANT_FIXTURE_SITES)
+    auto& probe = caller_discovery;
+    for (const auto* handle : probe.handles)
+        if (handle) return false;
+    for (auto& selected : probe.plans) {
+        dartplant_release_hook_plan(selected);
+        selected = nullptr;
+    }
+    dartplant_release_call_relation_set(probe.relations);
+    probe.relations = nullptr;
+    probe.receipt = {};
+    probe.receipt.struct_size = sizeof(probe.receipt);
+    for (auto& count : probe.enters) count = 0;
+    for (auto& count : probe.leaves) count = 0;
+    probe.failures = probe.checkpoints = 0;
+    probe.active = false;
+    DartPlantHookPlan* parent = nullptr;
+    auto status = Build(runtime, "Global", "hookPlanAlias", &parent);
+    if (status == DARTPLANT_OK)
+        status =
+            dartplant_runtime_discover_direct_callers(runtime, parent, nullptr, &probe.relations);
+    dartplant_release_hook_plan(parent);
+    if (status == DARTPLANT_OK)
+        status = dartplant_call_relation_set_get_receipt(probe.relations, &probe.receipt);
+    if (status != DARTPLANT_OK || probe.receipt.relation_count < 2 ||
+        !probe.receipt.scanned_callers || !probe.receipt.scanned_bytes) {
+        __android_log_print(ANDROID_LOG_ERROR, "DartPlantCallerDiscovery",
+                            "discovery failed status=%d error=%s", status, dartplant_last_error());
+        return false;
+    }
+    const auto* image =
+        dartplant::RuntimeIsolateGroup(runtime).image_set.FindById(probe.receipt.image_id);
+    if (!image) return false;
+    std::array<uint32_t, 2> matches{};
+    uint32_t decoys = 0;
+    for (size_t index = 0; index < probe.receipt.relation_count; ++index) {
+        DartPlantDiscoveredCallRelation relation{};
+        relation.struct_size = sizeof(relation);
+        if (dartplant_call_relation_set_get_relation(probe.relations, index, &relation) !=
+            DARTPLANT_OK)
+            return false;
+        if (!std::strcmp(relation.caller.library_uri,
+                         "package:dartplant_fixture/hook_plan_decoy.dart"))
+            ++decoys;
+        for (size_t selected = 0; selected < probe.selected.size(); ++selected) {
+            const auto& oracle = kSites[selected];
+            if (std::strcmp(relation.caller.library_uri, "package:dartplant_fixture/main.dart") ||
+                std::strcmp(relation.caller.function_name, oracle.caller))
+                continue;
+            const auto expected_start =
+                image->snapshot.ResolveInstructionVa(image->module, oracle.caller_va);
+            const auto& owner = relation.caller;
+            constexpr uint32_t required =
+                DARTPLANT_RELATION_CURRENT_OWNER | DARTPLANT_RELATION_CALLER_IMAGE |
+                DARTPLANT_RELATION_CALLER_RANGE | DARTPLANT_RELATION_CALLER_FINGERPRINT |
+                DARTPLANT_RELATION_CALL_INSTRUCTION | DARTPLANT_RELATION_DIRECT_TARGET |
+                DARTPLANT_RELATION_CALLER_LIVE_IDENTITY | DARTPLANT_RELATION_CALLER_UNIQUE_CODE;
+            if (!expected_start || relation.caller_payload_start != *expected_start ||
+                relation.caller_size != oracle.caller_size || owner.call_offset != oracle.offset ||
+                owner.observed.hits || relation.call_pc != *expected_start + oracle.offset ||
+                owner.observed.pc != relation.call_pc + 4 ||
+                image->RuntimeAddressToElfVa(relation.target_entry) != oracle.target_va ||
+                owner.runtime_generation != probe.receipt.runtime_generation ||
+                owner.engine_incarnation_epoch != probe.receipt.engine_incarnation_epoch ||
+                owner.isolate_group_incarnation_epoch !=
+                    probe.receipt.isolate_group_incarnation_epoch ||
+                owner.image_id != probe.receipt.image_id ||
+                owner.image_incarnation_epoch != probe.receipt.image_incarnation_epoch ||
+                (relation.instruction >> 26) != 0x25 || !relation.matched_entry_mask ||
+                (relation.evidence_mask & required) != required ||
+                (relation.evidence_mask & DARTPLANT_RELATION_INLINE_ATTRIBUTION))
+                return false;
+            if (++matches[selected] != 1) return false;
+            probe.selected[selected] = relation;
+            if (dartplant_runtime_build_discovered_site_hook_plan(
+                    runtime, probe.relations, index, &probe.plans[selected]) != DARTPLANT_OK)
+                return false;
+            DartPlantHookCoverageReceipt coverage{};
+            coverage.struct_size = sizeof(coverage);
+            if (dartplant_hook_plan_get_coverage(probe.plans[selected], &coverage) !=
+                    DARTPLANT_OK ||
+                coverage.requested_entry_mask != relation.matched_entry_mask ||
+                coverage.proven_entry_mask != relation.matched_entry_mask ||
+                coverage.physical_target_count != 1 || coverage.all_entries_covered)
+                return false;
+        }
+    }
+    if (matches[0] != 1 || matches[1] != 1 || decoys) return false;
+    __android_log_print(ANDROID_LOG_INFO, "DartPlantCallerDiscovery",
+                        "phase=discovered pass=1 relations=%u scanned_callers=%u scanned_bytes=%u "
+                        "direct_calls=%u shared_callers=%u unsupported_callers=%u "
+                        "retained_scope_complete=%u selected=2 oracle_matches=2 decoy_relations=0 "
+                        "scope=retained_same_image caller_graph_complete=0",
+                        probe.receipt.relation_count, probe.receipt.scanned_callers,
+                        probe.receipt.scanned_bytes, probe.receipt.direct_calls,
+                        probe.receipt.shared_callers, probe.receipt.unsupported_callers,
+                        unsigned(probe.receipt.retained_scope_complete));
+    for (const auto& relation : probe.selected)
+        __android_log_print(
+            ANDROID_LOG_INFO, "DartPlantCallerDiscovery",
+            "caller=%s offset=%u size=%u entry_mask=%u evidence=%u call_pc=%llu "
+            "target=%llu generation=%llu engine=%llu group=%llu image=%llu epoch=%llu",
+            relation.caller.function_name, relation.caller.call_offset, relation.caller_size,
+            relation.matched_entry_mask, relation.evidence_mask,
+            static_cast<unsigned long long>(relation.call_pc),
+            static_cast<unsigned long long>(relation.target_entry),
+            static_cast<unsigned long long>(probe.receipt.runtime_generation),
+            static_cast<unsigned long long>(probe.receipt.engine_incarnation_epoch),
+            static_cast<unsigned long long>(probe.receipt.isolate_group_incarnation_epoch),
+            static_cast<unsigned long long>(probe.receipt.image_id),
+            static_cast<unsigned long long>(probe.receipt.image_incarnation_epoch));
+    return true;
+#else
+    (void) runtime;
+    return false;
+#endif
+}
+
+bool CheckDiscoveredSite(DartPlantRuntime* runtime, size_t index, uint32_t expected) {
+    auto& probe = caller_discovery;
+    DartPlantSemanticCoverageReceipt semantic{};
+    semantic.struct_size = sizeof(semantic);
+    if (dartplant_hook_handle_get_semantic_coverage(probe.handles[index], &semantic) !=
+            DARTPLANT_OK ||
+        !semantic.has_site || semantic.site_kind != DARTPLANT_SITE_DIRECT ||
+        !semantic.site_installed || semantic.site_hits != expected ||
+        semantic.leave_count != expected ||
+        semantic.inline_attribution != DARTPLANT_COVERAGE_UNKNOWN ||
+        semantic.eliminated_boundary_coverage != DARTPLANT_COVERAGE_UNSUPPORTED)
+        return false;
+    if (!expected) return true;
+    DartPlantCallerIdentity identity{};
+    identity.struct_size = sizeof(identity);
+    const auto& selected = probe.selected[index];
+    return dartplant_runtime_resolve_observed_caller(runtime, probe.handles[index], 0, 0,
+                                                     &identity) == DARTPLANT_OK &&
+           !std::strcmp(identity.library_uri, selected.caller.library_uri) &&
+           !std::strcmp(identity.function_name, selected.caller.function_name) &&
+           identity.observed.pc == selected.caller.observed.pc &&
+           identity.observed.hits == expected &&
+           identity.call_offset == selected.caller.call_offset;
+}
+
+bool RunCallerDiscovery(DartPlantRuntime* runtime, uint32_t operation, uint64_t expected,
+                        int64_t body_calls) {
+    auto& probe = caller_discovery;
+    if (operation == 200) return PrepareCallerDiscovery(runtime);
+    if (operation == 201) {
+        if (probe.active || !probe.plans[0] || !probe.plans[1] ||
+            dartplant_fixture::InstallLocalGateHost() != DARTPLANT_OK)
+            return false;
+        for (size_t index = 0; index < probe.handles.size(); ++index) {
+            const DartPlantHookOptions options = {sizeof(options),      0,
+                                                  CallerDiscoveryEnter, CallerDiscoveryLeave,
+                                                  &probe.enters[index], nullptr};
+            const auto status = dartplant_runtime_install_hook_plan(
+                runtime, probe.plans[index], &options, DARTPLANT_HOOK_ALLOW_PARTIAL_COVERAGE,
+                &probe.handles[index]);
+            if (status != DARTPLANT_OK || !CheckDiscoveredSite(runtime, index, 0)) {
+                CloseCallerDiscovery();
+                return false;
+            }
+        }
+        probe.active = true;
+        __android_log_print(ANDROID_LOG_INFO, "DartPlantCallerDiscovery",
+                            "phase=installed pass=1 selected=2 enter=0 leave=0 active=1");
+        return true;
+    }
+    if (operation == 202) {
+        if (!probe.active || expected < 1 || expected > 64 || expected != probe.checkpoints + 1)
+            return false;
+        const auto round = static_cast<uint32_t>((expected - 1) / 4);
+        const auto phase = static_cast<uint32_t>((expected - 1) % 4 + 1);
+        const std::array<uint32_t, 2> wanted = {round + 1, round + uint32_t(phase >= 2)};
+        if (body_calls != round * 3 + std::min(phase, 3u) || probe.failures) return false;
+        for (size_t index = 0; index < wanted.size(); ++index)
+            if (probe.enters[index] != wanted[index] || probe.leaves[index] != wanted[index] ||
+                !CheckDiscoveredSite(runtime, index, wanted[index]))
+                return false;
+        ++probe.checkpoints;
+        if (expected == 64)
+            __android_log_print(
+                ANDROID_LOG_INFO, "DartPlantCallerDiscovery",
+                "phase=active pass=1 rounds=16 enter=32 leave=32 original=48 "
+                "direct=16 optimized=16 filtered=32 checkpoints=64 failures=0 active=1");
+        return true;
+    }
+    if (operation == 203) {
+        const bool completed = probe.active && probe.checkpoints == 64;
+        return CloseCallerDiscovery() && completed;
+    }
+    if (operation == 204) {
+        const bool ok = !probe.active && !probe.handles[0] && !probe.handles[1] &&
+                        probe.checkpoints == 64 && !probe.failures && body_calls == 48 &&
+                        probe.enters[0] == 16 && probe.enters[1] == 16 && probe.leaves[0] == 16 &&
+                        probe.leaves[1] == 16;
+        if (ok)
+            __android_log_print(
+                ANDROID_LOG_INFO, "DartPlantCallerDiscovery",
+                "phase=restored pass=1 rounds=16 enter=32 leave=32 original=48 "
+                "direct=16 optimized=16 filtered=32 checkpoints=64 failures=0 active=0");
+        for (auto& selected : probe.plans) {
+            dartplant_release_hook_plan(selected);
+            selected = nullptr;
+        }
+        dartplant_release_call_relation_set(probe.relations);
+        probe.relations = nullptr;
+        return ok;
+    }
+    return false;
+}
+
 bool CheckSite(const SiteProbe& probe, unsigned kind, bool installed) {
     DartPlantSemanticCoverageReceipt receipt{};
     receipt.struct_size = sizeof(receipt);
@@ -363,71 +641,6 @@ bool CheckCaller(DartPlantRuntime* runtime, const SiteProbe& probe, unsigned kin
 #endif
 }
 
-// Each checkpoint follows one Dart call. Checking the entire vector catches
-// swapped overrides, including two implementations returning the same value.
-struct DispatchEdge {
-    const char* cls;
-    DartPlantCallSiteKind kind;
-    SiteProbe probe{};
-};
-DispatchEdge edges[] = {{"HookPlanSubject", DARTPLANT_SITE_DYNAMIC},
-                        {"HookPlanBase", DARTPLANT_SITE_DISPATCH},
-                        {"HookPlanBase", DARTPLANT_SITE_DYNAMIC},
-                        {"HookPlanSubject", DARTPLANT_SITE_DISPATCH}};
-
-bool CloseEdges(DartPlantRuntime* runtime, bool verify) {
-    bool ok = true;
-    for (auto& [cls, kind, probe] : edges) {
-        if (verify && (!probe.handle || probe.calls != 1 || !CheckSite(probe, kind, true) ||
-                       !CheckCaller(runtime, probe, kind, false)))
-            ok = false;
-        if (probe.handle && verify &&
-            (dartplant_unhook_handle(probe.handle) != DARTPLANT_OK ||
-             !CheckSite(probe, kind, false)))
-            ok = false;
-        if (!Remove(&probe.handle)) ok = false;
-    }
-    return ok;
-}
-
-bool InstallEdges(DartPlantRuntime* runtime) {
-#if defined(DARTPLANT_FIXTURE_SITES)
-    for (auto& edge : edges)
-        if (edge.probe.handle) return false;
-    if (dartplant_fixture::InstallLocalGateHost() != DARTPLANT_OK) return false;
-    for (auto& [cls, kind, probe] : edges) {
-        probe.calls = 0;
-        DartPlantHookPlan *parent = nullptr, *selected = nullptr;
-        auto status = Build(runtime, cls, "compute", &parent);
-        if (status == DARTPLANT_OK)
-            status =
-                dartplant_runtime_build_site_hook_plan(runtime, parent, &kSites[kind], &selected);
-        const DartPlantHookOptions options = {
-            sizeof(options),
-            0,
-            [](DartPlantInvocation*, void* data) { ++static_cast<SiteProbe*>(data)->calls; },
-            nullptr,
-            &probe,
-            nullptr};
-        if (status == DARTPLANT_OK)
-            status = dartplant_runtime_install_hook_plan(
-                runtime, selected, &options, DARTPLANT_HOOK_ALLOW_PARTIAL_COVERAGE, &probe.handle);
-        dartplant_release_hook_plan(selected);
-        dartplant_release_hook_plan(parent);
-        if (status != DARTPLANT_OK || probe.calls || !CheckSite(probe, kind, true)) {
-            __android_log_print(ANDROID_LOG_ERROR, "DartPlantBehavior", "%s kind=%u status=%d", cls,
-                                unsigned(kind), status);
-            CloseEdges(runtime, false);
-            return false;
-        }
-    }
-    return true;
-#else
-    (void) runtime;
-    return false;
-#endif
-}
-
 bool CheckFutureKind(DartPlantRuntime* runtime, const char* name, bool suspendable) {
     const DartPlantMethodQuery query = {
         sizeof(query),          "package:dartplant_fixture/main.dart", "Global", name, "",
@@ -443,21 +656,6 @@ bool CheckFutureKind(DartPlantRuntime* runtime, const char* name, bool suspendab
                             method && method->function && method->function->is_suspendable);
     dartplant_release_method(method);
     return ok;
-}
-
-bool CheckBehavior(DartPlantRuntime* runtime, uint32_t op, uint64_t step) {
-    if (op == 60) return InstallEdges(runtime);
-    if (op == 61) return CloseEdges(runtime, true);
-    if (op == 63)
-        return CheckFutureKind(runtime, "hookPlanPlainFuture", false) &&
-               CheckFutureKind(runtime, "hookPlanAwaitFuture", true);
-    if (op == 64 && (step < 1 || step > 7)) return false;
-    for (unsigned i = 0; i < std::size(edges); ++i) {
-        const auto& probe = edges[i].probe;
-        if (bool(probe.handle) != (op == 64) || probe.calls != unsigned(op == 62 || step > i))
-            return false;
-    }
-    return true;
 }
 
 bool RemoveSites(DartPlantRuntime* runtime) {
@@ -709,12 +907,23 @@ uint64_t RunHookPlanProbe(DartPlantRuntime* runtime, uint32_t operation, uint64_
                           int64_t value) {
     bool ok = false;
     DartPlantStatus status = DARTPLANT_OK;
-    if (operation >= 60 && operation <= 64) {
-        const bool pass = CheckBehavior(runtime, operation, expected);
-        __android_log_print(ANDROID_LOG_INFO, "DartPlantBehavior", "op=%u step=%u pass=%u",
-                            operation, unsigned(expected), unsigned(pass));
+    if (operation >= 70 && operation <= 74)
+        return RunReceiverTypeProbe(runtime, operation, expected, value);
+    if (operation >= 75 && operation <= 79)
+        return RunReceiverSubtypeProbe(runtime, operation, expected, value);
+    if (operation >= 200 && operation <= 204)
+        return RunCallerDiscovery(runtime, operation, expected, value);
+    if (operation >= 300 && operation <= 310)
+        return RunFrameworkBackProbe(runtime, operation, expected, value);
+    if (operation == 63) {
+        const bool pass = CheckFutureKind(runtime, "hookPlanPlainFuture", false) &&
+                          CheckFutureKind(runtime, "hookPlanAwaitFuture", true);
+        __android_log_print(ANDROID_LOG_INFO, "DartPlantBehavior", "op=63 step=0 pass=%u",
+                            unsigned(pass));
         return pass;
     }
+    if (operation >= 60 && operation <= 69)
+        return RunDispatchTargetSetProbe(runtime, operation, expected, value);
     if (IsMemberOperation(operation)) {
         if ((operation == 50 || operation == 52) &&
             dartplant_fixture::InstallLocalGateHost() != DARTPLANT_OK)

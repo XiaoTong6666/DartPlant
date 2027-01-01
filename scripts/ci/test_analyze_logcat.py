@@ -17,7 +17,11 @@ import hook_plan_evidence
 from test_run_libxposed_fixture import async_native_lines
 from capability_registry import mask as capability_mask
 from capability_registry import required_event_capabilities
-from common import AOT_SCENARIOS, COMMON_RUNTIME_SCENARIOS, METHOD_SCENARIOS, RUNTIME_SCENARIOS
+from common import (
+    AOT_SCENARIOS, BEHAVIOR_SCENARIOS, CALLER_DIRECT_RELATION_CHECKS, COMMON_RUNTIME_SCENARIOS, METHOD_SCENARIOS,
+    FRAMEWORK_BACK_HOOK_CHECKS,
+    NATIVE_RECEIVER_SUBTYPE_CHECKS, NATIVE_RECEIVER_TYPE_CHECKS, RUNTIME_SCENARIOS,
+)
 
 
 def _event(**fields: object) -> str:
@@ -53,6 +57,108 @@ def _shared_identity_lines() -> tuple[str, str]:
         "policy_ok=1 ambiguous_identity=1 second_listener_identity=1 "
         "result=115 expected=115",
     )
+
+
+def _dispatch_native_lines() -> list[str]:
+    rows = ["phase=types pass=1 seeds=3 strong=3 observer_targets=2 abi=2 verified=1"]
+    for index, (caller, start, target, entry, cid) in enumerate((
+        ("hookPlanDynamic", 4096, "HookPlanSubject", 8192, 300),
+        ("hookPlanChecked", 4224, "HookPlanBase", 8320, 301),
+        ("hookPlanDynamic", 4096, "HookPlanBase", 8320, 301),
+        ("hookPlanChecked", 4224, "HookPlanSubject", 8192, 300),
+    )):
+        rows.append(f"phase=relation member={index} caller={caller} target={target}.compute "
+                    f"library=package:dartplant_fixture/main.dart caller_start={start} "
+                    f"caller_size=64 offset=16 call_pc={start + 16} instruction=3594453504 "
+                    f"target_entry={entry} target_start={entry} target_size=64 entry=0 "
+                    f"evidence=15995 class_id={cid} parameters=1 exact=1 generation=3 "
+                    "engine=1 group=1 image=1 epoch=1 oracle_matches=1")
+    rows.extend([
+        "phase=observed pass=1 proofs=4 functions=2 observer_enter=6 observer_leave=6 "
+        "generic_rejected=2 same_cid=1 generic_native_different=2 checkpoints=9 observers_removed=1 failures=0",
+        "phase=planned pass=1 members=4 physical=2 installed=0 admission=0 "
+        "complete_target_set=0 source_types_released=3 old_api_rejected=1",
+        "phase=rollback pass=1 attempts=2 unhooks=1 active_handle=0 "
+        "enter=0 leave=0 admission=0 complete_target_set=0",
+        "phase=installed pass=1 members=4 physical=2 installed=4 admission=1 "
+        "complete_target_set=0 enter=0 leave=0",
+    ])
+    for index, physical in enumerate((0, 1, 1, 0)):
+        rows.append(f"phase=active_member member={index} physical={physical} coverage=5 "
+                    "entries=1 leaves=1 unwinds=0")
+    rows.extend([
+        "phase=active pass=1 checkpoints=9 enter=4 leave=4 original=6 "
+        "generic_filtered=2 negative_filtered=3 failures=0 admission=1 complete_target_set=0",
+        "phase=unhooked pass=1 members=4 physical=2 installed=0 admission=0 "
+        "complete_target_set=0 enter=4 leave=4",
+    ])
+    for index, physical in enumerate((0, 1, 1, 0)):
+        rows.append(f"phase=restored_member member={index} physical={physical} coverage=4 "
+                    "entries=1 leaves=1 unwinds=0")
+    rows.append("phase=restored pass=1 checkpoints=9 enter=4 leave=4 original=6 "
+                "callbacks_after_unhook=0 failures=0 admission=0 complete_target_set=0 resources_released=1")
+    return ["DartPlantDispatchSet: " + row for row in rows]
+
+
+def _framework_native_lines() -> list[str]:
+    rows = ["phase=seeded pass=1 seeds=1 strong=1 abi=artifact_assisted"]
+    cls = ("_MixinApplication158&BindingBase&GestureBinding&SchedulerBinding&ServicesBinding&"
+           "PaintingBinding&SemanticsBinding&RendererBinding&WidgetsBinding@18353248")
+    for member, function in enumerate(("_handleStartBackGesture", "_handleUpdateBackGestureProgress",
+                                       "_handleCancelBackGesture", "_handleCommitBackGesture")):
+        entry = 8192 + member * 128
+        pc = 4100 + member * 4
+        instruction = 0x94000000 | ((entry - pc) // 4 & 0x03ffffff)
+        async_member = member == 3
+        rows.append(
+            f"phase=target member={member} origin_library=package:flutter/src/widgets/binding.dart "
+            f"library=dart:mixin_deduplication class={cls} function={function} runtime_function={function}@102893 "
+            "entry=0 live=1 unique=1 code_exact=1 receipt=stable_live_directory stable_slot=1 "
+            f"function_ptr=0 code_ptr=0 owner_class=300 owner_function={member} "
+            f"target_entry={entry} target_start={entry} target_size=64 requested=1 proven=1 physical=1 "
+            f"abi=2 verified=1 parameters={2 if member < 2 else 1} suspendable={int(async_member)} "
+            "abi_source=artifact_assisted "
+            f"callback_mode={'observe_entry' if async_member else 'typed_sync'} "
+            f"receiver_proof={'unsupported' if async_member else 'exact'} "
+            f"runtime_type={'unsupported' if async_member else 'WidgetsFlutterBinding'} "
+            f"receiver_class_id={0 if async_member else 350} "
+            f"snapshot_hash={'a' * 32} app_build_id={'b' * 32} code_fingerprint={member + 1:016x} "
+            "generation=3 engine=1 group=1 image=1 epoch=1")
+        rows.append(
+            f"phase=relation member={member} origin_library=package:flutter/src/widgets/binding.dart "
+            f"caller_library=dart:mixin_deduplication caller_class={cls} caller=_handleBackGestureInvocation "
+            "runtime_caller=_handleBackGestureInvocation@102893 "
+            f"caller_start=4096 caller_size=64 offset={pc - 4096} call_pc={pc} instruction={instruction} "
+            f"direct_target={entry} target_entry={entry} live=1 unique=1 code_exact=1 stable_slot=1 "
+            "owner_class=300 owner_function=7 caller_fingerprint=0000000000000010 "
+            "generation=3 engine=1 group=1 image=1 epoch=1")
+    counts = ("pass=1 start=3 update=2 cancel=1 commit=2 sync_enter=6 sync_leave=6 "
+              "receiver_proofs=6 receiver_class_id=350 async_enter=2 async_leave=0 "
+              "async_receiver_unsupported=2 checkpoints=8 failures=0")
+    rows.extend([
+        "phase=observed " + counts,
+        "phase=rollback pass=1 attempts=1 unhooks=1 active_handles=0 admission=0 callbacks=0",
+        "phase=installed pass=1 plans=4 physical=4 complete_function=0 complete_async=0",
+        "phase=active " + counts,
+        "phase=unhooked pass=1 plans=4 physical=4 active_handles=0 admission=0",
+        "phase=restored " + counts + " callbacks_after_unhook=0 resources_released=1",
+    ])
+    return ["DartPlantFrameworkBack: " + row for row in rows]
+
+
+def _framework_passing_lines(selector: str = "framework_back") -> list[str]:
+    lines = []
+    for line in _passing_lines():
+        if '"name":"framework_back"' in line:
+            lines.extend(_framework_native_lines())
+            lines.append(_event(event="scenario", name="framework_back", state="pass",
+                                scope="flutter_framework", observer_policy="all",
+                                hook_scope="framework_method_entries", abi_source="artifact_assisted",
+                                async_scope="entry_observation", checks=dict.fromkeys(FRAMEWORK_BACK_HOOK_CHECKS, True)))
+        else:
+            lines.append(line.replace("3.22.3", "3.44.1").replace("3.4.4", "3.12.1")
+                         .replace('"test":"all"', f'"test":"{selector}"'))
+    return lines
 
 
 def _passing_lines() -> list[str]:
@@ -149,12 +255,52 @@ def _passing_lines() -> list[str]:
             fields = dict.fromkeys(hook_plan_evidence.ASYNC_CHECKS, True)
             lines.extend(async_native_lines())
         elif name == "receiver_dispatch":
-            fields = dict(scope="hook_plan", checks=dict.fromkeys((
-                "baseline", "install", "receiver_types", "dynamic", "table", "override",
-                "same_result", "negative_controls", "edges", "unhook", "type_error", "restored",
-            ), True))
-            lines.extend(f"DartPlantBehavior: op={op} step={step} pass=1"
-                         for op, step in [(60, 0), *((64, n) for n in range(1, 8)), (61, 0), (62, 0)])
+            fields = dict(scope="hook_plan", relation_scope="observed_exact_receiver",
+                          abi_source="artifact_assisted", complete_target_set=False,
+                          checks=dict.fromkeys(BEHAVIOR_SCENARIOS[name][1], True))
+            lines.extend(_dispatch_native_lines())
+        elif name == "receiver_native_type":
+            fields = dict(scope="native_receiver_type",
+                          checks=dict.fromkeys(NATIVE_RECEIVER_TYPE_CHECKS, True),
+                          rounds=2, cases=28, supported_cases=16, unsupported_cases=12,
+                          gc_allocations=65536, receiver_relocated=False, require_relocation=False,
+                          comparison="exact_runtime_type", oracle="Dart_runtimeType_equality")
+            lines.append("DartPlantReceiverType: install status=0 abi=2 verified=1 parameters=5 "
+                         "requested=0x1 proven=0x1 targets=1")
+            lines.extend("DartPlantReceiverType: pass=1 rounds=2 cases=28 enter=56 leave=56 "
+                         "original=56 proofs=112 exact=32 different=32 unsupported=48 "
+                         "failures=0 gc_attempts=1 allocations=65536 relocated=0 "
+                         f"require_relocation=0 active={active}" for active in (1, 0))
+        elif name == "receiver_native_subtype":
+            fields = dict(scope="native_receiver_subtype",
+                          checks=dict.fromkeys(NATIVE_RECEIVER_SUBTYPE_CHECKS, True),
+                          rounds=2, cases=32, supported_cases=24, true_cases=16, false_cases=8,
+                          unsupported_cases=8, receiver_classes=7, gc_allocations=65536,
+                          receiver_relocated=False, comparison="receiver_subtype", oracle="Dart_is")
+            lines.append("DartPlantReceiverSubtype: install status=0 abi=2 verified=1 parameters=5 "
+                         "requested=0x1 proven=0x1 targets=1")
+            lines.extend(f"DartPlantReceiverSubtype: phase={phase} pass=1 rounds=2 cases=32 "
+                         "enter=64 leave=64 original=64 proofs=128 subtype=64 not_subtype=32 "
+                         "unsupported=32 failures=0 gc_attempts=1 allocations=65536 relocated=0 "
+                         f"receiver_classes=7 active={active}"
+                         for phase, active in (("active", 1), ("unhooked", 0)))
+        elif name == "caller_direct_relations":
+            fields = dict(scope="retained_same_image_direct_calls", discovery_source="live_vm_code",
+                          oracle="exact_compiler_sidecar_and_Dart", caller_graph_complete=False,
+                          rounds=16, selected_callers=2, calls_per_round=4, original_calls=48,
+                          checks=dict.fromkeys(CALLER_DIRECT_RELATION_CHECKS, True))
+            lines.append("DartPlantCallerDiscovery: phase=discovered pass=1 relations=4 "
+                         "scanned_callers=8 scanned_bytes=1024 direct_calls=12 shared_callers=1 "
+                         "unsupported_callers=3 retained_scope_complete=0 selected=2 "
+                         "oracle_matches=2 decoy_relations=0 scope=retained_same_image caller_graph_complete=0")
+            for caller, pc in (("hookPlanDirect", 4100), ("hookPlanOptimized", 4164)):
+                lines.append(f"DartPlantCallerDiscovery: caller={caller} offset=4 size=64 "
+                             f"entry_mask=3 evidence=3323 call_pc={pc} target=8192 "
+                             "generation=3 engine=1 group=1 image=1 epoch=1")
+            lines.append("DartPlantCallerDiscovery: phase=installed pass=1 selected=2 enter=0 leave=0 active=1")
+            lines.extend(f"DartPlantCallerDiscovery: phase={phase} pass=1 rounds=16 enter=32 leave=32 "
+                         "original=48 direct=16 optimized=16 filtered=32 checkpoints=64 failures=0 "
+                         f"active={active}" for phase, active in (("active", 1), ("restored", 0)))
         elif name == "future_boundary":
             fields = dict(scope="dart_semantics", checks=dict.fromkeys((
                 "plain_identity", "async_identity", "shared_result", "sync_throw",
@@ -244,6 +390,298 @@ def _passing_lines() -> list[str]:
     return lines
 
 
+class FrameworkBackEvidenceTest(unittest.TestCase):
+    def _analyze(self, lines: list[str], *, selector: str = "framework_back", metadata: dict | None = None):
+        return analyze_logcat.analyze("\n".join(lines), metadata or _metadata(),
+                                     expected_flutter="3.44.1", expected_dart="3.12.1", expected_test=selector)
+
+    def _assert_rejected(self, lines: list[str]) -> None:
+        report = self._analyze(lines)
+        self.assertFalse(report.passed)
+        self.assertFalse(next(check for check in report.checks if check.name == "Scenario framework_back").passed)
+        self.assertFalse(report.hook_plan_coverage["scenarios"]["framework_back"]["behavior_verified"])
+
+    def test_framework_hooks_require_their_own_native_receipts_in_both_scopes(self) -> None:
+        for selector in ("framework_back", "all"):
+            with self.subTest(selector=selector):
+                report = self._analyze(_framework_passing_lines(selector), selector=selector)
+                self.assertTrue(report.passed, [check for check in report.checks if not check.passed])
+                expected = 1 if selector == "framework_back" else len(AOT_SCENARIOS) + 4
+                self.assertEqual(report.fixture_coverage.required_hook_plan_scenarios, expected)
+                self.assertEqual(report.fixture_coverage.verified_hook_plan_scenarios, expected)
+                self.assertEqual(report.fixture_coverage.semantic_function_coverage, "not_established")
+                case = report.hook_plan_coverage["scenarios"]["framework_back"]
+                proof = case["framework_hook"]
+                self.assertTrue(case["scenario_passed"])
+                self.assertEqual(case["hook_scope"], "framework_method_entries")
+                self.assertEqual((proof["sync_entries"], proof["sync_leaves"], proof["receiver_proofs"]), (6, 6, 6))
+                self.assertEqual((proof["async_entries"], proof["async_leaves"]), (2, 0))
+                self.assertEqual(proof["async_receiver_proof"], "unsupported")
+                self.assertEqual(proof["continuation"], "not_observed")
+                self.assertFalse(proof["complete_function"])
+                self.assertFalse(proof["complete_async"])
+                functions = report.hook_plan_coverage["functions"]
+                framework = {key: value["framework_back"] for key, value in functions.items()
+                             if "framework_back" in value}
+                self.assertEqual(len(framework), 4)
+                commit = next(value for key, value in framework.items() if key.endswith("._handleCommitBackGesture"))
+                self.assertEqual(set(commit["verified"]), {"entry", "caller", "abi"})
+                for dimension in ("dispatch", "return", "continuation", "inline", "exception"):
+                    self.assertEqual(commit["evidence"][dimension], "unknown")
+                text = analyze_logcat._markdown(report)
+                self.assertIn("framework_method_entries", text)
+                self.assertIn("entry_observation", text)
+
+    def test_legacy_channel_behavior_has_no_framework_function_claim(self) -> None:
+        for flutter, dart in (("3.22.3", "3.4.4"), ("3.24.0", "3.5.0")):
+            lines = [line.replace("3.22.3", flutter).replace("3.4.4", dart) for line in _passing_lines()]
+            report = analyze_logcat.analyze("\n".join(lines), _metadata(), expected_flutter=flutter,
+                                           expected_dart=dart, expected_test="all")
+            self.assertTrue(report.passed)
+            case = report.hook_plan_coverage["scenarios"]["framework_back"]
+            self.assertEqual(case["hook_scope"], "channel_behavior")
+            self.assertIsNone(case["framework_hook"])
+            self.assertFalse(any("framework_back" in subscriptions
+                                 for subscriptions in report.hook_plan_coverage["functions"].values()))
+            self.assertIn("channel_behavior", analyze_logcat._markdown(report))
+            unexpected = analyze_logcat.analyze("\n".join(lines + _framework_native_lines()), _metadata(),
+                                                expected_flutter=flutter, expected_dart=dart)
+            self.assertFalse(unexpected.passed)
+            self.assertIsNone(unexpected.hook_plan_coverage["scenarios"]["framework_back"]["framework_hook"])
+            self.assertFalse(any("framework_back" in subscriptions
+                                 for subscriptions in unexpected.hook_plan_coverage["functions"].values()))
+
+    def test_dart_framework_flags_cannot_replace_real_hook_evidence(self) -> None:
+        lines = _framework_passing_lines()
+        self._assert_rejected([line for line in lines if "DartPlantFrameworkBack:" not in line])
+        old = [line.replace("3.22.3", "3.44.1").replace("3.4.4", "3.12.1")
+               .replace('"observer_policy":"first"', '"observer_policy":"all"')
+               .replace('"test":"all"', '"test":"framework_back"') for line in _passing_lines()]
+        self._assert_rejected(old)
+        self._assert_rejected(old + _framework_native_lines())
+
+    def test_native_rows_are_required_once_and_in_transaction_order(self) -> None:
+        lines = _framework_passing_lines()
+        native = [index for index, line in enumerate(lines) if "DartPlantFrameworkBack:" in line]
+        for position, index in enumerate(native):
+            with self.subTest(position=position):
+                self._assert_rejected(lines[:index] + lines[index + 1:])
+                self._assert_rejected(lines[:index] + [lines[index]] + lines[index:])
+                if position:
+                    reordered = lines.copy()
+                    previous = native[position - 1]
+                    reordered[previous], reordered[index] = reordered[index], reordered[previous]
+                    self._assert_rejected(reordered)
+
+    def test_framework_receipts_cannot_be_borrowed_from_another_process_or_run(self) -> None:
+        lines = _framework_passing_lines()
+        for index, line in enumerate(lines):
+            if "DartPlantFrameworkBack:" not in line:
+                continue
+            with self.subTest(row=line.partition("phase=")[2].partition(" ")[0]):
+                missing = lines[:index] + lines[index + 1:]
+                foreign = f"01-01 12:15:00.306 11111 11111 I {line}"
+                self._assert_rejected(missing + [foreign])
+                wrapped = [line] + _run_segment("run-current", "current", missing) + [line]
+                report = self._analyze(wrapped, metadata={**_metadata(), "fixture_run_id": "run-current"})
+                self.assertFalse(report.passed)
+                self.assertFalse(report.hook_plan_coverage["scenarios"]["framework_back"]["scenario_passed"])
+        old = _run_segment("run-old", "old", lines)
+        fresh = _run_segment("run-current", "current",
+                             [line for line in lines if "DartPlantFrameworkBack:" not in line])
+        report = self._analyze(old + fresh, metadata={**_metadata(), "fixture_run_id": "run-current"})
+        self.assertFalse(report.passed)
+
+    def test_function_and_code_identity_is_not_inferred_from_a_method_name(self) -> None:
+        native = _framework_native_lines()
+        mutations = (
+            ("origin_library=package:flutter/src/widgets/binding.dart", "origin_library=package:decoy/binding.dart"),
+            ("library=dart:mixin_deduplication", "library=package:flutter/src/widgets/binding.dart"),
+            ("library=dart:mixin_deduplication", "library=package:dartplant_fixture/main.dart"),
+            ("_MixinApplication158", "WidgetsFlutterBinding"),
+            ("&WidgetsBinding", "&RendererBinding"),
+            ("function=_handleStartBackGesture ", "function=_handleCommitBackGesture "),
+            ("runtime_function=_handleStartBackGesture@102893", "runtime_function=_handleStartBackGesture@98234"),
+            ("live=1", "live=0"), ("unique=1", "unique=0"), ("code_exact=1", "code_exact=0"),
+            ("receipt=stable_live_directory", "receipt=artifact_only"),
+            ("stable_slot=1", "stable_slot=0"), ("function_ptr=0", "function_ptr=8193"),
+            ("code_ptr=0", "code_ptr=9001"), ("owner_class=300", "owner_class=0"),
+            ("owner_function=0", "owner_function=4294967295"),
+            ("target_start=8192", "target_start=8196"), ("target_size=64", "target_size=0"),
+            ("target_entry=8192", "target_entry=8193"),
+            ("snapshot_hash=" + "a" * 32, "snapshot_hash=" + "c" * 32),
+            ("app_build_id=" + "b" * 32, "app_build_id=" + "d" * 32),
+            ("code_fingerprint=0000000000000001", "code_fingerprint=unknown"),
+        )
+        for valid, invalid in mutations:
+            with self.subTest(field=valid):
+                bad = native.copy()
+                self.assertIn(valid, bad[1])
+                bad[1] = bad[1].replace(valid, invalid)
+                self.assertIsNone(hook_plan_evidence.framework_back_receipt(
+                    hook_plan_evidence.aot_native_receipts("\n".join(bad))["framework_back"]))
+        for marker in ("unique=1", "&WidgetsBinding", "origin_library=package:flutter/src/widgets/binding.dart"):
+            replacement = {"unique=1": "unique=0", "&WidgetsBinding": "&RendererBinding",
+                           "origin_library=package:flutter/src/widgets/binding.dart": "origin_library=dart:ui"}[marker]
+            self._assert_rejected([line.replace(marker, replacement) if "DartPlantFrameworkBack:" in line else line
+                                   for line in _framework_passing_lines()])
+
+    def test_full_owner_and_stable_slots_must_match_across_every_target_and_caller(self) -> None:
+        native = _framework_native_lines()
+        for index in range(1, 9):
+            for key, value in (("generation", 3), ("engine", 1), ("group", 1), ("image", 1), ("epoch", 1)):
+                for replacement in (0, value + 1, 1 << 64):
+                    with self.subTest(row=index, owner=key, value=replacement):
+                        bad = native.copy()
+                        bad[index] = bad[index].replace(f"{key}={value}", f"{key}={replacement}")
+                        self.assertIsNone(hook_plan_evidence.framework_back_receipt(
+                            hook_plan_evidence.aot_native_receipts("\n".join(bad))["framework_back"]))
+        for index, valid, invalid in (
+            (3, "owner_function=1", "owner_function=0"),
+            (4, "owner_function=7", "owner_function=8"),
+            (2, "owner_function=7", "owner_function=0"),
+            (3, "owner_class=300", "owner_class=301"),
+            (2, "caller_fingerprint=0000000000000010", "caller_fingerprint=0000000000000011"),
+            (2, "_MixinApplication158", "_MixinApplication159"),
+        ):
+            with self.subTest(row=index, identity=valid):
+                bad = native.copy()
+                bad[index] = bad[index].replace(valid, invalid)
+                self.assertIsNone(hook_plan_evidence.framework_back_receipt(
+                    hook_plan_evidence.aot_native_receipts("\n".join(bad))["framework_back"]))
+
+    def test_shared_payloads_do_not_masquerade_as_four_unique_framework_functions(self) -> None:
+        rows = hook_plan_evidence.aot_native_receipts("\n".join(_framework_native_lines()))["framework_back"]
+        # Keep the second BL and its target consistent while moving its entire
+        # payload into the first Function's code range.
+        rows[3] = rows[3].replace("target_entry=8320", "target_entry=8224").replace("target_start=8320", "target_start=8224")
+        fields = dict(part.split("=", 1) for part in rows[4].split())
+        instruction = 0x94000000 | ((8224 - int(fields["call_pc"])) // 4 & 0x03ffffff)
+        rows[4] = rows[4].replace("direct_target=8320", "direct_target=8224").replace("target_entry=8320", "target_entry=8224")
+        rows[4] = rows[4].replace("instruction=" + fields["instruction"], f"instruction={instruction}")
+        self.assertIsNone(hook_plan_evidence.framework_back_receipt(rows))
+
+    def test_direct_call_receipts_are_independently_decoded_and_range_checked(self) -> None:
+        lines = _framework_passing_lines()
+        relation = next(line for line in lines if "DartPlantFrameworkBack: phase=relation member=0" in line)
+        fields = dict(part.split("=", 1) for part in relation.partition(": ")[2].split())
+        for valid, invalid in (
+            ("caller=_handleBackGestureInvocation ", "caller=frameworkBackChannelFixture "),
+            ("runtime_caller=_handleBackGestureInvocation@102893", "runtime_caller=_handleBackGestureInvocation@12"),
+            ("caller_library=dart:mixin_deduplication", "caller_library=package:decoy/binding.dart"),
+            ("offset=4", "offset=64"), ("call_pc=4100", "call_pc=4104"),
+            ("caller_size=64", "caller_size=3"),
+            ("instruction=" + fields["instruction"], "instruction=2483027968"),  # BL with a different destination.
+            ("instruction=" + fields["instruction"], "instruction=3594453504"),  # BLR cannot prove this direct call.
+            ("direct_target=8192", "direct_target=8196"),
+            ("target_entry=8192", "target_entry=8196"), ("unique=1", "unique=0"),
+        ):
+            with self.subTest(field=valid):
+                self.assertIn(valid, relation)
+                self._assert_rejected([line.replace(valid, invalid) if line == relation else line for line in lines])
+        # A backward BL has a signed 26-bit immediate, which remains a valid receipt.
+        backwards = []
+        for line in lines:
+            if "DartPlantFrameworkBack: phase=relation " in line:
+                fields = dict(part.split("=", 1) for part in line.partition(": ")[2].split())
+                pc = 16384 + int(fields["offset"])
+                instruction = 0x94000000 | ((int(fields["direct_target"]) - pc) // 4 & 0x03ffffff)
+                line = line.replace("caller_start=4096", "caller_start=16384")
+                line = line.replace("call_pc=" + fields["call_pc"], f"call_pc={pc}")
+                line = line.replace("instruction=" + fields["instruction"], f"instruction={instruction}")
+            backwards.append(line)
+        self.assertTrue(self._analyze(backwards).passed)
+
+    def test_typed_sync_evidence_requires_exact_native_receiver_and_artifact_abi(self) -> None:
+        lines = _framework_passing_lines()
+        for member in range(3):
+            target = next(line for line in lines if f"phase=target member={member}" in line)
+            for valid, invalid in (
+                ("abi=2", "abi=1"), ("verified=1", "verified=0"),
+                ("abi_source=artifact_assisted", "abi_source=live_guess"),
+                ("parameters=" + str(2 if member < 2 else 1), "parameters=0"),
+                ("callback_mode=typed_sync", "callback_mode=observe_entry"),
+                ("receiver_proof=exact", "receiver_proof=subtype"),
+                ("runtime_type=WidgetsFlutterBinding", "runtime_type=WidgetsBinding"),
+                ("receiver_class_id=350", "receiver_class_id=351"),
+                ("receiver_class_id=350", "receiver_class_id=0"),
+                ("suspendable=0", "suspendable=1"),
+                ("requested=1", "requested=3"), ("proven=1", "proven=0"), ("physical=1", "physical=2"),
+            ):
+                with self.subTest(member=member, field=valid):
+                    self._assert_rejected([line.replace(valid, invalid) if line == target else line for line in lines])
+
+    def test_async_commit_can_claim_entry_observation_only(self) -> None:
+        lines = _framework_passing_lines()
+        for valid, invalid in (
+            ("callback_mode=observe_entry", "callback_mode=typed_sync"),
+            ("receiver_proof=unsupported", "receiver_proof=exact"),
+            ("runtime_type=unsupported", "runtime_type=WidgetsFlutterBinding"),
+            ("receiver_class_id=0", "receiver_class_id=350"),
+            ("async_leave=0", "async_leave=2"), ("async_receiver_unsupported=2", "async_receiver_unsupported=0"),
+            ("suspendable=1", "suspendable=0"), ("complete_function=0", "complete_function=1"),
+            ("complete_async=0", "complete_async=1"),
+            ('"async_scope":"entry_observation"', '"async_scope":"future_completion"'),
+        ):
+            with self.subTest(field=valid):
+                self._assert_rejected([line.replace(valid, invalid) for line in lines])
+
+    def test_callback_batches_rollback_and_unhook_must_all_be_complete(self) -> None:
+        lines = _framework_passing_lines()
+        for valid, invalid in (
+            ("start=3", "start=2"), ("update=2", "update=3"), ("cancel=1", "cancel=0"),
+            ("commit=2", "commit=1"), ("sync_enter=6", "sync_enter=5"), ("sync_leave=6", "sync_leave=5"),
+            ("receiver_proofs=6", "receiver_proofs=5"), ("async_enter=2", "async_enter=3"),
+            ("checkpoints=8", "checkpoints=7"), ("failures=0", "failures=1"),
+            ("attempts=1", "attempts=0"), ("unhooks=1", "unhooks=0"), ("callbacks=0", "callbacks=1"),
+            ("active_handles=0", "active_handles=1"), ("admission=0", "admission=1"),
+            ("plans=4", "plans=3"), ("physical=4", "physical=3"),
+            ("callbacks_after_unhook=0", "callbacks_after_unhook=1"),
+            ("resources_released=1", "resources_released=0"),
+        ):
+            with self.subTest(field=valid):
+                # A wrong stage cannot be rescued by matching counts elsewhere.
+                index = next(index for index, line in enumerate(lines) if valid in line and "DartPlantFrameworkBack:" in line)
+                changed = lines.copy()
+                changed[index] = changed[index].replace(valid, invalid)
+                self._assert_rejected(changed)
+
+    def test_dart_receipt_requires_exact_fields_boolean_checks_and_one_scenario(self) -> None:
+        lines = _framework_passing_lines()
+        index = next(index for index, line in enumerate(lines) if '"name":"framework_back"' in line)
+        event = json.loads(lines[index].partition(analyze_logcat.CI_PREFIX)[2])
+        bad = [dict(event, error="native_failure"), dict(event, unexpected=True), dict(event, checks={})]
+        for key in event:
+            omitted = event.copy()
+            del omitted[key]
+            bad.append(omitted)
+        for key in FRAMEWORK_BACK_HOOK_CHECKS:
+            for replacement in (1, False, None):
+                checks = event["checks"].copy()
+                if replacement is None:
+                    del checks[key]
+                else:
+                    checks[key] = replacement
+                bad.append(dict(event, checks=checks))
+        for invalid in bad:
+            with self.subTest(receipt=invalid):
+                self._assert_rejected(lines[:index] + [_event(**invalid)] + lines[index + 1:])
+        self._assert_rejected(lines[:index] + [lines[index]] + lines[index:])
+
+    def test_malformed_native_fields_and_errors_cannot_be_ignored(self) -> None:
+        lines = _framework_passing_lines()
+        index = next(index for index, line in enumerate(lines) if "phase=target member=0" in line)
+        for suffix in (" unique=1", " unexpected=1", " failure=missing_owner"):
+            changed = lines.copy()
+            changed[index] += suffix
+            self._assert_rejected(changed)
+        for replacement in ("-1", "0x1", "true", "1" * 1000):
+            changed = lines.copy()
+            changed[index] = changed[index].replace("target_size=64", "target_size=" + replacement)
+            self._assert_rejected(changed)
+        self._assert_rejected(lines + ["DartPlantFrameworkBack: failure=unsupported operation=install"])
+
+
 class AnalyzeLogcatTest(unittest.TestCase):
     def _analyze(
         self,
@@ -313,7 +751,7 @@ class AnalyzeLogcatTest(unittest.TestCase):
                     self.assertFalse(self._analyze(before + [_event(**bad)] + after, expected_test=name).passed)
             self.assertFalse(self._analyze(before + [_event(**event)] * 2 + after, expected_test=name).passed)
     def test_scenario_pass_label_requires_receipts(self) -> None:
-        for name in ("hook_plan", "hook_plan_async", *AOT_SCENARIOS,
+        for name in ("hook_plan", "hook_plan_async", "receiver_native_type", "receiver_native_subtype", "caller_direct_relations", *AOT_SCENARIOS,
                      "multi_isolate_group", "loader_lifecycle", "host_teardown"):
             with self.subTest(name=name):
                 lines = [_event(event="scenario", name=name, state="pass")
@@ -325,12 +763,264 @@ class AnalyzeLogcatTest(unittest.TestCase):
                                       ("3.44.1", "3.12.1", "all"), ("3.99.0", "3.99.0", None)):
             for claimed in ("first", "all", "unknown"):
                 with self.subTest(flutter=flutter, policy=claimed):
+                    base = _framework_passing_lines("all") if flutter == "3.44.1" else _passing_lines()
                     lines = [line.replace("3.22.3", flutter).replace("3.4.4", dart)
-                             .replace('"observer_policy":"first"', f'"observer_policy":"{claimed}"')
-                             for line in _passing_lines()]
+                             .replace(f'"observer_policy":"{policy or "first"}"', f'"observer_policy":"{claimed}"')
+                             for line in base]
                     report = analyze_logcat.analyze("\n".join(lines), _metadata(), expected_flutter=flutter,
                                                     expected_dart=dart, expected_test="all")
                     self.assertEqual(report.passed, claimed == policy)
+
+    def test_native_receiver_requires_its_own_receipt_in_hook_plan_aggregate(self) -> None:
+        for selector in ("receiver_native_type", "hook_plan", "all"):
+            lines = [line.replace('"test":"all"', f'"test":"{selector}"')
+                     for line in _passing_lines()]
+            self.assertTrue(self._analyze(lines, expected_test=selector).passed)
+            missing = [line for line in lines if '"name":"receiver_native_type"' not in line]
+            report = self._analyze(missing, expected_test=selector)
+            self.assertFalse(report.passed)
+            self.assertFalse(next(check for check in report.checks
+                                  if check.name == "Scenario receiver_native_type").passed)
+
+    def test_native_receiver_rejects_missing_or_contradictory_native_proof(self) -> None:
+        lines = _passing_lines()
+        native = [line for line in lines if line.startswith("DartPlantReceiverType:")]
+        self.assertEqual(len(native), 3)
+        invalid = [
+            [line for line in lines if line not in native],
+            *[[line for line in lines if line != item] for item in native],
+            *[lines + [item] for item in native],
+            [line.replace("proofs=112", "proofs=0") for line in lines],
+            [line.replace("unsupported=48", "unsupported=0") for line in lines],
+            [line.replace("different=32", "different=0") for line in lines],
+            [line.replace("requested=0x1 proven=0x1", "requested=0x1 proven=0x0") for line in lines],
+            [line.replace("failures=0", "failures=1") if line in native else line for line in lines],
+            [line.replace("allocations=65536", "allocations=0") for line in lines],
+            [line.replace("active=0", "active=1") if line in native else line for line in lines],
+            [line if line not in native else f"12-31 12:15:00.306 11111 11111 I {line}"
+             for line in lines],
+        ]
+        for index, bad in enumerate(invalid):
+            with self.subTest(case=index):
+                report = self._analyze(bad)
+                self.assertFalse(report.passed)
+                self.assertFalse(report.hook_plan_coverage["scenarios"]["receiver_native_type"]["scenario_passed"])
+
+    def test_native_receiver_supported_families_and_modes(self) -> None:
+        for flutter, dart in (("3.22.3", "3.4.4"), ("3.24.0", "3.5.0"), ("3.44.1", "3.12.1")):
+            for mode in ("release", "profile"):
+                with self.subTest(flutter=flutter, mode=mode):
+                    lines = [line.replace("3.22.3", flutter).replace("3.4.4", dart)
+                             .replace('"mode":"release"', f'"mode":"{mode}"')
+                             .replace('"test":"all"', '"test":"receiver_native_type"')
+                             for line in _passing_lines()]
+                    report = analyze_logcat.analyze("\n".join(lines), _metadata(),
+                                                    expected_flutter=flutter, expected_dart=dart,
+                                                    expected_test="receiver_native_type", expected_mode=mode)
+                    self.assertTrue(report.passed, [check for check in report.checks if not check.passed])
+                    self.assertEqual(report.hook_plan_coverage["scenarios"]["receiver_native_type"]
+                                     ["receipt"]["scope"], "native_receiver_type")
+
+    def test_native_receiver_optional_relocation_requires_matching_native_observation(self) -> None:
+        lines = [line.replace('"receiver_relocated":false', '"receiver_relocated":true')
+                 .replace('"require_relocation":false', '"require_relocation":true')
+                 .replace("relocated=0 require_relocation=0", "relocated=1 require_relocation=1")
+                 if '"name":"receiver_native_type"' in line or line.startswith("DartPlantReceiverType:") else line
+                 for line in _passing_lines()]
+        self.assertTrue(self._analyze(lines).passed)
+        for old, new in (('"receiver_relocated":true', '"receiver_relocated":false'),
+                         ("relocated=1 require_relocation=1", "relocated=0 require_relocation=1")):
+            with self.subTest(field=old):
+                self.assertFalse(self._analyze([line.replace(old, new) for line in lines]).passed)
+
+    def test_native_subtype_requires_its_own_receipt_in_hook_plan_aggregate(self) -> None:
+        for selector in ("receiver_native_subtype", "hook_plan", "all"):
+            lines = [line.replace('"test":"all"', f'"test":"{selector}"')
+                     for line in _passing_lines()]
+            self.assertTrue(self._analyze(lines, expected_test=selector).passed)
+            missing = [line for line in lines if '"name":"receiver_native_subtype"' not in line]
+            report = self._analyze(missing, expected_test=selector)
+            self.assertFalse(report.passed)
+            self.assertFalse(next(check for check in report.checks
+                                  if check.name == "Scenario receiver_native_subtype").passed)
+
+    def test_native_subtype_rejects_missing_duplicate_or_contradictory_native_proof(self) -> None:
+        lines = _passing_lines()
+        native = [line for line in lines if line.startswith("DartPlantReceiverSubtype:")]
+        self.assertEqual(len(native), 3)
+        invalid = [
+            [line for line in lines if line not in native],
+            *[[line for line in lines if line != item] for item in native],
+            *[lines + [item] for item in native],
+        ]
+        for old, new in (
+            ("status=0", "status=1"), ("abi=2", "abi=1"), ("verified=1", "verified=0"),
+            ("parameters=5", "parameters=4"), ("proven=0x1", "proven=0x0"),
+            ("targets=1", "targets=2"), ("pass=1", "pass=0"), ("rounds=2", "rounds=1"),
+            ("cases=32", "cases=24"), ("enter=64", "enter=63"), ("leave=64", "leave=65"),
+            ("original=64", "original=128"), ("proofs=128", "proofs=64"),
+            ("subtype=64", "subtype=0"), ("not_subtype=32", "not_subtype=0"),
+            ("unsupported=32", "unsupported=0"), ("failures=0", "failures=1"),
+            ("gc_attempts=1", "gc_attempts=0"), ("allocations=65536", "allocations=0"),
+            ("relocated=0", "relocated=1"), ("receiver_classes=7", "receiver_classes=6"),
+            ("active=0", "active=1"), ("phase=unhooked", "phase=active"),
+        ):
+            invalid.append([line if line not in native else line.replace(old, new) for line in lines])
+        invalid.extend([
+            [line for line in lines if line not in native] + list(reversed(native)),
+            [line if line not in native else f"12-31 12:15:00.306 11111 11111 I {line}"
+             for line in lines],
+        ])
+        for index, bad in enumerate(invalid):
+            with self.subTest(case=index):
+                report = self._analyze(bad)
+                self.assertFalse(report.passed)
+                self.assertFalse(report.hook_plan_coverage["scenarios"]["receiver_native_subtype"]
+                                 ["scenario_passed"])
+
+    def test_native_subtype_rejects_incomplete_or_mislabeled_dart_receipt(self) -> None:
+        lines = _passing_lines()
+        original = next(line for line in lines if '"name":"receiver_native_subtype"' in line)
+        event = json.loads(original.split("DARTPLANT_CI ", 1)[1])
+        invalid = []
+        for key in NATIVE_RECEIVER_SUBTYPE_CHECKS:
+            for replacement in (False, 1, None):
+                bad = copy.deepcopy(event)
+                if replacement is None:
+                    del bad["checks"][key]
+                else:
+                    bad["checks"][key] = replacement
+                invalid.append(bad)
+        for key in ("rounds", "cases", "supported_cases", "true_cases", "false_cases",
+                    "unsupported_cases", "receiver_classes", "gc_allocations"):
+            for replacement in (0, True, str(event[key]), None):
+                bad = copy.deepcopy(event)
+                if replacement is None:
+                    del bad[key]
+                else:
+                    bad[key] = replacement
+                invalid.append(bad)
+        invalid.extend([
+            {**event, "scope": "native_receiver_type"},
+            {**event, "comparison": "exact_runtime_type"},
+            {**event, "oracle": "Dart_runtimeType_equality"},
+            {**event, "receiver_relocated": 0},
+            {**event, "receiver_relocated": True},
+            {**event, "gc_allocations": 65537},
+            {**event, "gc_allocations": 16385},
+            {**event, "error": "timeout"},
+            {**event, "require_relocation": True},
+            {**event, "checks": {**event["checks"], "extra": True}},
+        ])
+        for bad in invalid:
+            with self.subTest(event=bad):
+                self.assertFalse(self._analyze([_event(**bad) if line == original else line
+                                                for line in lines]).passed)
+        self.assertFalse(self._analyze(lines + [original]).passed)
+
+    def test_native_subtype_accepts_gc_pressure_without_requiring_relocation(self) -> None:
+        for relocated in (False, True):
+            for allocations in (8192, 65536):
+                with self.subTest(relocated=relocated, allocations=allocations):
+                    lines = [
+                        line.replace('"gc_allocations":65536', f'"gc_allocations":{allocations}')
+                        .replace("allocations=65536", f"allocations={allocations}")
+                        .replace('"receiver_relocated":false',
+                                 f'"receiver_relocated":{str(relocated).lower()}')
+                        .replace("relocated=0", f"relocated={int(relocated)}")
+                        if '"name":"receiver_native_subtype"' in line
+                        or line.startswith("DartPlantReceiverSubtype:") else line
+                        for line in _passing_lines()
+                    ]
+                    self.assertTrue(self._analyze(lines).passed)
+
+    def test_native_subtype_supported_families_and_modes(self) -> None:
+        for flutter, dart in (("3.22.3", "3.4.4"), ("3.24.0", "3.5.0"), ("3.44.1", "3.12.1")):
+            for mode in ("release", "profile"):
+                with self.subTest(flutter=flutter, mode=mode):
+                    lines = [line.replace("3.22.3", flutter).replace("3.4.4", dart)
+                             .replace('"mode":"release"', f'"mode":"{mode}"')
+                             .replace('"test":"all"', '"test":"receiver_native_subtype"')
+                             for line in _passing_lines()]
+                    report = analyze_logcat.analyze("\n".join(lines), _metadata(),
+                                                    expected_flutter=flutter, expected_dart=dart,
+                                                    expected_test="receiver_native_subtype", expected_mode=mode)
+                    self.assertTrue(report.passed, [check for check in report.checks if not check.passed])
+                    self.assertEqual(report.hook_plan_coverage["scenarios"]["receiver_native_subtype"]
+                                     ["receipt"]["scope"], "native_receiver_subtype")
+
+    def test_caller_discovery_requires_its_own_receipt_and_scope(self) -> None:
+        for selector in ("caller_direct_relations", "hook_plan", "all"):
+            lines = [line.replace('"test":"all"', f'"test":"{selector}"')
+                     for line in _passing_lines()]
+            self.assertTrue(self._analyze(lines, expected_test=selector).passed)
+            missing = [line for line in lines if '"name":"caller_direct_relations"' not in line]
+            self.assertFalse(self._analyze(missing, expected_test=selector).passed)
+        report = self._analyze(_passing_lines())
+        proof = report.hook_plan_coverage["functions"]["Global.hookPlanAlias"]["caller_direct_relations"]
+        self.assertEqual(proof["evidence"]["caller"], "decoded_and_observed_direct_paths")
+        self.assertEqual(proof["evidence"]["inline"], "unknown")
+        self.assertEqual(report.fixture_coverage.semantic_function_coverage, "not_established")
+
+    def test_caller_discovery_rejects_incomplete_or_contradictory_native_receipts(self) -> None:
+        lines = _passing_lines()
+        native = [line for line in lines if line.startswith("DartPlantCallerDiscovery:")]
+        self.assertEqual(len(native), 6)
+        invalid = [*[lines + [row] for row in native],
+                   *[[line for line in lines if line != row] for row in native],
+                   [line for line in lines if line not in native] + list(reversed(native))]
+        for old, new in (
+            ("relations=4", "relations=0"), ("scanned_callers=8", "scanned_callers=0"),
+            ("scanned_bytes=1024", "scanned_bytes=1"), ("direct_calls=12", "direct_calls=1"),
+            ("oracle_matches=2", "oracle_matches=0"), ("decoy_relations=0", "decoy_relations=1"),
+            ("caller_graph_complete=0", "caller_graph_complete=1"),
+            ("retained_scope_complete=0", "retained_scope_complete=1"),
+            ("entry_mask=3", "entry_mask=0"), ("evidence=3323", "evidence=251"),
+            ("offset=4", "offset=64"), ("call_pc=4100", "call_pc=4101"),
+            ("target=8192", "target=0"), ("generation=3", "generation=0"),
+            ("enter=32", "enter=31"), ("leave=32", "leave=33"),
+            ("original=48", "original=32"), ("direct=16", "direct=32"),
+            ("filtered=32", "filtered=0"), ("checkpoints=64", "checkpoints=0"),
+            ("failures=0", "failures=1"), ("active=0", "active=1"),
+        ):
+            invalid.append([line.replace(old, new) if line in native else line for line in lines])
+        invalid.extend([
+            [line.replace("group=1", "group=2") if "caller=hookPlanOptimized" in line else line
+             for line in lines],
+            [line.replace("hookPlanOptimized", "hookPlanDirect") if line in native else line
+             for line in lines],
+            [f"12-31 12:15:00.306 11111 11111 I {line}" if line in native else line for line in lines],
+        ])
+        for index, bad in enumerate(invalid):
+            with self.subTest(case=index):
+                self.assertFalse(self._analyze(bad).passed)
+
+    def test_caller_discovery_rejects_dart_only_pass_or_complete_graph_claim(self) -> None:
+        lines = _passing_lines()
+        original = next(line for line in lines if '"name":"caller_direct_relations"' in line)
+        event = json.loads(original.split("DARTPLANT_CI ", 1)[1])
+        invalid = []
+        for key in CALLER_DIRECT_RELATION_CHECKS:
+            for replacement in (False, 1, None):
+                bad = copy.deepcopy(event)
+                if replacement is None:
+                    del bad["checks"][key]
+                else:
+                    bad["checks"][key] = replacement
+                invalid.append(bad)
+        for key in ("rounds", "selected_callers", "calls_per_round", "original_calls"):
+            invalid.extend([{**event, key: 0}, {**event, key: True}])
+        invalid.extend([
+            {**event, "caller_graph_complete": True}, {**event, "caller_graph_complete": 0},
+            {**event, "scope": "all_callers"}, {**event, "discovery_source": "compiler_sidecar"},
+            {**event, "oracle": "same_native_parser"}, {**event, "error": "timeout"},
+            {**event, "checks": {**event["checks"], "complete": True}},
+        ])
+        for bad in invalid:
+            with self.subTest(event=bad):
+                self.assertFalse(self._analyze([_event(**bad) if line == original else line
+                                                for line in lines]).passed)
+        self.assertFalse(self._analyze(lines + [original]).passed)
 
     def test_behavior_native_edges_and_caller_frames_are_independent(self):
         lines = _passing_lines()
@@ -339,24 +1029,93 @@ class AnalyzeLogcatTest(unittest.TestCase):
             "caller": "hookPlanOptimized", "hits": 16, "depth": 2,
             "frames": ["hookPlanOptimized", "hookPlanInline", "hookPlanInlineInner"],
         })
-        self.assertEqual(len(coverage["scenarios"]["receiver_dispatch"]["native"]), 10)
+        self.assertEqual(len(coverage["scenarios"]["receiver_dispatch"]["native"]), 20)
         relations = [line for line in lines if "DartPlantRelation:" in line]
         self.assertTrue(self._analyze([line for line in lines if line not in relations]
                                       + list(reversed(relations))).passed)
         for index, line in enumerate(lines):
-            if line.startswith(("DartPlantBehavior:", "DartPlantRelation:")):
+            if line.startswith(("DartPlantBehavior:", "DartPlantRelation:", "DartPlantDispatchSet:")):
                 with self.subTest(line=line):
                     self.assertFalse(self._analyze(lines[:index] + lines[index + 1:]).passed)
                     self.assertFalse(self._analyze(lines + [line]).passed)
-                    invalid = line.replace("pass=1", "pass=0").replace("hits=", "hits=0")
+                    invalid = line + " extra=1"
                     self.assertFalse(self._analyze(lines[:index] + [invalid] + lines[index+1:]).passed)
         for old, new in (("caller=hookPlanDynamic", "caller=hookPlanChecked"), ("depth=2", "depth=1"),
                          ("hookPlanInline>hookPlanInlineInner", "hookPlanInlineInner>hookPlanInline"),
-                         ("frames=hookPlanDirect", "frames=hookPlanOptimized"), ("step=7", "step=6")):
+                         ("frames=hookPlanDirect", "frames=hookPlanOptimized")):
             self.assertFalse(self._analyze([line.replace(old, new) for line in lines]).passed)
-        first = lines.index("DartPlantBehavior: op=64 step=1 pass=1")
+        first = next(index for index, line in enumerate(lines)
+                     if "DartPlantDispatchSet: phase=relation member=0 " in line)
         lines[first], lines[first+1] = lines[first+1], lines[first]
         self.assertFalse(self._analyze(lines).passed)
+
+    def test_dispatch_set_requires_exact_native_relation_and_member_receipts(self) -> None:
+        lines = _passing_lines()
+        native = _dispatch_native_lines()
+        parsed = hook_plan_evidence.aot_native_receipts("\n".join(native))["receiver_dispatch"]
+        self.assertTrue(hook_plan_evidence.dispatch_target_set_passed(parsed))
+        # Physical order is an implementation detail; aliases must retain the same relation.
+        reverse = [row.replace("physical=0", "physical=X").replace("physical=1", "physical=0")
+                   .replace("physical=X", "physical=1") for row in parsed]
+        self.assertTrue(hook_plan_evidence.dispatch_target_set_passed(reverse))
+        for old, new in (
+            ("proofs=4", "proofs=3"), ("functions=2", "functions=1"),
+            ("same_cid=1", "same_cid=0"), ("generic_rejected=2", "generic_rejected=0"),
+            ("generic_native_different=2", "generic_native_different=0"),
+            ("observers_removed=1", "observers_removed=0"),
+            ("source_types_released=3", "source_types_released=0"),
+            ("attempts=2", "attempts=1"), ("unhooks=1", "unhooks=0"),
+            ("active_handle=0", "active_handle=1"), ("installed=4", "installed=3"),
+            ("complete_target_set=0", "complete_target_set=1"),
+            ("exact=1", "exact=0"), ("parameters=1", "parameters=0"),
+            ("class_id=300", "class_id=301"), ("oracle_matches=1", "oracle_matches=0"),
+            ("instruction=3594453504", "instruction=2483027968"),
+            ("call_pc=4112", "call_pc=4116"), ("caller_size=64", "caller_size=12"),
+            ("target_entry=8192", "target_entry=8320"),
+            ("library=package:dartplant_fixture/main.dart", "library=package:dartplant_fixture/hook_plan_decoy.dart"),
+            ("target=HookPlanBase.compute", "target=HookPlanSubject.compute"),
+            ("generation=3", "generation=0"), ("engine=1", "engine=0"),
+            ("group=1", "group=0"), ("image=1", "image=0"), ("epoch=1", "epoch=0"),
+            ("coverage=5", "coverage=4"), ("coverage=4", "coverage=5"),
+            ("entries=1", "entries=0"), ("leaves=1", "leaves=0"), ("unwinds=0", "unwinds=1"),
+            ("generic_filtered=2", "generic_filtered=0"),
+            ("negative_filtered=3", "negative_filtered=0"),
+            ("callbacks_after_unhook=0", "callbacks_after_unhook=1"),
+            ("resources_released=1", "resources_released=0"),
+        ):
+            with self.subTest(field=old):
+                self.assertFalse(self._analyze([line.replace(old, new) if "DartPlantDispatchSet:" in line
+                                                else line for line in lines]).passed)
+        for bit in (1, 2, 8, 16, 32, 64, 512, 1024, 2048, 4096, 8192):
+            with self.subTest(evidence_bit=bit):
+                self.assertFalse(hook_plan_evidence.dispatch_target_set_passed(
+                    [row.replace("evidence=15995", f"evidence={15995 ^ bit}") for row in parsed]))
+        for change in ("generation=4", "engine=2", "group=2", "image=2", "epoch=2"):
+            bad = list(parsed)
+            key, _ = change.split("=")
+            source = "generation=3" if key == "generation" else key + "=1"
+            bad[1] = bad[1].replace(source, change)
+            self.assertFalse(hook_plan_evidence.dispatch_target_set_passed(bad))
+        for index in (9, 10, 11, 12, 15, 16, 17, 18):
+            bad = list(parsed)
+            bad[index] = bad[index].replace("physical=0", "physical=X").replace("physical=1", "physical=0")
+            bad[index] = bad[index].replace("physical=X", "physical=1")
+            self.assertFalse(hook_plan_evidence.dispatch_target_set_passed(bad))
+
+    def test_dispatch_set_rejects_dart_flags_without_native_and_overstated_scope(self) -> None:
+        lines = _passing_lines()
+        self.assertFalse(self._analyze([line for line in lines if "DartPlantDispatchSet:" not in line]).passed)
+        original = next(line for line in lines if '"name":"receiver_dispatch"' in line)
+        event = json.loads(original.partition("DARTPLANT_CI ")[2])
+        for key, replacement in (("relation_scope", "all_overrides"), ("abi_source", "native_only"),
+                                 ("complete_target_set", True), ("complete_target_set", 0)):
+            bad = {**event, key: replacement}
+            self.assertFalse(self._analyze([_event(**bad) if row == original else row for row in lines]).passed)
+        for key in BEHAVIOR_SCENARIOS["receiver_dispatch"][1]:
+            for replacement in (False, 1):
+                bad = copy.deepcopy(event)
+                bad["checks"][key] = replacement
+                self.assertFalse(self._analyze([_event(**bad) if row == original else row for row in lines]).passed)
 
     def test_relation_requires_source_correct_kind_and_stale_control(self):
         for valid, invalid in (("evidence=251", "evidence=249"), ("evidence=507", "evidence=251"),
@@ -437,12 +1196,14 @@ class AnalyzeLogcatTest(unittest.TestCase):
 
     def test_hook_plan_cases_have_independent_selectors_and_strict_receipts(self) -> None:
         lines = [line for line in _passing_lines() if '"event":"suite"' not in line]
-        scenarios = ("hook_plan", "hook_plan_async", "receiver_dispatch", "future_boundary",
+        scenarios = ("hook_plan", "hook_plan_async", "receiver_dispatch", "receiver_native_type", "future_boundary",
                      "framework_back", *AOT_SCENARIOS)
         base = [line for line in lines if not any(f'"name":"{name}"' in line for name in scenarios)]
         for name in scenarios:
             line = next(line for line in lines if f'"name":"{name}"' in line)
             case = base + [_event(event="suite", state="pass", test=name)]
+            if name == "hook_plan":
+                case.append(next(line for line in lines if '"name":"receiver_native_type"' in line))
             result = self._analyze(case + [line], expected_test=name)
             self.assertTrue(result.passed, name)
             self.assertFalse(result.fixture_coverage.full_scenario_set_verified)
@@ -504,6 +1265,10 @@ class AnalyzeLogcatTest(unittest.TestCase):
         self.assertEqual(set(functions["Global.verifiedAbiInt64"]),
                          {"aot_full", "aot_artifact", "aot_consumer"})
         self.assertEqual(set(functions["HookPlanSubject.compute"]), {"hook_plan", "receiver_dispatch"})
+        self.assertEqual(functions["HookPlanSubject.compute"]["receiver_dispatch"]["evidence"]["dispatch"],
+                         "native_exact_receiver_target_set")
+        self.assertEqual(functions["HookPlanBase.compute"]["receiver_dispatch"]["evidence"]["entry"],
+                         "observed_unique_function_entry")
         self.assertEqual(functions["Global.hookPlanAlias"]["hook_plan"]["evidence"]["inline"],
                          "compiler_frames_and_residual_call")
         self.assertEqual(functions["Global.semanticThrow"]["aot_exception"]["evidence"]["exception"],

@@ -1264,6 +1264,86 @@ DartPlantStatus EnsureInstrumentedAddBindingsCurrent() {
     return DARTPLANT_OK;
 }
 
+bool HasCurrentMethodIdentityReceipt(const DartPlantMethod* method) {
+    if (method == nullptr || method->function == nullptr ||
+        !dartplant::IsCurrentRuntimeMethod(g_runtime, method)) {
+        return false;
+    }
+    const auto& function = *method->function;
+    // Retention can differ between Class.functions and InstructionsTable. Each
+    // supported lookup source still needs the same current, unique Code owner.
+    const bool source_proven =
+        function.source == dartplant::DartFunctionSource::kOfflineSnapshotIndex ||
+        (function.source == dartplant::DartFunctionSource::kLiveVm &&
+         function.live_observation_receipt && function.function_object == 0 &&
+         function.code_object == 0);
+    const auto& target = function.code_target;
+    if (!source_proven || target == nullptr || !target->HasProvenUniqueIdentity() ||
+        target->owner != function.owner || target->image_id != function.image_id) {
+        return false;
+    }
+    const auto payload = target->Payload();
+    return payload != nullptr && payload->HasExactIdentity() && payload->owner == function.owner &&
+           payload->image_id == function.image_id &&
+           target->entry == dartplant_method_runtime_address(method) &&
+           payload->Contains(target->entry, target->code_size);
+}
+
+bool HasForcedStackClosureIdentityReceipt(const DartPlantMethod* method) {
+    return HasCurrentMethodIdentityReceipt(method) && method->function->function_kind == 2 &&
+           method->function->closure_call_entry_only &&
+           method->record.entry_kind == DARTPLANT_ENTRY_DEFAULT;
+}
+
+bool HasTypeArgumentsClosureGenerationReceipt(const DartPlantMethod* method, DartPlantHook* hook) {
+    if (method == nullptr || method->function == nullptr || hook == nullptr) return false;
+    std::shared_ptr<const dartplant::abi::DartCallLayout> layout;
+    DartPlantVmAdapter* adapter = nullptr;
+    {
+        std::lock_guard lock(hook->mutex);
+        if (!hook->active || hook->code_target != method->function->code_target ||
+            hook->runtime_generation != method->runtime_generation ||
+            hook->expected_runtime_generation != method->expected_runtime_generation) {
+            return false;
+        }
+        layout = hook->call_layout;
+        adapter = hook->vm_adapter;
+    }
+    if (adapter == nullptr || adapter != dartplant_fixture_dart_api_adapter() ||
+        layout == nullptr || !layout->vm_semantic_observation_receipt ||
+        !layout->closure_signature.has_value() || !layout->has_closure_receiver ||
+        !layout->has_arguments_descriptor || layout->vm_call_profile == nullptr ||
+        layout->vm_object_profile == nullptr || layout->vm_artifact_generation == 0 ||
+        layout->vm_isolate_generation == 0) {
+        return false;
+    }
+    // These are the four capability receipts actually consumed by the hook's
+    // closure mapping. Each keeps its own domain/profile authority; only the
+    // artifact/isolate generations must agree with the installed layout.
+    constexpr std::array<uint64_t, 4> kCapabilities = {
+        DARTPLANT_VM_CAP_INVOCATION_CALL_ABI,
+        DARTPLANT_VM_CAP_FUNCTION_TYPE_LAYOUT,
+        DARTPLANT_VM_CAP_ARGUMENTS_DESCRIPTOR_LAYOUT,
+        DARTPLANT_VM_CAP_CLOSURE_CALL_LAYOUT,
+    };
+    for (const uint64_t capability : kCapabilities) {
+        DartPlantVmCapabilityProof proof{};
+        proof.struct_size = sizeof(proof);
+        const dartplant::RuntimeProfileRecord* profile = nullptr;
+        if (dartplant::VmAdapterGetCapabilityBinding(adapter, capability, &proof, &profile) !=
+                DARTPLANT_OK ||
+            proof.artifact_generation != layout->vm_artifact_generation ||
+            proof.isolate_generation != layout->vm_isolate_generation ||
+            (capability == DARTPLANT_VM_CAP_INVOCATION_CALL_ABI &&
+             profile != layout->vm_call_profile) ||
+            (capability == DARTPLANT_VM_CAP_FUNCTION_TYPE_LAYOUT &&
+             profile != layout->vm_object_profile)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 DartPlantStatus InstallForcedStackClosureHook() {
     if (g_forced_stack_closure_hook != nullptr) return DARTPLANT_ALREADY_HOOKED;
     const DartPlantMethodQuery query = {
@@ -1276,30 +1356,23 @@ DartPlantStatus InstallForcedStackClosureHook() {
     };
     const DartPlantStatus lookup_status =
         dartplant_runtime_find_method(g_runtime, &query, &g_forced_stack_closure);
-    const bool identity_ok =
-        lookup_status == DARTPLANT_OK && g_forced_stack_closure != nullptr &&
-        g_forced_stack_closure->function != nullptr &&
-        g_forced_stack_closure->function->source ==
-            dartplant::DartFunctionSource::kOfflineSnapshotIndex &&
-        g_forced_stack_closure->function->function_kind == 2 &&
-        g_forced_stack_closure->function->closure_call_entry_only &&
-        g_forced_stack_closure->function->code_target != nullptr &&
-        g_forced_stack_closure->function->code_target->HasProvenUniqueIdentity();
+    const auto* function =
+        g_forced_stack_closure == nullptr ? nullptr : g_forced_stack_closure->function.get();
+    const bool source_live =
+        function != nullptr && function->source == dartplant::DartFunctionSource::kLiveVm;
+    const bool source_offline =
+        function != nullptr &&
+        function->source == dartplant::DartFunctionSource::kOfflineSnapshotIndex;
+    const bool identity_ok = lookup_status == DARTPLANT_OK &&
+                             HasForcedStackClosureIdentityReceipt(g_forced_stack_closure);
     if (!identity_ok) {
         __android_log_print(
             ANDROID_LOG_ERROR, kTag,
-            "artifact closure identity failed status=%d method=%p source_offline=%u kind=%u default_only=%u error=%s",
-            lookup_status, g_forced_stack_closure,
-            static_cast<unsigned>(g_forced_stack_closure != nullptr &&
-                                  g_forced_stack_closure->function != nullptr &&
-                                  g_forced_stack_closure->function->source ==
-                                      dartplant::DartFunctionSource::kOfflineSnapshotIndex),
-            g_forced_stack_closure == nullptr || g_forced_stack_closure->function == nullptr
-                ? 0U
-                : g_forced_stack_closure->function->function_kind,
-            static_cast<unsigned>(g_forced_stack_closure != nullptr &&
-                                  g_forced_stack_closure->function != nullptr &&
-                                  g_forced_stack_closure->function->closure_call_entry_only),
+            "artifact closure identity failed status=%d method=%p source_live=%u source_offline=%u kind=%u default_only=%u error=%s",
+            lookup_status, g_forced_stack_closure, static_cast<unsigned>(source_live),
+            static_cast<unsigned>(source_offline),
+            function == nullptr ? 0U : function->function_kind,
+            static_cast<unsigned>(function != nullptr && function->closure_call_entry_only),
             dartplant_last_error());
         return lookup_status == DARTPLANT_OK ? DARTPLANT_PROFILE_MISMATCH : lookup_status;
     }
@@ -1322,14 +1395,28 @@ DartPlantStatus InstallForcedStackClosureHook() {
 
     DartPlantRuntimeProfile profile{};
     dartplant_runtime_profile_init_arm64_aot(&profile);
-    const DartPlantStatus hook_status =
-        InstallMethodHook(g_forced_stack_closure, profile, nullptr, &g_forced_stack_closure_hook,
-                          OnForcedStackClosureEnter);
+    // A retained live closure binds its copied FunctionType/call semantics to
+    // the adapter's current capability generations at admission. The raw
+    // callback helper intentionally has no VM adapter and cannot supply that
+    // binding, even when the exact artifact has already proven the stack ABI.
+    const DartPlantHookOptions options = {
+        .struct_size = sizeof(options),
+        .flags = 0,
+        .on_enter = OnForcedStackClosureEnter,
+        .on_leave = nullptr,
+        .user_data = nullptr,
+        .vm_adapter = dartplant_fixture_dart_api_adapter(),
+    };
+    if (options.vm_adapter == nullptr) return DARTPLANT_VM_BRIDGE_UNAVAILABLE;
+    const DartPlantStatus hook_status = dartplant_runtime_hook_method_with_profile(
+        g_runtime, g_forced_stack_closure, &profile, &options, &g_forced_stack_closure_hook);
     __android_log_print(
         hook_status == DARTPLANT_OK ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
-        "artifact closure hook status=%d source_offline=1 kind=%u default_only=%u receiver_x0=1 typed_stack=1 args_desc=1 target=0x%llx error=%s",
-        hook_status, g_forced_stack_closure->function->function_kind,
+        "artifact closure hook status=%d source_live=%u source_offline=%u identity_receipt=%u kind=%u default_only=%u receiver_x0=1 typed_stack=1 args_desc=1 vm_adapter=%p target=0x%llx error=%s",
+        hook_status, static_cast<unsigned>(source_live), static_cast<unsigned>(source_offline),
+        static_cast<unsigned>(identity_ok), g_forced_stack_closure->function->function_kind,
         static_cast<unsigned>(g_forced_stack_closure->function->closure_call_entry_only),
+        options.vm_adapter,
         static_cast<unsigned long long>(dartplant_method_runtime_address(g_forced_stack_closure)),
         hook_status == DARTPLANT_OK ? "none" : dartplant_last_error());
     return hook_status;
@@ -1363,13 +1450,11 @@ DartPlantStatus InstallTypeArgumentsProofHook(Dart_Handle retained_closure) {
     };
     const DartPlantStatus lookup_status =
         dartplant_runtime_find_method(g_runtime, &query, &g_type_arguments_closure);
-    const bool identity_ok =
-        lookup_status == DARTPLANT_OK && g_type_arguments_closure != nullptr &&
-        g_type_arguments_closure->function != nullptr &&
-        g_type_arguments_closure->function->function_kind == 2 &&
-        g_type_arguments_closure->function->closure_call_entry_only &&
-        g_type_arguments_closure->function->code_target != nullptr &&
-        g_type_arguments_closure->function->code_target->HasProvenUniqueIdentity();
+    const bool identity_ok = lookup_status == DARTPLANT_OK &&
+                             HasCurrentMethodIdentityReceipt(g_type_arguments_closure) &&
+                             g_type_arguments_closure->function->function_kind == 2 &&
+                             g_type_arguments_closure->function->closure_call_entry_only &&
+                             g_type_arguments_closure->record.entry_kind == DARTPLANT_ENTRY_DEFAULT;
     if (!identity_ok) {
         __android_log_print(
             ANDROID_LOG_ERROR, kTag,
@@ -1416,11 +1501,11 @@ DartPlantStatus InstallTypeArgumentsProofHook(Dart_Handle retained_closure) {
             dartplant_method_runtime_address(g_type_arguments_closure)));
 
     // The retained Closure relation above is an observation-time cross-check
-    // only. Function* is a compacting-GC object, so never promote the artifact
-    // method by caching retained_function_raw into the long-lived method model.
-    // Compiler ABI validation consumes the parent signatureProbe semantic
-    // snapshot captured inside the V5 heap-observation lease, while the
-    // artifact keeps owning the exact implicit-closure entry certificate.
+    // only. Function* is a compacting-GC object, so never cache
+    // retained_function_raw into the long-lived method model. Compiler ABI
+    // validation consumes this closure's immutable semantic snapshot when it
+    // is retained, or the parent's snapshot for the artifact-only path. The
+    // exact artifact remains the independent physical-entry/ABI certificate.
 
 #if defined(DARTPLANT_DART_PLANT_TYPE_ARGUMENTS_CLOSURE_ABI_EVIDENCE_AVAILABLE)
     const DartPlantStatus evidence_status = dartplant_runtime_register_compiler_abi_evidence(
@@ -1483,12 +1568,8 @@ DartPlantStatus InstallAdvancedOrdinaryAotHooks() {
         !FindLiveTopLevelMethod("verifiedAbiDouble", &g_verified_abi_double)) {
         return DARTPLANT_METHOD_NOT_FOUND;
     }
-    const bool ordinary_aot_resolved =
-        g_verified_abi_double != nullptr && g_verified_abi_double->function != nullptr &&
-        (g_verified_abi_double->function->source == dartplant::DartFunctionSource::kLiveVm ||
-         g_verified_abi_double->function->source ==
-             dartplant::DartFunctionSource::kOfflineSnapshotIndex) &&
-        dartplant_method_runtime_address(g_verified_abi_double) != 0;
+    const bool ordinary_identity_receipt = HasCurrentMethodIdentityReceipt(g_verified_abi_double);
+    const bool ordinary_aot_resolved = ordinary_identity_receipt;
     const DartPlantStatus ordinary_index_status =
         ordinary_aot_resolved ? DARTPLANT_OK : DARTPLANT_METHOD_NOT_FOUND;
     DartPlantStatus ordinary_evidence_status = DARTPLANT_NOT_INITIALIZED;
@@ -1547,7 +1628,7 @@ DartPlantStatus InstallAdvancedOrdinaryAotHooks() {
         ordinary_observer_hook_status == DARTPLANT_OK;
     __android_log_print(
         ordinary_aot_discovery ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
-        "DartPlant ordinary AOT discovery: %u index_status=%d evidence_status=%d abi_info_status=%d abi_state=%u verified_layout=%u hook_status=%d observer_hook_status=%d source=%s source_live=%u source_offline=%u entry=0x%llx function=0x%llx code=0x%llx error=%s",
+        "DartPlant ordinary AOT discovery: %u index_status=%d evidence_status=%d abi_info_status=%d abi_state=%u verified_layout=%u hook_status=%d observer_hook_status=%d source=%s source_live=%u source_offline=%u identity_receipt=%u entry=0x%llx function=0x%llx code=0x%llx error=%s",
         static_cast<unsigned>(ordinary_aot_discovery), ordinary_index_status,
         ordinary_evidence_status, ordinary_abi_info_status,
         static_cast<unsigned>(ordinary_abi_info.state),
@@ -1567,6 +1648,7 @@ DartPlantStatus InstallAdvancedOrdinaryAotHooks() {
                               g_verified_abi_double->function != nullptr &&
                               g_verified_abi_double->function->source ==
                                   dartplant::DartFunctionSource::kOfflineSnapshotIndex),
+        static_cast<unsigned>(ordinary_identity_receipt),
         static_cast<unsigned long long>(
             g_verified_abi_double == nullptr
                 ? 0
@@ -3074,17 +3156,22 @@ dartplant_fixture_forced_stack_closure_probe() {
                                 g_forced_stack_closure->function != nullptr &&
                                 g_forced_stack_closure->function->source ==
                                     dartplant::DartFunctionSource::kOfflineSnapshotIndex;
+    const bool source_live =
+        g_forced_stack_closure != nullptr && g_forced_stack_closure->function != nullptr &&
+        g_forced_stack_closure->function->source == dartplant::DartFunctionSource::kLiveVm;
+    const bool identity_ok = HasForcedStackClosureIdentityReceipt(g_forced_stack_closure);
     const bool receiver_x0 = g_forced_stack_closure != nullptr &&
                              g_forced_stack_closure->function != nullptr &&
                              g_forced_stack_closure->function->closure_call_entry_only;
     const bool active =
         g_forced_stack_closure_hook != nullptr && g_forced_stack_closure_hook->active;
-    const bool passed = enter == 1 && failures == 0 && source_offline && receiver_x0 && active;
+    const bool passed = enter == 1 && failures == 0 && identity_ok && receiver_x0 && active;
     __android_log_print(
         passed ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
-        "artifact closure receiver probe enter=%llu failures=%llu source_offline=%u receiver_x0=%u active=%u passed=%u",
+        "artifact closure receiver probe enter=%llu failures=%llu source_live=%u source_offline=%u identity_receipt=%u receiver_x0=%u active=%u passed=%u",
         static_cast<unsigned long long>(enter), static_cast<unsigned long long>(failures),
-        static_cast<unsigned>(source_offline), static_cast<unsigned>(receiver_x0),
+        static_cast<unsigned>(source_live), static_cast<unsigned>(source_offline),
+        static_cast<unsigned>(identity_ok), static_cast<unsigned>(receiver_x0),
         static_cast<unsigned>(active), static_cast<unsigned>(passed));
     return passed ? 1 : 0;
 }
@@ -3283,28 +3370,42 @@ dartplant_fixture_type_arguments_proof() {
         dartplant_flutter_vm_adapter_failed_capabilities(g_flutter_vm_adapter);
     const uint64_t capability_verified =
         dartplant_flutter_vm_adapter_verified_capabilities(g_flutter_vm_adapter);
-    // FunctionCode/AOTEntry are certified by the exact artifact sidecar and
-    // DartEntryTarget identity for this AOT-dropped implicit closure. Do not
-    // force the VM adapter to re-prove those physical facts through a movable
-    // Function*/Code*. The adapter is responsible for the live call/object
-    // domains that remain generation-sensitive.
+    // Either supported lookup source must retain its current exact entry
+    // identity and compiler ABI. The live path also carries an observation
+    // receipt; neither path may replay movable Function*/Code* addresses.
     constexpr uint64_t kExpectedVmInvocationCapabilities =
         DARTPLANT_FLUTTER_VM_CAP_ARGUMENTS_DESCRIPTOR_LAYOUT_VERIFIED |
         DARTPLANT_FLUTTER_VM_CAP_INVOCATION_CALL_ABI_VERIFIED |
         DARTPLANT_FLUTTER_VM_CAP_FUNCTION_TYPE_LAYOUT_VERIFIED |
         DARTPLANT_FLUTTER_VM_CAP_CLOSURE_CALL_LAYOUT_VERIFIED;
-    const bool artifact_entry_proven =
-        g_type_arguments_closure != nullptr && g_type_arguments_closure->function != nullptr &&
-        g_type_arguments_closure->function->source ==
-            dartplant::DartFunctionSource::kOfflineSnapshotIndex &&
-        g_type_arguments_closure->function->code_target != nullptr &&
-        g_type_arguments_closure->function->code_target->HasProvenUniqueIdentity();
+    const bool identity_receipt =
+        HasCurrentMethodIdentityReceipt(g_type_arguments_closure) &&
+        g_type_arguments_closure->function->function_kind == 2 &&
+        g_type_arguments_closure->function->closure_call_entry_only &&
+        g_type_arguments_closure->record.entry_kind == DARTPLANT_ENTRY_DEFAULT;
+    const auto* function =
+        g_type_arguments_closure == nullptr ? nullptr : g_type_arguments_closure->function.get();
+    const bool source_live =
+        function != nullptr && function->source == dartplant::DartFunctionSource::kLiveVm;
+    const bool source_offline =
+        function != nullptr &&
+        function->source == dartplant::DartFunctionSource::kOfflineSnapshotIndex;
+    DartPlantMethodAbiInfo abi_info{};
+    abi_info.struct_size = sizeof(abi_info);
+    const bool abi_receipt = identity_receipt &&
+                             dartplant_runtime_get_method_abi_info(
+                                 g_runtime, g_type_arguments_closure, &abi_info) == DARTPLANT_OK &&
+                             abi_info.state == DARTPLANT_METHOD_ABI_VERIFIED &&
+                             abi_info.has_verified_call_layout != 0 &&
+                             abi_info.parameter_count == 3 && abi_info.stack_words == 3;
+    const bool generation_receipt = HasTypeArgumentsClosureGenerationReceipt(
+        g_type_arguments_closure, g_type_arguments_closure_hook);
     const bool active =
         g_type_arguments_closure_hook != nullptr && g_type_arguments_closure_hook->active;
     const bool passed =
         enter == 1 && failures == 0 && (!require_relocation || calls >= 1) && vector_before != 0 &&
         vector_after != 0 && element_before != 0 && element_after != 0 && callback_passed &&
-        active && artifact_entry_proven &&
+        active && identity_receipt && abi_receipt && generation_receipt &&
         type_arguments_state == DARTPLANT_FLUTTER_VM_PROOF_VERIFIED &&
         (capability_verified & kExpectedVmInvocationCapabilities) ==
             kExpectedVmInvocationCapabilities &&
@@ -3312,15 +3413,19 @@ dartplant_fixture_type_arguments_proof() {
                               kExpectedVmInvocationCapabilities)) == 0;
     __android_log_print(
         passed ? ANDROID_LOG_INFO : ANDROID_LOG_ERROR, kTag,
-        "TypeArguments proof native summary enter=%llu failures=%llu dart_api_calls=%llu require_relocation=%u vector_before=0x%llx vector_after=0x%llx element_before=0x%llx element_after=0x%llx vector_relocated=%u element_relocated=%u active=%u artifact_entry=%u capability_state=%u capability_verified=0x%llx capability_required=0x%llx capability_failed=0x%llx passed=%u",
+        "TypeArguments proof native summary enter=%llu failures=%llu dart_api_calls=%llu require_relocation=%u vector_before=0x%llx vector_after=0x%llx element_before=0x%llx element_after=0x%llx vector_relocated=%u element_relocated=%u parameter_before=0x%llx parameter_after=0x%llx parameter_relocated=%u active=%u source_live=%u source_offline=%u identity_receipt=%u abi_receipt=%u generation_receipt=%u capability_state=%u capability_verified=0x%llx capability_required=0x%llx capability_failed=0x%llx passed=%u",
         static_cast<unsigned long long>(enter), static_cast<unsigned long long>(failures),
         static_cast<unsigned long long>(calls), static_cast<unsigned>(require_relocation),
         static_cast<unsigned long long>(vector_before),
         static_cast<unsigned long long>(vector_after),
         static_cast<unsigned long long>(element_before),
         static_cast<unsigned long long>(element_after), static_cast<unsigned>(vector_relocated),
-        static_cast<unsigned>(element_relocated), static_cast<unsigned>(active),
-        static_cast<unsigned>(artifact_entry_proven), static_cast<unsigned>(type_arguments_state),
+        static_cast<unsigned>(element_relocated), static_cast<unsigned long long>(parameter_before),
+        static_cast<unsigned long long>(parameter_after),
+        static_cast<unsigned>(parameter_relocated), static_cast<unsigned>(active),
+        static_cast<unsigned>(source_live), static_cast<unsigned>(source_offline),
+        static_cast<unsigned>(identity_receipt), static_cast<unsigned>(abi_receipt),
+        static_cast<unsigned>(generation_receipt), static_cast<unsigned>(type_arguments_state),
         static_cast<unsigned long long>(capability_verified),
         static_cast<unsigned long long>(kExpectedVmInvocationCapabilities),
         static_cast<unsigned long long>(capability_failed), static_cast<unsigned>(passed));

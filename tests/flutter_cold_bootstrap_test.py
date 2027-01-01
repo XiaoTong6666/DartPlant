@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import json
+import re
 import sys
 import tempfile
 import unittest
@@ -55,25 +57,6 @@ class FlutterColdBootstrapModeTest(unittest.TestCase):
         self.assertIn("android-arm64-profile", str(profile))
         self.assertEqual("gen_snapshot", release.name)
         self.assertEqual("gen_snapshot", profile.name)
-
-    def test_ordinary_source_contract_is_mode_specific(self) -> None:
-        self.assertEqual(
-            (
-                "source=live-vm+artifact-evidence",
-                "source_live=1",
-                "source_offline=0",
-            ),
-            flutter_cold_bootstrap._required_ordinary_source_markers("profile"),
-        )
-        self.assertEqual(
-            (
-                "source=artifact-index",
-                "source_live=0",
-                "source_offline=1",
-            ),
-            flutter_cold_bootstrap._required_ordinary_source_markers("release"),
-        )
-
 
     def test_log_line_marker_match_tolerates_extra_fields_and_order(self) -> None:
         logs = (
@@ -198,7 +181,77 @@ class FlutterColdBootstrapModeTest(unittest.TestCase):
                     if "--suspendable" in command:
                         suspendable.append(command[command.index("--function-name") + 1])
                 self.assertCountEqual(suspendable, ["hookPlanAsync", "hookPlanSyncStar", "hookPlanAsyncStar"])
-                self.assertEqual(run.call_count, len(f.P6_SIDECARS) + 3)
+                self.assertEqual(run.call_count, len(f.P6_SIDECARS) + 3 + len(f.DISPATCH_MEMBER_SIDECARS))
+                members = [(call.args[0][call.args[0].index("--class-name") + 1],
+                            call.args[0][call.args[0].index("--function-name") + 1])
+                           for call in run.call_args_list
+                           if call.args[0][call.args[0].index("--class-name") + 1] != "Global"]
+                self.assertCountEqual(members, [("HookPlanSubject", "compute"), ("HookPlanBase", "compute")])
+
+    def test_framework_sidecars_publish_only_after_every_exact_target_passes(self) -> None:
+        f = flutter_cold_bootstrap
+        for failure in (None, "compiler", "shared", "missing-instance-proof", "caller-mismatch", "distinct-entry"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                header = directory / "framework_back_sidecars.h"
+                header.write_text("stale available bundle")
+                type_header = directory / "framework_type_sidecar.h"
+                type_header.write_text("previous seed")
+                sidecars = tuple((name, prefix, directory / output.name, suspendable)
+                                 for name, prefix, output, suspendable in f.FRAMEWORK_BACK_SIDECARS)
+                commands = []
+                addresses = {contract[0]: 0x1000 + 0x100 * index for index, contract in enumerate(sidecars)}
+
+                def compiler(command: list[str], **kwargs: object) -> mock.Mock:
+                    commands.append(command)
+                    self.assertEqual(kwargs["env"], {"TARGET": "exact"})
+                    for flag, expected in (("--gen-snapshot", "compiler"), ("--dill", "app.dill"),
+                                           ("--libapp", "libapp.so"), ("--aot-analyzer", "analyzer")):
+                        self.assertEqual(command[command.index(flag) + 1], expected)
+                    function = command[command.index("--function-name") + 1]
+                    is_update = function == "_handleUpdateBackGestureProgress"
+                    if failure == "compiler" and is_update:
+                        return mock.Mock(returncode=1, stdout="exact Function was dropped")
+                    Path(command[command.index("--output-header") + 1]).write_text(f"exact {function}")
+                    record = {"code_identity_proof": "shared" if failure == "shared" and is_update else "unique",
+                              "physical_entry_alias_count": 2 if failure == "shared" and is_update else 1,
+                              "function_kind_name": "RegularFunction", "implicit_parameter_count": 1,
+                              "mixin_origin_proven": not (failure == "missing-instance-proof" and is_update),
+                              "compiler_printed_name": function,
+                              "code_instructions_length": 1024,
+                              "compiler_entry_points": {"unchecked": addresses.get(function, 0),
+                                                        "default": addresses.get(function, 0) + (4 if failure == "distinct-entry" and is_update else 0)}}
+                    if function == "_handleBackGestureInvocation":
+                        record["compiler_direct_call_receipts"] = [
+                            {"printed_target": target, "target_entry_kind": "unchecked", "offset": index * 8, "return_offset": 4 + index * 8,
+                             "target_va": va + (4 if failure == "caller-mismatch" else 0)}
+                            for index, (target, va) in enumerate(addresses.items())
+                            if target != "_handleBackGestureInvocation"
+                        ]
+                    Path(command[command.index("--output-json") + 1]).write_text(json.dumps(record))
+                    return mock.Mock(returncode=0, stdout="exact compiler proof")
+
+                with mock.patch.multiple(f, GENERATED_DIR=directory, FRAMEWORK_BACK_HEADER=header,
+                                         FRAMEWORK_TYPE_SIDECAR=type_header, FRAMEWORK_BACK_SIDECARS=sidecars), \
+                     mock.patch.object(f.sp, "run", side_effect=compiler), mock.patch("builtins.print"):
+                    f._generate_framework_sidecars(gen_snapshot=Path("compiler"), dill=Path("app.dill"),
+                                                   libapp=Path("libapp.so"), aot_analyzer=Path("analyzer"),
+                                                   build_env={"TARGET": "exact"})
+                report = json.loads((directory / "framework_back_sidecars.json").read_text())
+                self.assertEqual(report["available"], failure is None)
+                self.assertIn(f"DARTPLANT_FRAMEWORK_BACK_AVAILABLE {int(failure is None)}", header.read_text())
+                if failure is None:
+                    self.assertEqual(len(commands), 6)
+                    self.assertIn("framework_caller_sidecar.h", header.read_text())
+                    self.assertIn("kDartPlantFrameworkStartCallerReturnOffset = 4u", header.read_text())
+                    self.assertEqual(len(report["caller_relations"]), 4)
+                    self.assertEqual(sum("--suspendable" in command for command in commands), 2)
+                    self.assertEqual(sum("--resolve-mixin-owner" in command for command in commands), 5)
+                    self.assertEqual(type_header.read_text(), "exact hookPlanFrameworkType")
+                else:
+                    self.assertEqual(type_header.read_text(), "previous seed")
+                    self.assertEqual(report["function"], "_handleStartBackGesture" if failure == "caller-mismatch" else "_handleUpdateBackGestureProgress")
+                    self.assertFalse(sidecars[0][2].exists())
 
     def test_runtime_event_must_match_requested_toolchain(self) -> None:
         toolchain = flutter_cold_bootstrap.FlutterToolchain(
@@ -333,6 +386,345 @@ class FlutterColdBootstrapModeTest(unittest.TestCase):
     def test_arm64_device_gate_keeps_native_arm64_valid_without_translation_opt_in(self) -> None:
         with mock.patch.object(util, "capture", return_value="arm64-v8a"):
             self.assertTrue(util._supports_arm64_execution("device", allow_translated=False))
+
+
+class FlutterColdBootstrapSourceReceiptTest(unittest.TestCase):
+    @staticmethod
+    def _ordinary_log(*, offline: bool = False) -> str:
+        source = "artifact-index" if offline else "live-vm+artifact-evidence"
+        return (
+            "I/DartPlantFixture: DartPlant ordinary AOT discovery: 1 "
+            "index_status=0 evidence_status=0 abi_info_status=0 abi_state=2 "
+            "verified_layout=1 hook_status=0 observer_hook_status=0 "
+            f"source={source} source_live={int(not offline)} source_offline={int(offline)} "
+            "identity_receipt=1 entry=0x70f3ab43b0 function=0x0 code=0x0 error=none\n"
+        )
+
+    @staticmethod
+    def _closure_log(*, offline: bool = False) -> str:
+        source = f"source_live={int(not offline)} source_offline={int(offline)}"
+        return (
+            f"I/DartPlantFixture: artifact closure hook status=0 {source} "
+            "identity_receipt=1 kind=2 default_only=1 receiver_x0=1 typed_stack=1 "
+            "args_desc=1 vm_adapter=0x70123400 target=0x70f3ab38f4 error=none\n"
+            "I/DartPlantFixture: artifact closure receiver probe enter=1 failures=0 "
+            f"{source} identity_receipt=1 receiver_x0=1 active=1 passed=1\n"
+        )
+
+    @staticmethod
+    def _type_arguments_log(*, offline: bool = False, relocation: bool = True) -> str:
+        return (
+            "I/DartPlantFixture: TypeArguments proof native summary enter=1 failures=0 "
+            f"dart_api_calls={262144 if relocation else 0} require_relocation={int(relocation)} "
+            "vector_before=0x67006b5a51 vector_after=0x67006b5a51 "
+            "element_before=0x67006ad031 element_after=0x67006ad031 "
+            "vector_relocated=0 element_relocated=0 parameter_before=0x67010c9369 "
+            f"parameter_after={'0x6701000069' if relocation else '0x67010c9369'} "
+            f"parameter_relocated={int(relocation)} active=1 "
+            f"source_live={int(not offline)} source_offline={int(offline)} "
+            "identity_receipt=1 abi_receipt=1 generation_receipt=1 capability_state=2 "
+            "capability_verified=0x19fff7 capability_required=0xcc00 capability_failed=0x0 passed=1\n"
+        )
+
+    @staticmethod
+    def _with_field(log: str, field: str, value: str | None) -> str:
+        replacement = "" if value is None else f"{field}={value}"
+        return re.sub(rf"\b{re.escape(field)}=\S+", replacement, log)
+
+    def test_ordinary_live_artifact_receipt_is_accepted_without_mode_assumption(self) -> None:
+        self.assertTrue(
+            flutter_cold_bootstrap._ordinary_aot_source_is_proven(self._ordinary_log())
+        )
+
+    def test_ordinary_offline_artifact_receipt_is_accepted(self) -> None:
+        self.assertTrue(
+            flutter_cold_bootstrap._ordinary_aot_source_is_proven(
+                self._ordinary_log(offline=True)
+            )
+        )
+
+    def test_ordinary_both_sources_require_identity_abi_and_both_hooks(self) -> None:
+        failures = {
+            "identity_receipt": "0",
+            "index_status": "1",
+            "evidence_status": "13",
+            "abi_info_status": "1",
+            "abi_state": "4",
+            "verified_layout": "0",
+            "hook_status": "1",
+            "observer_hook_status": "1",
+        }
+        for offline in (False, True):
+            for field, value in failures.items():
+                for replacement in (None, value):
+                    with self.subTest(offline=offline, field=field, value=replacement):
+                        self.assertFalse(
+                            flutter_cold_bootstrap._ordinary_aot_source_is_proven(
+                                self._with_field(
+                                    self._ordinary_log(offline=offline), field, replacement
+                                )
+                            )
+                        )
+
+    def test_ordinary_rejects_unknown_or_contradictory_sources(self) -> None:
+        for field, value in (
+            ("source", "legacy-metadata"),
+            ("source", "artifact-index"),
+            ("source", None),
+            ("source_live", "0"),
+            ("source_offline", "1"),
+            ("source_live", None),
+            ("source_offline", None),
+        ):
+            with self.subTest(field=field, value=value):
+                self.assertFalse(
+                    flutter_cold_bootstrap._ordinary_aot_source_is_proven(
+                        self._with_field(self._ordinary_log(), field, value)
+                    )
+                )
+
+    def test_ordinary_live_receipt_rejects_persistent_heap_pointers(self) -> None:
+        for field in ("function", "code"):
+            for value in (None, "0x12345"):
+                with self.subTest(field=field, value=value):
+                    self.assertFalse(
+                        flutter_cold_bootstrap._ordinary_aot_source_is_proven(
+                            self._with_field(self._ordinary_log(), field, value)
+                        )
+                    )
+
+    def test_ordinary_rejects_numeric_prefix_matches(self) -> None:
+        for field, value in (("verified_layout", "10"), ("abi_state", "20")):
+            with self.subTest(field=field):
+                self.assertFalse(
+                    flutter_cold_bootstrap._ordinary_aot_source_is_proven(
+                        self._with_field(self._ordinary_log(), field, value)
+                    )
+                )
+
+    def test_ordinary_latest_failed_discovery_supersedes_earlier_success(self) -> None:
+        passed = self._ordinary_log()
+        failed = passed.replace("discovery: 1 ", "discovery: 0 ")
+        self.assertFalse(
+            flutter_cold_bootstrap._ordinary_aot_source_is_proven(passed + failed)
+        )
+        self.assertTrue(
+            flutter_cold_bootstrap._ordinary_aot_source_is_proven(failed + passed)
+        )
+
+    def test_ordinary_cannot_combine_receipts_from_multiple_lines(self) -> None:
+        first = self._with_field(self._ordinary_log(), "identity_receipt", None)
+        second = "I/DartPlantFixture: identity_receipt=1\n"
+        self.assertFalse(
+            flutter_cold_bootstrap._ordinary_aot_source_is_proven(first + second)
+        )
+
+    def test_closure_live_receipt_keeps_native_receiver_contract(self) -> None:
+        logs = self._closure_log()
+        self.assertTrue(flutter_cold_bootstrap._closure_install_is_proven(logs))
+        self.assertTrue(flutter_cold_bootstrap._closure_receiver_is_proven(logs))
+
+    def test_closure_offline_receipt_keeps_native_receiver_contract(self) -> None:
+        logs = self._closure_log(offline=True)
+        self.assertTrue(flutter_cold_bootstrap._closure_install_is_proven(logs))
+        self.assertTrue(flutter_cold_bootstrap._closure_receiver_is_proven(logs))
+
+    def test_closure_install_requires_identity_kind_and_exact_abi_fields(self) -> None:
+        for offline in (False, True):
+            for field, value in (
+                ("identity_receipt", "0"),
+                ("status", "13"),
+                ("kind", "20"),
+                ("default_only", "0"),
+                ("receiver_x0", "0"),
+                ("typed_stack", "0"),
+                ("args_desc", "0"),
+            ):
+                for replacement in (None, value):
+                    with self.subTest(offline=offline, field=field, value=replacement):
+                        logs = self._with_field(
+                            self._closure_log(offline=offline), field, replacement
+                        )
+                        self.assertFalse(flutter_cold_bootstrap._closure_install_is_proven(logs))
+                        self.assertFalse(flutter_cold_bootstrap._closure_receiver_is_proven(logs))
+
+    def test_closure_receiver_requires_exact_counts_active_hook_and_receipt(self) -> None:
+        for field, value in (
+            ("enter", "0"),
+            ("enter", "10"),
+            ("failures", "1"),
+            ("identity_receipt", "0"),
+            ("receiver_x0", "0"),
+            ("active", "0"),
+            ("passed", "0"),
+        ):
+            for replacement in (None, value):
+                with self.subTest(field=field, value=replacement):
+                    install, probe = self._closure_log().splitlines(keepends=True)
+                    logs = install + self._with_field(probe, field, replacement)
+                    self.assertTrue(flutter_cold_bootstrap._closure_install_is_proven(logs))
+                    self.assertFalse(flutter_cold_bootstrap._closure_receiver_is_proven(logs))
+
+    def test_closure_rejects_unsupported_or_changed_source(self) -> None:
+        for field, value in (
+            ("source_live", "0"),
+            ("source_offline", "1"),
+            ("source_live", None),
+            ("source_offline", None),
+        ):
+            with self.subTest(field=field, value=value):
+                logs = self._with_field(self._closure_log(), field, value)
+                self.assertFalse(flutter_cold_bootstrap._closure_install_is_proven(logs))
+                self.assertFalse(flutter_cold_bootstrap._closure_receiver_is_proven(logs))
+        live_install = self._closure_log().splitlines(keepends=True)[0]
+        offline_probe = self._closure_log(offline=True).splitlines(keepends=True)[1]
+        self.assertFalse(
+            flutter_cold_bootstrap._closure_receiver_is_proven(live_install + offline_probe)
+        )
+
+    def test_closure_latest_failed_install_or_probe_supersedes_success(self) -> None:
+        passed = self._closure_log()
+        failed_install = self._with_field(passed.splitlines(keepends=True)[0], "status", "13")
+        failed_probe = self._with_field(passed.splitlines(keepends=True)[1], "passed", "0")
+        self.assertFalse(flutter_cold_bootstrap._closure_install_is_proven(passed + failed_install))
+        self.assertFalse(flutter_cold_bootstrap._closure_receiver_is_proven(passed + failed_install))
+        self.assertFalse(flutter_cold_bootstrap._closure_receiver_is_proven(passed + failed_probe))
+
+    def test_closure_cannot_combine_receipt_fields_from_multiple_lines(self) -> None:
+        install, probe = self._closure_log().splitlines(keepends=True)
+        incomplete = self._with_field(probe, "identity_receipt", None)
+        logs = install + incomplete + "I/DartPlantFixture: identity_receipt=1\n"
+        self.assertFalse(flutter_cold_bootstrap._closure_receiver_is_proven(logs))
+
+    def test_duplicate_proof_fields_fail_closed(self) -> None:
+        ordinary = self._ordinary_log().rstrip() + " identity_receipt=1\n"
+        self.assertFalse(flutter_cold_bootstrap._ordinary_aot_source_is_proven(ordinary))
+        closure = self._closure_log().replace("status=0 ", "status=13 status=0 ")
+        self.assertFalse(flutter_cold_bootstrap._closure_install_is_proven(closure))
+        self.assertFalse(flutter_cold_bootstrap._closure_receiver_is_proven(closure))
+
+    def test_type_arguments_live_and_offline_receipts_preserve_gc_proof(self) -> None:
+        for offline in (False, True):
+            with self.subTest(offline=offline):
+                logs = (
+                    self._type_arguments_log(offline=offline, relocation=False)
+                    + self._type_arguments_log(offline=offline)
+                    + self._type_arguments_log(offline=offline, relocation=False)
+                )
+                self.assertTrue(flutter_cold_bootstrap._type_arguments_proof_is_proven(logs))
+
+    def test_type_arguments_requires_identity_abi_generation_and_callback_receipts(self) -> None:
+        for offline in (False, True):
+            for field, bad in (
+                ("identity_receipt", "0"),
+                ("abi_receipt", "0"),
+                ("generation_receipt", "0"),
+                ("enter", "0"),
+                ("enter", "10"),
+                ("failures", "1"),
+                ("active", "0"),
+                ("capability_state", "3"),
+                ("passed", "0"),
+            ):
+                for value in (None, bad):
+                    with self.subTest(offline=offline, field=field, value=value):
+                        self.assertFalse(
+                            flutter_cold_bootstrap._type_arguments_proof_is_proven(
+                                self._with_field(
+                                    self._type_arguments_log(offline=offline), field, value
+                                )
+                            )
+                        )
+
+    def test_type_arguments_rejects_unsupported_or_contradictory_sources(self) -> None:
+        for field, value in (
+            ("source_live", "0"),
+            ("source_offline", "1"),
+            ("source_live", None),
+            ("source_offline", None),
+        ):
+            with self.subTest(field=field, value=value):
+                self.assertFalse(
+                    flutter_cold_bootstrap._type_arguments_proof_is_proven(
+                        self._with_field(self._type_arguments_log(), field, value)
+                    )
+                )
+
+    def test_type_arguments_relocation_requires_live_parameter_move_and_dart_api_work(self) -> None:
+        for field, value in (
+            ("parameter_relocated", "0"),
+            ("parameter_after", "0x67010c9369"),
+            ("parameter_before", None),
+            ("parameter_after", None),
+            ("dart_api_calls", "0"),
+            ("dart_api_calls", "-1"),
+            ("dart_api_calls", "unknown"),
+            ("require_relocation", None),
+            ("require_relocation", "2"),
+        ):
+            with self.subTest(field=field, value=value):
+                self.assertFalse(
+                    flutter_cold_bootstrap._type_arguments_proof_is_proven(
+                        self._with_field(self._type_arguments_log(), field, value)
+                    )
+                )
+
+    def test_type_arguments_keeps_each_root_read_required_across_gc(self) -> None:
+        for field in (
+            "vector_before", "vector_after", "element_before", "element_after",
+            "parameter_before", "parameter_after",
+        ):
+            for value in (None, "0x0", "invalid"):
+                with self.subTest(field=field, value=value):
+                    self.assertFalse(
+                        flutter_cold_bootstrap._type_arguments_proof_is_proven(
+                            self._with_field(self._type_arguments_log(), field, value)
+                        )
+                    )
+
+    def test_type_arguments_rejects_missing_or_failed_capability_domain(self) -> None:
+        f = flutter_cold_bootstrap
+        for key in (
+            "type_arguments_layout", "arguments_descriptor_layout", "invocation_call_abi",
+            "function_type_layout", "closure_call_layout",
+        ):
+            bit = f.CAPABILITIES_BY_KEY[key].bit
+            for field, value in (
+                ("capability_verified", hex(0x19fff7 & ~bit)),
+                ("capability_failed", hex(bit)),
+            ):
+                with self.subTest(capability=key, field=field):
+                    self.assertFalse(
+                        f._type_arguments_proof_is_proven(
+                            self._with_field(self._type_arguments_log(), field, value)
+                        )
+                    )
+        self.assertFalse(
+            f._type_arguments_proof_is_proven(
+                self._with_field(self._type_arguments_log(), "capability_required", "0x0")
+            )
+        )
+
+    def test_type_arguments_rejects_failed_summary_even_if_another_call_passed(self) -> None:
+        passed = self._type_arguments_log()
+        failed = self._with_field(
+            self._type_arguments_log(relocation=False), "generation_receipt", "0"
+        )
+        self.assertFalse(flutter_cold_bootstrap._type_arguments_proof_is_proven(passed + failed))
+        self.assertFalse(flutter_cold_bootstrap._type_arguments_proof_is_proven(failed + passed))
+
+    def test_type_arguments_non_gc_calls_do_not_replace_moving_gc_evidence(self) -> None:
+        self.assertFalse(
+            flutter_cold_bootstrap._type_arguments_proof_is_proven(
+                self._type_arguments_log(relocation=False)
+            )
+        )
+
+    def test_missing_probes_fail_closed(self) -> None:
+        self.assertFalse(flutter_cold_bootstrap._ordinary_aot_source_is_proven(""))
+        self.assertFalse(flutter_cold_bootstrap._closure_install_is_proven(""))
+        self.assertFalse(flutter_cold_bootstrap._closure_receiver_is_proven(""))
+        self.assertFalse(flutter_cold_bootstrap._type_arguments_proof_is_proven(""))
 
 
 if __name__ == "__main__":

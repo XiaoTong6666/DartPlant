@@ -5,6 +5,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -112,6 +113,114 @@ void ResetFakeHost() {
     dartplant::RefreshModules();
 }
 
+struct Arm64TerminalGraphFixture {
+    static constexpr size_t kTargetOffset = 0x100;
+    DartPlantRuntime runtime;
+    DartPlantHook hook;
+    uint32_t* words = nullptr;
+    size_t mapping_size = 0;
+
+    explicit Arm64TerminalGraphFixture(size_t instruction_size = 1024) {
+        ResetFakeHost();
+        const long page = sysconf(_SC_PAGESIZE);
+        EXPECT_TRUE(page > 0);
+        mapping_size = static_cast<size_t>(page);
+        void* mapping = mmap(nullptr, mapping_size, PROT_READ | PROT_WRITE | PROT_EXEC,
+                             MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        EXPECT_TRUE(mapping != MAP_FAILED);
+        words = static_cast<uint32_t*>(mapping);
+        std::fill_n(words, mapping_size / sizeof(uint32_t), 0xd503201fU);
+        const uintptr_t start = reinterpret_cast<uintptr_t>(words);
+        dartplant::ModuleImage module;
+        module.name = "terminal-graph.so";
+        module.path = "/synthetic/terminal-graph.so";
+        module.build_id = "terminal-graph-build";
+        module.executable_ranges.push_back({start, start + mapping_size});
+        dartplant::FlutterSnapshotSource snapshot;
+        snapshot.module_name = module.name;
+        snapshot.module_path = module.path;
+        snapshot.module_build_id = module.build_id;
+        snapshot.snapshot_hash = "terminal-graph-snapshot";
+        snapshot.isolate_instructions_va = 0x1000;
+        snapshot.isolate_instructions_runtime = start;
+        snapshot.isolate_instructions_size = instruction_size;
+        auto& images = dartplant::RuntimeIsolateGroup(&runtime).image_set;
+        EXPECT_TRUE(images.SetRoot(module, snapshot, 1));
+        images.BindOwnerEpochs(11, 13);
+        images.ActivateAll();
+        EXPECT_TRUE(images.RecordLiveEntry(images.Root()->id));
+        const auto owner = images.Root()->OwnerIdentity();
+
+        hook.code_target = std::make_shared<dartplant::DartEntryTarget>();
+        hook.code_target->id = hook.code_target->entry = start;
+        hook.code_target->image_id = owner.image_id;
+        hook.code_target->owner = owner;
+        hook.code_target->payload = std::make_shared<dartplant::DartCodePayload>();
+        auto& payload = *hook.code_target->payload;
+        payload.id = payload.start = start;
+        payload.image_id = owner.image_id;
+        payload.owner = owner;
+        payload.exact_identity = true;
+        hook.method_storage = std::make_unique<DartPlantMethod>();
+        auto& method = *hook.method_storage;
+        method.module = module;
+        method.function = std::make_shared<dartplant::DartFunctionHandle>();
+        method.function->source = dartplant::DartFunctionSource::kLiveVm;
+        method.function->image_id = owner.image_id;
+        method.function->owner = owner;
+        method.function->code_target = hook.code_target;
+        method.runtime_generation = hook.runtime_generation = runtime.generation;
+        method.expected_runtime_generation = hook.expected_runtime_generation = 1;
+        method.instruction_image =
+            std::make_shared<const dartplant::RuntimeInstructionImageReceipt>(
+                dartplant::RuntimeInstructionImageReceipt{owner, start, instruction_size});
+        const std::array<uint32_t, 3> caller{0x54000040U, 0xd65f03c0U,
+                                             Bl(start + 8, start + kTargetOffset)};
+        SetCaller(caller);
+        SetTarget({0xd63f03c0U, 0xd4200000U, 0xd65f03c0U});
+        hook.state = dartplant::HookRecordState::kInstalled;
+        hook.entry_ready = true;
+        hook.published_entry_hook = std::make_unique<dartplant::PublishedHostHook>();
+        hook.published_entry_hook->backend_installed = true;
+        hook.published_entry_hook->gate.backup = words;
+    }
+
+    static uint32_t Bl(uintptr_t from, uintptr_t to) {
+        const int64_t delta = static_cast<int64_t>(to) - static_cast<int64_t>(from);
+        return 0x94000000U | (static_cast<uint32_t>(delta / 4) & 0x03ffffffU);
+    }
+
+    void SetCaller(std::span<const uint32_t> code) {
+        std::memcpy(words, code.data(), code.size_bytes());
+        hook.code_target->code_size = static_cast<uint32_t>(code.size_bytes());
+        auto& payload = *hook.code_target->payload;
+        payload.instructions_length = static_cast<uint32_t>(code.size_bytes());
+        payload.pristine_bytes.resize(code.size_bytes());
+        std::memcpy(payload.pristine_bytes.data(), code.data(), code.size_bytes());
+    }
+
+    void SetTarget(std::initializer_list<uint32_t> code) {
+        auto* target = words + kTargetOffset / sizeof(uint32_t);
+        std::fill_n(target, 512 / sizeof(uint32_t), 0xd503201fU);
+        std::copy(code.begin(), code.end(), target);
+    }
+
+    bool Prepare(std::vector<dartplant::Arm64ReturnPatch>* returns) {
+        std::lock_guard lock(dartplant::State().mutex);
+        return dartplant::PrepareArm64ReturnGraph(&hook, returns);
+    }
+
+    bool Validate() {
+        std::lock_guard lock(dartplant::State().mutex);
+        return dartplant::ValidateArm64ReturnGraphProofs(&hook);
+    }
+
+    ~Arm64TerminalGraphFixture() {
+        dartplant_reset();
+        if (words) munmap(words, mapping_size);
+    }
+};
+
 }  // namespace
 
 TEST_CASE(Arm64ReturnGraphDoesNotClaimUnreachableSiblingRet) {
@@ -195,6 +304,270 @@ TEST_CASE(Arm64ReturnGraphFailsClosedOnIndirectOrTailExit) {
     const std::array<uint32_t, 2> tail = {0x14000002U, 0xd65f03c0U};  // b past range
     EXPECT_FALSE(dartplant::CollectReachableArm64Returns(
         reinterpret_cast<const uint8_t*>(tail.data()), sizeof(tail), 0x4000, &returns));
+}
+
+TEST_CASE(Arm64ReturnGraphRequiresAnExactProvenNonreturningCallTarget) {
+    // A bounds-error slow path may end with BL at the exact Code boundary.
+    // Its independently proven nonreturning callee is outside this Function.
+    const std::array<uint32_t, 3> code = {
+        0x54000040U,  // b.eq +8 -> nonreturning call
+        0xd65f03c0U,  // ordinary RET
+        0x940003feU,  // bl 0x6000 from logical 0x5008
+    };
+    std::vector<dartplant::Arm64ReturnPatch> returns;
+    const auto collect = [&](std::initializer_list<uintptr_t> targets) {
+        return dartplant::CollectReachableArm64Returns(
+            reinterpret_cast<const uint8_t*>(code.data()), sizeof(code), 0x5000, &returns, {},
+            targets);
+    };
+    EXPECT_FALSE(collect({}));
+    EXPECT_TRUE(returns.empty());
+    EXPECT_FALSE(collect({0x6004}));
+    EXPECT_TRUE(returns.empty());
+    EXPECT_FALSE(collect({0}));
+    EXPECT_FALSE(collect({0x6001}));
+    EXPECT_TRUE(collect({0x6000}));
+    EXPECT_EQ(1U, returns.size());
+    EXPECT_EQ(0x5004U, returns.front().address);
+
+    const std::array<uint32_t, 3> backwards = {0x54000040U, 0xd65f03c0U, 0x97fffbfeU};
+    const std::array<uintptr_t, 1> backward_target = {0x4000};
+    EXPECT_TRUE(dartplant::CollectReachableArm64Returns(
+        reinterpret_cast<const uint8_t*>(backwards.data()), sizeof(backwards), 0x5000, &returns, {},
+        backward_target));
+    EXPECT_EQ(1U, returns.size());
+    EXPECT_EQ(0x5004U, returns.front().address);
+}
+
+TEST_CASE(Arm64NonreturningGraphProvesTrapPathsAndRejectsUnboundedExits) {
+    const auto prove = [](std::initializer_list<uint32_t> code) {
+        return dartplant::ProveArm64NonReturningGraph(
+            reinterpret_cast<const uint8_t*>(code.begin()), code.size() * sizeof(uint32_t), 0x7000);
+    };
+    // Calls conservatively return; every subsequent path must still terminate.
+    EXPECT_TRUE(prove({0x54000040U, 0x94000000U, 0xd63f03c0U, 0xd4200000U}));
+    // A RET after a trap belongs to another, unreachable entry and cannot
+    // change the proof for the selected entry.
+    EXPECT_TRUE(prove({0xd4200000U, 0xd65f03c0U}));
+    EXPECT_FALSE(prove({0x54000040U, 0xd4200000U, 0xd65f03c0U}));
+    EXPECT_FALSE(prove({0x54000050U, 0xd4200000U, 0xd65f03c0U}));  // BC.cond
+    EXPECT_FALSE(prove({0xd61f0200U, 0xd4200000U}));               // br x16
+    EXPECT_FALSE(prove({0x14000002U, 0xd4200000U}));               // B outside the span
+    EXPECT_FALSE(prove({0x54000040U, 0xd4200000U, 0x94000000U}));  // final BL
+    EXPECT_FALSE(prove({0x14000000U}));                            // No reachable trap evidence.
+    EXPECT_FALSE(prove({}));
+}
+
+TEST_CASE(Arm64ProductionReturnGraphBindsWindowAndRejectsChangedBytesBeforeArming) {
+    Arm64TerminalGraphFixture fixture;
+    std::vector<dartplant::Arm64ReturnPatch> returns;
+    EXPECT_TRUE(fixture.Prepare(&returns));
+    EXPECT_EQ(1U, returns.size());
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(fixture.words + 1), returns.front().address);
+    EXPECT_EQ(1U, fixture.hook.nonreturning_call_receipts.size());
+    const auto& proof = fixture.hook.nonreturning_call_receipts.front();
+    EXPECT_EQ(512U, proof.bytes.size());
+    EXPECT_EQ(fixture.hook.method_storage->instruction_image, proof.image);
+    EXPECT_TRUE(fixture.Validate());
+    EXPECT_TRUE(
+        dartplant::IsCurrentRuntimeMethod(&fixture.runtime, fixture.hook.method_storage.get()));
+
+    // The adjacent RET is unreachable after BRK. Changing it preserves the
+    // terminal graph but must invalidate the immutable physical byte receipt.
+    auto& neighbor = fixture.words[Arm64TerminalGraphFixture::kTargetOffset / 4 + 2];
+    neighbor = 0xd503201fU;
+    EXPECT_FALSE(fixture.Validate());
+    EXPECT_FALSE(dartplant::ArmCallbackHook(&fixture.hook));
+    EXPECT_EQ(static_cast<uint64_t>(dartplant::HostPublicationGateState::kInstalling),
+              fixture.hook.published_entry_hook->gate.control.load());
+    neighbor = 0xd65f03c0U;
+    EXPECT_TRUE(fixture.Validate());
+    EXPECT_TRUE(dartplant::ArmCallbackHook(&fixture.hook));
+    EXPECT_EQ(static_cast<uint64_t>(dartplant::HostPublicationGateState::kArmed),
+              fixture.hook.published_entry_hook->gate.control.load());
+}
+
+TEST_CASE(Arm64ProductionReturnGraphRejectsEveryMismatchedOwnerAndShortEntry) {
+    Arm64TerminalGraphFixture fixture;
+    auto& method = *fixture.hook.method_storage;
+    auto& target = *fixture.hook.code_target;
+    auto& payload = *target.payload;
+    std::vector<dartplant::Arm64ReturnPatch> returns;
+    EXPECT_TRUE(fixture.Prepare(&returns));
+    ++method.function->owner.image_incarnation_epoch;
+    EXPECT_FALSE(fixture.Validate());
+    EXPECT_FALSE(dartplant::ArmCallbackHook(&fixture.hook));
+    --method.function->owner.image_incarnation_epoch;
+    ++target.owner.engine_incarnation_epoch;
+    EXPECT_FALSE(fixture.Prepare(&returns));
+    EXPECT_TRUE(returns.empty());
+    --target.owner.engine_incarnation_epoch;
+    ++payload.owner.isolate_group_incarnation_epoch;
+    EXPECT_FALSE(fixture.Prepare(&returns));
+    --payload.owner.isolate_group_incarnation_epoch;
+    const auto image = method.instruction_image;
+    method.instruction_image.reset();
+    EXPECT_FALSE(fixture.Prepare(&returns));
+    method.instruction_image = image;
+    EXPECT_TRUE(fixture.Prepare(&returns));
+    target.code_size = 3;
+    EXPECT_FALSE(fixture.Validate());
+    EXPECT_FALSE(dartplant::ArmCallbackHook(&fixture.hook));
+    target.code_size = 12;
+    EXPECT_TRUE(fixture.Validate());
+    ++*fixture.runtime.generation;
+    EXPECT_FALSE(fixture.Validate());
+    EXPECT_FALSE(fixture.Prepare(&returns));
+    --*fixture.runtime.generation;
+    EXPECT_TRUE(fixture.Prepare(&returns));
+    // Same VA and generation do not rescue a retired physical owner. This is
+    // the full-owner check the outer HookPlan transaction runs before arming.
+    dartplant::RuntimeIsolateGroup(&fixture.runtime).image_set.BindOwnerEpochs(11, 14);
+    EXPECT_EQ(1U, fixture.runtime.generation->load());
+    EXPECT_FALSE(dartplant::IsCurrentRuntimeMethod(&fixture.runtime, &method));
+}
+
+TEST_CASE(Arm64ProductionReturnGraphRejectsAnyChangedBlSharingOneTerminalTarget) {
+    Arm64TerminalGraphFixture fixture;
+    const auto start = reinterpret_cast<uintptr_t>(fixture.words);
+    const uintptr_t target = start + Arm64TerminalGraphFixture::kTargetOffset;
+    const std::array<uint32_t, 5> code{0x54000060U, 0x54000061U, 0xd65f03c0U,
+                                       Arm64TerminalGraphFixture::Bl(start + 12, target),
+                                       Arm64TerminalGraphFixture::Bl(start + 16, target)};
+    fixture.SetCaller(code);
+    std::vector<dartplant::Arm64ReturnPatch> returns;
+    EXPECT_TRUE(fixture.Prepare(&returns));
+    EXPECT_EQ(1U, fixture.hook.nonreturning_call_receipts.size());
+    EXPECT_TRUE(fixture.Validate());
+    for (size_t index : {3U, 4U}) {
+        fixture.words[index] = Arm64TerminalGraphFixture::Bl(start + index * 4, target + 8);
+        EXPECT_FALSE(fixture.Validate());
+        EXPECT_FALSE(dartplant::ArmCallbackHook(&fixture.hook));
+        // The retained pristine payload still has the original BL. Production
+        // preparation must reject its stale relation to the physical caller.
+        EXPECT_FALSE(fixture.Prepare(&returns));
+        EXPECT_TRUE(returns.empty());
+        EXPECT_TRUE(fixture.hook.nonreturning_call_receipts.empty());
+        fixture.words[index] = code[index];
+        EXPECT_TRUE(fixture.Prepare(&returns));
+    }
+    EXPECT_TRUE(dartplant::ArmCallbackHook(&fixture.hook));
+}
+
+TEST_CASE(Arm64ProductionReturnGraphUsesOnlyCompleteInstructionImageWindows) {
+    std::vector<dartplant::Arm64ReturnPatch> returns;
+    {
+        Arm64TerminalGraphFixture fixture(Arm64TerminalGraphFixture::kTargetOffset);
+        EXPECT_FALSE(fixture.Prepare(&returns));  // BL target is outside this image.
+        EXPECT_TRUE(returns.empty());
+    }
+    {
+        Arm64TerminalGraphFixture fixture(Arm64TerminalGraphFixture::kTargetOffset + 4);
+        EXPECT_FALSE(fixture.Prepare(&returns));  // BLR falls out before BRK.
+        EXPECT_TRUE(returns.empty());
+    }
+    {
+        Arm64TerminalGraphFixture fixture(Arm64TerminalGraphFixture::kTargetOffset + 8);
+        EXPECT_TRUE(fixture.Prepare(&returns));
+        EXPECT_EQ(8U, fixture.hook.nonreturning_call_receipts.front().bytes.size());
+        EXPECT_TRUE(fixture.Validate());
+        fixture.hook.method_storage->module.executable_ranges.front().end =
+            reinterpret_cast<uintptr_t>(fixture.words) + Arm64TerminalGraphFixture::kTargetOffset +
+            4;
+        EXPECT_FALSE(fixture.Validate());
+        EXPECT_FALSE(fixture.Prepare(&returns));
+    }
+}
+
+TEST_CASE(Arm64ProductionReturnGraphKeepsOrdinaryCallsAndUnsupportedExitsClosed) {
+    Arm64TerminalGraphFixture fixture;
+    std::vector<dartplant::Arm64ReturnPatch> returns;
+    fixture.SetTarget({0xd65f03c0U, 0xd4200000U});
+    EXPECT_FALSE(fixture.Prepare(&returns));  // A returning BL at the Code boundary.
+    fixture.SetTarget({0xd61f0200U, 0xd4200000U});
+    EXPECT_FALSE(fixture.Prepare(&returns));  // Indirect callee exit.
+    fixture.SetTarget({0x54000040U, 0xd4200000U, 0xd65f03c0U});
+    EXPECT_FALSE(fixture.Prepare(&returns));  // One returning callee path.
+    fixture.SetTarget({0x14000080U, 0xd4200000U});
+    EXPECT_FALSE(fixture.Prepare(&returns));  // Callee B escapes its 512-byte budget.
+    fixture.SetTarget({0xd63f03c0U, 0xd4200000U, 0xd65f03c0U});
+    const std::array<uint32_t, 2> tail{0x14000002U, 0xd65f03c0U};
+    fixture.SetCaller(tail);
+    EXPECT_FALSE(fixture.Prepare(&returns));  // Caller tail B still unsupported.
+    const std::array<uint32_t, 2> indirect{0xd61f0200U, 0xd65f03c0U};
+    fixture.SetCaller(indirect);
+    EXPECT_FALSE(fixture.Prepare(&returns));
+    EXPECT_TRUE(fixture.hook.nonreturning_call_receipts.empty());
+}
+
+TEST_CASE(Arm64ProductionReturnGraphFailsClosedOnReadFailureAndTargetBudget) {
+    Arm64TerminalGraphFixture fixture;
+    std::vector<dartplant::Arm64ReturnPatch> returns;
+    EXPECT_TRUE(fixture.Prepare(&returns));
+    EXPECT_EQ(0, mprotect(fixture.words, fixture.mapping_size, PROT_NONE));
+    EXPECT_FALSE(fixture.Validate());
+    EXPECT_FALSE(dartplant::ArmCallbackHook(&fixture.hook));
+    EXPECT_FALSE(fixture.Prepare(&returns));
+    EXPECT_EQ(0, mprotect(fixture.words, fixture.mapping_size, PROT_READ | PROT_WRITE | PROT_EXEC));
+
+    const auto start = reinterpret_cast<uintptr_t>(fixture.words);
+    std::vector<uint32_t> code{0x54000040U, 0xd65f03c0U};
+    for (size_t index = 0; index < 32; ++index) {
+        const uintptr_t target = start + Arm64TerminalGraphFixture::kTargetOffset + index * 4;
+        fixture.words[Arm64TerminalGraphFixture::kTargetOffset / 4 + index] = 0xd4200000U;
+        code.push_back(Arm64TerminalGraphFixture::Bl(start + code.size() * 4, target));
+    }
+    fixture.SetCaller(code);
+    EXPECT_TRUE(fixture.Prepare(&returns));
+    EXPECT_EQ(32U, fixture.hook.nonreturning_call_receipts.size());
+    const uintptr_t extra = start + Arm64TerminalGraphFixture::kTargetOffset + 32 * 4;
+    fixture.words[Arm64TerminalGraphFixture::kTargetOffset / 4 + 32] = 0xd4200000U;
+    code.push_back(Arm64TerminalGraphFixture::Bl(start + code.size() * 4, extra));
+    fixture.SetCaller(code);
+    EXPECT_FALSE(fixture.Prepare(&returns));
+    EXPECT_TRUE(returns.empty());
+    EXPECT_TRUE(fixture.hook.nonreturning_call_receipts.empty());
+
+    const uintptr_t repeated_target = start + 0x300;
+    fixture.words[0x300 / 4] = 0xd4200000U;
+    code.assign({0x54000040U, 0xd65f03c0U});
+    for (size_t index = 0; index < 128; ++index)
+        code.push_back(Arm64TerminalGraphFixture::Bl(start + code.size() * 4, repeated_target));
+    fixture.SetCaller(code);
+    EXPECT_TRUE(fixture.Prepare(&returns));
+    EXPECT_EQ(1U, fixture.hook.nonreturning_call_receipts.size());
+    code.push_back(Arm64TerminalGraphFixture::Bl(start + code.size() * 4, repeated_target));
+    fixture.SetCaller(code);
+    EXPECT_FALSE(fixture.Prepare(&returns));
+    EXPECT_TRUE(returns.empty());
+    EXPECT_TRUE(fixture.hook.nonreturning_call_receipts.empty());
+}
+
+TEST_CASE(Arm64ProductionReturnGraphRejectsManagedCalleeWindowUntilUnhooked) {
+    Arm64TerminalGraphFixture fixture;
+    MutatingHostState host;
+    const DartPlantHostApi api{sizeof(DartPlantHostApi),
+                               DARTPLANT_HOST_API_VERSION,
+                               &host,
+                               MutatingHook,
+                               MutatingUnhook,
+                               nullptr};
+    dartplant::InstallHostApi(&api);
+    auto target = std::make_shared<dartplant::DartEntryTarget>();
+    target->id = target->entry =
+        reinterpret_cast<uintptr_t>(fixture.words) + Arm64TerminalGraphFixture::kTargetOffset;
+    target->code_size = 8;
+    DartPlantHook* managed = nullptr;
+    void* backup = nullptr;
+    EXPECT_EQ(DARTPLANT_OK, dartplant::InstallHook(target, reinterpret_cast<void*>(Replacement),
+                                                   &backup, &managed));
+    std::vector<dartplant::Arm64ReturnPatch> returns;
+    EXPECT_FALSE(fixture.Prepare(&returns));
+    EXPECT_TRUE(fixture.hook.nonreturning_call_receipts.empty());
+    EXPECT_EQ(DARTPLANT_OK, dartplant_unhook(managed));
+    dartplant_release_hook(managed);
+    EXPECT_TRUE(fixture.Prepare(&returns));
+    EXPECT_TRUE(fixture.Validate());
 }
 
 TEST_CASE(ManagedHookPatchFingerprintPreservesSiblingArtifactBytes) {

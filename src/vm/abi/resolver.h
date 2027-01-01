@@ -35,6 +35,8 @@ enum VmCapability : uint64_t {
     kCapabilityExceptionBridgeLayout = 1ULL << 16,
     kCapabilityDeferredLoadingUnitLayout = 1ULL << 17,
     kCapabilityLiveFunctionIndexLayout = 1ULL << 18,
+    kCapabilityReceiverTypeLayout = 1ULL << 19,
+    kCapabilityReceiverSubtypeLayout = 1ULL << 20,
 };
 
 enum class ProofState : uint8_t {

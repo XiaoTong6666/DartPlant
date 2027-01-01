@@ -156,6 +156,43 @@ DartPlantStatus CheckEnteredLocked(const DartPlantVmAdapter& adapter) {
     return DARTPLANT_OK;
 }
 
+// Callers hold adapter.mutex. Only a successful backend release consumes the
+// final persistent root; a failure leaves the wrapper and its lease intact.
+DartPlantStatus ReleaseObjectHandleLocked(DartPlantObjectHandle* handle) {
+    auto* adapter = handle->adapter;
+    if (!adapter->attached || !SameIsolate(adapter->isolate, handle->isolate)) {
+        dartplant::SetLastError("object handle belongs to another isolate generation");
+        return DARTPLANT_VM_ISOLATE_MISMATCH;
+    }
+    if (!handle->backend_lease || handle->backend_lease.use_count() == 1) {
+        const auto status = adapter->callbacks.release_object(
+            adapter->user_data, &adapter->isolate, handle->backend_handle, handle->strength);
+        if (status != DARTPLANT_OK) return status;
+    }
+    handle->released = true;
+    handle->backend_handle = nullptr;
+    handle->backend_lease.reset();
+    if (adapter->live_handles != 0) --adapter->live_handles;
+    return DARTPLANT_OK;
+}
+
+void RetryOwnedHandleReleasesLocked(DartPlantVmAdapter* adapter) {
+    if (!adapter->attached || adapter->live_heap_observations != 0 ||
+        (adapter->owner_thread != std::thread::id{} && !SameOwner(*adapter)))
+        return;
+    // Only private wrappers enter this list. No public pointer can retry or
+    // borrow them after their last proof/plan/listener owner has gone away.
+    auto** pending = &adapter->pending_owned_releases;
+    while (auto* handle = *pending) {
+        if (ReleaseObjectHandleLocked(handle) != DARTPLANT_OK) {
+            pending = &handle->next_owned_release;
+            continue;
+        }
+        *pending = handle->next_owned_release;
+        delete handle;
+    }
+}
+
 }  // namespace
 
 namespace dartplant {
@@ -186,6 +223,7 @@ DartPlantStatus VmAdapterCheckQuiescent(DartPlantVmAdapter* adapter) {
         return DARTPLANT_INVALID_ARGUMENT;
     }
     std::lock_guard lock(adapter->mutex);
+    RetryOwnedHandleReleasesLocked(adapter);
     if (adapter->hook_refs != 0 || adapter->generated_root_leases != 0 ||
         adapter->generated_native_transitions != 0 || adapter->entered != 0 ||
         adapter->isolate_entered || adapter->live_handles != 0 ||
@@ -682,6 +720,85 @@ DartPlantStatus VmAdapterCheckHandle(const DartPlantVmAdapter* adapter,
     return CheckEnteredLocked(*adapter);
 }
 
+template <typename Info, typename Callback>
+DartPlantStatus ObserveReceiverInfo(DartPlantVmAdapter* adapter, void* receiver_roots,
+                                    uint32_t receiver_root_index,
+                                    const DartPlantObjectHandle* expected_type, Info* out_info,
+                                    size_t callback_end,
+                                    Callback DartPlantVmAdapterCallbacks::* callback_member,
+                                    uint8_t Info::* comparison) {
+    if (out_info == nullptr || out_info->struct_size < sizeof(*out_info)) {
+        SetLastError("receiver type output is invalid");
+        return DARTPLANT_INVALID_ARGUMENT;
+    }
+    *out_info = {};
+    out_info->struct_size = sizeof(*out_info);
+    if (adapter == nullptr || receiver_roots == nullptr || expected_type == nullptr) {
+        SetLastError("receiver type handles are invalid");
+        return DARTPLANT_INVALID_ARGUMENT;
+    }
+    std::lock_guard lock(adapter->mutex);
+    const DartPlantStatus entered = CheckEnteredLocked(*adapter);
+    if (entered != DARTPLANT_OK) return entered;
+    if (adapter->live_heap_observations != 0 || adapter->generated_native_transitions == 0 ||
+        adapter->generated_root_leases == 0) {
+        SetLastError("receiver type observation is unavailable while the adapter is busy");
+        return DARTPLANT_VM_ADAPTER_BUSY;
+    }
+    for (const auto* handle : {expected_type}) {
+        if (handle->adapter != adapter || handle->released || handle->backend_handle == nullptr ||
+            handle->adapter_version != adapter->callbacks.adapter_version ||
+            handle->strength != DARTPLANT_OBJECT_STRONG) {
+            SetLastError("receiver type proof requires strong handles from the current adapter");
+            return DARTPLANT_OBJECT_HANDLE_INVALID;
+        }
+        if (!SameIsolate(adapter->isolate, handle->isolate)) {
+            SetLastError("receiver type handle belongs to another isolate generation");
+            return DARTPLANT_VM_ISOLATE_MISMATCH;
+        }
+    }
+    if (adapter->callbacks.struct_size < callback_end ||
+        adapter->callbacks.*callback_member == nullptr) {
+        SetLastError("VM adapter has no native receiver type observation");
+        return DARTPLANT_VM_BRIDGE_UNAVAILABLE;
+    }
+    Info info{};
+    info.struct_size = sizeof(info);
+    const auto status = (adapter->callbacks.*callback_member)(adapter->user_data, &adapter->isolate,
+                                                              receiver_roots, receiver_root_index,
+                                                              expected_type->backend_handle, &info);
+    if (status != DARTPLANT_OK) return status;
+    if (info.struct_size != sizeof(info) || info.class_id == 0 || info.*comparison > 1) {
+        SetLastError("VM adapter returned invalid receiver type evidence");
+        return DARTPLANT_PROFILE_MISMATCH;
+    }
+    *out_info = info;
+    return DARTPLANT_OK;
+}
+
+DartPlantStatus VmAdapterProveReceiverType(DartPlantVmAdapter* adapter, void* receiver_roots,
+                                           uint32_t receiver_root_index,
+                                           const DartPlantObjectHandle* expected_type,
+                                           DartPlantReceiverTypeInfo* out_info) {
+    return ObserveReceiverInfo(
+        adapter, receiver_roots, receiver_root_index, expected_type, out_info,
+        offsetof(DartPlantVmAdapterCallbacks, prove_receiver_type) +
+            sizeof(DartPlantProveReceiverTypeCallback),
+        &DartPlantVmAdapterCallbacks::prove_receiver_type, &DartPlantReceiverTypeInfo::exact_match);
+}
+
+DartPlantStatus VmAdapterProveReceiverSubtype(DartPlantVmAdapter* adapter, void* receiver_roots,
+                                              uint32_t receiver_root_index,
+                                              const DartPlantObjectHandle* expected_type,
+                                              DartPlantReceiverSubtypeInfo* out_info) {
+    return ObserveReceiverInfo(adapter, receiver_roots, receiver_root_index, expected_type,
+                               out_info,
+                               offsetof(DartPlantVmAdapterCallbacks, prove_receiver_subtype) +
+                                   sizeof(DartPlantProveReceiverSubtypeCallback),
+                               &DartPlantVmAdapterCallbacks::prove_receiver_subtype,
+                               &DartPlantReceiverSubtypeInfo::is_subtype);
+}
+
 DartPlantStatus VmAdapterRetainObject(DartPlantVmAdapter* adapter, uint64_t raw,
                                       DartPlantObjectStrength strength,
                                       DartPlantObjectHandle** out_handle) {
@@ -699,6 +816,10 @@ DartPlantStatus VmAdapterRetainObject(DartPlantVmAdapter* adapter, uint64_t raw,
     const DartPlantStatus entered = CheckEnteredLocked(*adapter);
     if (entered != DARTPLANT_OK) return entered;
 
+    // Allocate wrapper ownership before retaining a backend root. A later
+    // allocation failure must not strand an already-retained persistent handle.
+    auto handle = std::make_unique<DartPlantObjectHandle>();
+    auto lease = std::make_shared<DartPlantObjectBackendLease>();
     void* backend_handle = nullptr;
     const DartPlantStatus retained = adapter->callbacks.retain_object(
         adapter->user_data, &adapter->isolate, raw, strength, &backend_handle);
@@ -716,16 +837,67 @@ DartPlantStatus VmAdapterRetainObject(DartPlantVmAdapter* adapter, uint64_t raw,
         return classified;
     }
 
-    auto* handle = new DartPlantObjectHandle;
     handle->adapter = adapter;
     handle->adapter_version = adapter->callbacks.adapter_version;
     handle->isolate = adapter->isolate;
     handle->strength = strength;
     handle->kind = kind;
     handle->backend_handle = backend_handle;
+    lease->backend_handle = backend_handle;
+    handle->backend_lease = std::move(lease);
     ++adapter->live_handles;
-    *out_handle = handle;
+    *out_handle = handle.release();
     return DARTPLANT_OK;
+}
+
+DartPlantStatus VmAdapterCloneStrongHandle(const DartPlantObjectHandle* source, uint64_t thread,
+                                           DartPlantObjectHandle** out_handle) {
+    if (out_handle) *out_handle = nullptr;
+    if (!source || !source->adapter || !out_handle || !thread) {
+        SetLastError("strong object clone arguments are invalid");
+        return DARTPLANT_INVALID_ARGUMENT;
+    }
+    auto* adapter = source->adapter;
+    std::lock_guard lock(adapter->mutex);
+    const auto entered = CheckEnteredLocked(*adapter);
+    if (entered != DARTPLANT_OK) return entered;
+    if (!adapter->admission_open.load(std::memory_order_acquire)) {
+        SetLastError("VM adapter is quiescing and rejects strong object clones");
+        return DARTPLANT_VM_ADAPTER_BUSY;
+    }
+    if (source->released || source->strength != DARTPLANT_OBJECT_STRONG ||
+        source->adapter_version != adapter->callbacks.adapter_version || !source->backend_handle ||
+        !source->backend_lease || source->backend_lease->backend_handle != source->backend_handle) {
+        SetLastError("strong object clone requires a live rooted strong handle");
+        return DARTPLANT_OBJECT_HANDLE_INVALID;
+    }
+    if (!SameIsolate(adapter->isolate, source->isolate)) {
+        SetLastError("strong object clone belongs to another isolate generation");
+        return DARTPLANT_VM_ISOLATE_MISMATCH;
+    }
+    try {
+        auto clone = std::make_unique<DartPlantObjectHandle>(*source);
+        clone->next_owned_release = nullptr;
+        ++adapter->live_handles;
+        *out_handle = clone.release();
+        return DARTPLANT_OK;
+    } catch (...) {
+        SetLastError("strong object clone allocation failed");
+        return DARTPLANT_OBJECT_HANDLE_INVALID;
+    }
+}
+
+void VmAdapterReleaseOwnedHandle(DartPlantObjectHandle* handle) noexcept {
+    if (handle == nullptr) return;
+    auto* adapter = handle->adapter;
+    std::lock_guard lock(adapter->mutex);
+    if (ReleaseObjectHandleLocked(handle) == DARTPLANT_OK) {
+        // Private clones have no public pointer that needs a tombstone.
+        delete handle;
+        return;
+    }
+    handle->next_owned_release = adapter->pending_owned_releases;
+    adapter->pending_owned_releases = handle;
 }
 
 DartPlantStatus VmAdapterSetRaw(const DartPlantObjectHandle* handle, uint64_t* out_raw) {
@@ -819,6 +991,7 @@ DARTPLANT_EXPORT DartPlantStatus dartplant_vm_adapter_detach_isolate(
         dartplant::SetLastError("VM adapter isolate does not match");
         return DARTPLANT_VM_ISOLATE_MISMATCH;
     }
+    RetryOwnedHandleReleasesLocked(adapter);
     if (adapter->entered != 0 || adapter->isolate_entered || adapter->live_handles != 0 ||
         adapter->hook_refs != 0 || adapter->generated_root_leases != 0 ||
         adapter->generated_native_transitions != 0 || adapter->live_heap_observations != 0) {
@@ -908,6 +1081,7 @@ DARTPLANT_EXPORT DartPlantStatus dartplant_vm_enter_scope(DartPlantVmAdapter* ad
         adapter->callbacks.enter_scope(adapter->user_data, &adapter->isolate);
     if (status != DARTPLANT_OK) return status;
     ++adapter->entered;
+    RetryOwnedHandleReleasesLocked(adapter);
     return DARTPLANT_OK;
 }
 
@@ -919,6 +1093,9 @@ DARTPLANT_EXPORT DartPlantStatus dartplant_vm_leave_scope(DartPlantVmAdapter* ad
     std::lock_guard lock(adapter->mutex);
     const DartPlantStatus entered = CheckEnteredLocked(*adapter);
     if (entered != DARTPLANT_OK) return entered;
+    // Dart persistent-handle deletion needs the current isolate group. Give
+    // adapters that require this context a retry before leaving the scope.
+    RetryOwnedHandleReleasesLocked(adapter);
     const DartPlantStatus status =
         adapter->callbacks.leave_scope(adapter->user_data, &adapter->isolate);
     if (status != DARTPLANT_OK) return status;
@@ -943,16 +1120,8 @@ DARTPLANT_EXPORT DartPlantStatus dartplant_object_release(DartPlantObjectHandle*
     }
     DartPlantVmAdapter* adapter = handle->adapter;
     std::lock_guard lock(adapter->mutex);
-    if (!adapter->attached || !SameIsolate(adapter->isolate, handle->isolate)) {
-        dartplant::SetLastError("object handle belongs to another isolate generation");
-        return DARTPLANT_VM_ISOLATE_MISMATCH;
-    }
-    const DartPlantStatus status = adapter->callbacks.release_object(
-        adapter->user_data, &adapter->isolate, handle->backend_handle, handle->strength);
+    const auto status = ReleaseObjectHandleLocked(handle);
     if (status != DARTPLANT_OK) return status;
-    handle->released = true;
-    handle->backend_handle = nullptr;
-    if (adapter->live_handles != 0) --adapter->live_handles;
     adapter->released_handles.push_back(handle);
     return DARTPLANT_OK;
 }

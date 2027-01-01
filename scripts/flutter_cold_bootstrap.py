@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess as sp
 import sys
+import tempfile
 import time
 import zipfile
 import base64
@@ -14,6 +15,7 @@ from pathlib import Path
 
 from ci.analyze_logcat import _check_code_identity_semantics
 from ci.common import RUNTIME_SCENARIOS
+from ci.capability_registry import BY_KEY as CAPABILITIES_BY_KEY
 from ci.capability_registry import mask as capability_mask
 from ci.capability_registry import required_event_capabilities
 from util import ROOT_DIR, adb_cmd, find_arm64_device, run
@@ -53,6 +55,37 @@ P6_SIDECARS = (
         GENERATED_DIR / "p6_forced_stack_sidecar.h",
     ),
     ("verifiedAbiPair", "DartPlantP6Pair", GENERATED_DIR / "p6_pair_sidecar.h"),
+    (
+        "hookPlanReceiverType",
+        "DartPlantReceiverType",
+        GENERATED_DIR / "receiver_type_sidecar.h",
+    ),
+    (
+        "hookPlanReceiverSubtype",
+        "DartPlantReceiverSubtype",
+        GENERATED_DIR / "receiver_subtype_sidecar.h",
+    ),
+    (
+        "hookPlanDispatchType",
+        "DartPlantDispatchType",
+        GENERATED_DIR / "dispatch_type_sidecar.h",
+    ),
+)
+DISPATCH_MEMBER_SIDECARS = (
+    ("HookPlanSubject", "compute", "DartPlantDispatchSubject", GENERATED_DIR / "dispatch_subject_sidecar.h"),
+    ("HookPlanBase", "compute", "DartPlantDispatchBase", GENERATED_DIR / "dispatch_base_sidecar.h"),
+)
+FRAMEWORK_BACK_HEADER = GENERATED_DIR / "framework_back_sidecars.h"
+FRAMEWORK_TYPE_SIDECAR = GENERATED_DIR / "framework_type_sidecar.h"
+FRAMEWORK_BACK_SIDECARS = tuple(
+    (function, f"DartPlantFramework{phase}", GENERATED_DIR / f"framework_{phase.lower()}_sidecar.h", suspendable)
+    for phase, function, suspendable in (
+        ("Start", "_handleStartBackGesture", False),
+        ("Update", "_handleUpdateBackGestureProgress", False),
+        ("Cancel", "_handleCancelBackGesture", False),
+        ("Commit", "_handleCommitBackGesture", True),
+        ("Caller", "_handleBackGestureInvocation", True),
+    )
 )
 PACKAGE = "dev.dartplant.dartplant_fixture"
 ACTIVITY = f"{PACKAGE}/.MainActivity"
@@ -327,18 +360,20 @@ def _generate_entry_sidecars(
     *, gen_snapshot: Path, dill: Path, libapp: Path, aot_analyzer: Path, build_env: dict[str, str]
 ) -> None:
     """Use the same entry contracts against each fixture's own AOT image."""
-    for sidecar in P6_SIDECARS + SUSPENDABLE_SIDECARS:
-        function_name, symbol_prefix, output_header = sidecar
+    sidecars = tuple(("Global", *sidecar, sidecar in SUSPENDABLE_SIDECARS)
+                     for sidecar in P6_SIDECARS + SUSPENDABLE_SIDECARS)
+    sidecars += tuple((*sidecar, False) for sidecar in DISPATCH_MEMBER_SIDECARS)
+    for class_name, function_name, symbol_prefix, output_header, suspendable in sidecars:
         run(
             [
                 sys.executable,
                 str(ROOT_DIR / "tools" / "compiler-oracle" / "build_snapshot_sidecar.py"),
-                *(["--suspendable"] if sidecar in SUSPENDABLE_SIDECARS else []),
+                *(["--suspendable"] if suspendable else []),
                 "--gen-snapshot", str(gen_snapshot),
                 "--dill", str(dill),
                 "--libapp", str(libapp),
                 "--library-uri", "package:dartplant_fixture/main.dart",
-                "--class-name", "Global",
+                "--class-name", class_name,
                 "--function-name", function_name,
                 "--abi-oracle-json", str(ABI_ORACLE_JSON),
                 "--aot-analyzer", str(aot_analyzer),
@@ -348,6 +383,83 @@ def _generate_entry_sidecars(
             cwd=ROOT_DIR,
             env=build_env,
         )
+
+
+def _generate_framework_sidecars(
+    *, gen_snapshot: Path, dill: Path, libapp: Path, aot_analyzer: Path, build_env: dict[str, str]
+) -> None:
+    """Publish the optional Framework corpus only after every exact proof passes."""
+    unavailable = "#pragma once\n#define DARTPLANT_FRAMEWORK_BACK_AVAILABLE 0\n"
+    FRAMEWORK_BACK_HEADER.write_text(unavailable)
+    report = GENERATED_DIR / "framework_back_sidecars.json"
+    records = []
+
+    def disable(function: str, reason: str) -> None:
+        report.write_text(json.dumps({"available": False, "function": function, "reason": reason}, indent=2) + "\n")
+        print(f"Framework back corpus unavailable for this exact artifact: {function}\n{reason}")
+
+    with tempfile.TemporaryDirectory(prefix="framework-oracle-", dir=GENERATED_DIR) as temporary:
+        staged = Path(temporary)
+        contracts = (("hookPlanFrameworkType", "DartPlantFrameworkType", FRAMEWORK_TYPE_SIDECAR, False),)
+        contracts += FRAMEWORK_BACK_SIDECARS
+        for function_name, symbol, output_header, suspendable in contracts:
+            fixture_member = output_header == FRAMEWORK_TYPE_SIDECAR
+            command = [
+                sys.executable,
+                str(ROOT_DIR / "tools" / "compiler-oracle" / "build_snapshot_sidecar.py"),
+                *(["--suspendable"] if suspendable else []),
+                *([] if fixture_member else ["--resolve-mixin-owner"]),
+                "--gen-snapshot", str(gen_snapshot),
+                "--dill", str(dill),
+                "--libapp", str(libapp),
+                "--library-uri", "package:dartplant_fixture/main.dart" if fixture_member else "package:flutter/src/widgets/binding.dart",
+                "--class-name", "Global" if fixture_member else "WidgetsBinding",
+                "--function-name", function_name,
+                "--abi-oracle-json", str(ABI_ORACLE_JSON),
+                "--aot-analyzer", str(aot_analyzer),
+                "--symbol-prefix", symbol,
+                "--output-header", str(staged / output_header.name),
+                "--output-json", str(staged / f"{output_header.stem}.json"),
+            ]
+            result = sp.run(command, cwd=ROOT_DIR, env=build_env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
+            if result.returncode != 0:
+                disable(function_name, result.stdout.strip())
+                return
+            print(result.stdout.strip())
+            record = json.loads((staged / f"{output_header.stem}.json").read_text())
+            if (record.get("code_identity_proof") != "unique"
+                    or record.get("physical_entry_alias_count") != 1
+                    or record.get("function_kind_name") != "RegularFunction"
+                    or (not fixture_member and (record.get("implicit_parameter_count") != 1
+                                               or not record.get("mixin_origin_proven")))):
+                disable(function_name, "Framework corpus requires unique regular Functions and exact compiler instance/mixin proof")
+                return
+            records.append(record)
+        caller = records[-1]
+        relations = []
+        for contract, callee in zip(FRAMEWORK_BACK_SIDECARS[:-1], records[1:-1]):
+            calls = [call for call in caller.get("compiler_direct_call_receipts", [])
+                     if call.get("printed_target") == callee.get("compiler_printed_name")]
+            if (len(calls) != 1 or calls[0].get("target_entry_kind") not in ("default", "unchecked")
+                    or not isinstance(calls[0].get("target_va"), int) or calls[0]["target_va"] <= 0
+                    or not isinstance(calls[0].get("return_offset"), int)
+                    or not isinstance(calls[0].get("offset"), int)
+                    or calls[0]["offset"] + 4 != calls[0]["return_offset"]
+                    or calls[0]["return_offset"] % 4
+                    or not 0 < calls[0]["return_offset"] < caller.get("code_instructions_length", 0)
+                    or calls[0].get("target_va") != callee.get("compiler_entry_points", {}).get("default")
+                    or calls[0].get("target_va") != callee.get("compiler_entry_points", {}).get(calls[0]["target_entry_kind"])):
+                disable(contract[0], "exact compiler caller-to-handler entry relationship is unavailable")
+                return
+            relations.append({"symbol": contract[1], "function_name": contract[0], **calls[0]})
+        for _, _, output_header, _ in contracts:
+            shutil.copy2(staged / output_header.name, output_header)
+        FRAMEWORK_BACK_HEADER.write_text(
+            "#pragma once\n#define DARTPLANT_FRAMEWORK_BACK_AVAILABLE 1\n"
+            + "".join(f'#include "{contract[2].name}"\n' for contract in contracts)
+            + "".join(f"inline constexpr unsigned k{relation['symbol']}CallerReturnOffset = {relation['return_offset']}u;\n" for relation in relations)
+        )
+        report.write_text(json.dumps({"available": True, "functions": records, "caller_relations": relations}, indent=2) + "\n")
 
 
 def _build_fixture(
@@ -413,11 +525,14 @@ def _build_fixture(
         "#pragma once\n"
         "#define DARTPLANT_ORDINARY_AOT_SIDECAR_AVAILABLE 0\n"
     )
-    for _, _, header in P6_SIDECARS + SUSPENDABLE_SIDECARS:
+    headers = tuple(sidecar[-1] for sidecar in P6_SIDECARS + SUSPENDABLE_SIDECARS + DISPATCH_MEMBER_SIDECARS)
+    headers += (FRAMEWORK_TYPE_SIDECAR,) + tuple(sidecar[2] for sidecar in FRAMEWORK_BACK_SIDECARS)
+    for header in headers:
         header.write_text(
             "// Generated placeholder; replaced after the first AOT build.\n"
             "#pragma once\n"
         )
+    FRAMEWORK_BACK_HEADER.write_text("#pragma once\n#define DARTPLANT_FRAMEWORK_BACK_AVAILABLE 0\n")
     CLOSURE_SIDECAR_HEADER.write_text(
         "// Generated placeholder; replaced after the first AOT build.\n"
         "#pragma once\n"
@@ -513,6 +628,10 @@ def _build_fixture(
         # the embedded Dobby baseline. These headers are consumed by the
         # module APK, not by the Flutter application's internal bridge.
         _generate_entry_sidecars(
+            gen_snapshot=gen_snapshot, dill=dill, libapp=libapp,
+            aot_analyzer=aot_analyzer, build_env=build_env,
+        )
+        _generate_framework_sidecars(
             gen_snapshot=gen_snapshot, dill=dill, libapp=libapp,
             aot_analyzer=aot_analyzer, build_env=build_env,
         )
@@ -635,6 +754,10 @@ def _build_fixture(
         env=build_env,
     )
     _generate_entry_sidecars(
+        gen_snapshot=gen_snapshot, dill=dill, libapp=libapp,
+        aot_analyzer=aot_analyzer, build_env=build_env,
+    )
+    _generate_framework_sidecars(
         gen_snapshot=gen_snapshot, dill=dill, libapp=libapp,
         aot_analyzer=aot_analyzer, build_env=build_env,
     )
@@ -930,19 +1053,158 @@ def _live_index_uses_observation_direct_reader(logs: str) -> bool:
     )
 
 
-def _required_ordinary_source_markers(build_mode: str) -> tuple[str, ...]:
-    build_mode = _normalize_flutter_mode(build_mode)
-    if build_mode == "profile":
-        return (
-            "source=live-vm+artifact-evidence",
-            "source_live=1",
-            "source_offline=0",
-        )
-    return (
-        "source=artifact-index",
-        "source_live=0",
-        "source_offline=1",
+def _latest_probe_fields(
+    logs: str, prefix: str, *, expected_result: str | None = None
+) -> dict[str, str]:
+    for line in reversed(logs.splitlines()):
+        if prefix not in line:
+            continue
+        receipt = line.partition(prefix)[2].strip()
+        if expected_result is not None:
+            result, separator, receipt = receipt.partition(" ")
+            if result != expected_result or not separator:
+                return {}
+        fields: dict[str, str] = {}
+        for token in receipt.split():
+            key, separator, value = token.partition("=")
+            if not separator or not key or not value or key in fields:
+                return {}
+            fields[key] = value
+        return fields
+    return {}
+
+
+def _proven_probe_source(fields: dict[str, str], *, named: bool = False) -> str | None:
+    # The fixture proves the current Function/EntryTarget/Payload owner, exact
+    # unique Code ownership, and (for live Functions) the observation receipt
+    # before emitting identity_receipt=1. Artifact ABI evidence is still needed
+    # for either source; build mode does not determine Function retention.
+    if fields.get("identity_receipt") != "1":
+        return None
+    source = {
+        ("1", "0"): "live-vm+artifact-evidence",
+        ("0", "1"): "artifact-index",
+    }.get((fields.get("source_live"), fields.get("source_offline")))
+    if source is None or (named and fields.get("source") != source):
+        return None
+    return source
+
+
+def _closure_install_is_proven(logs: str) -> bool:
+    fields = _latest_probe_fields(logs, "artifact closure hook ")
+    required = {
+        "status": "0",
+        "kind": "2",
+        "default_only": "1",
+        "receiver_x0": "1",
+        "typed_stack": "1",
+        "args_desc": "1",
+    }
+    return _proven_probe_source(fields) is not None and all(
+        fields.get(key) == value for key, value in required.items()
     )
+
+
+def _closure_receiver_is_proven(logs: str) -> bool:
+    installed = _latest_probe_fields(logs, "artifact closure hook ")
+    fields = _latest_probe_fields(logs, "artifact closure receiver probe ")
+    required = {
+        "enter": "1",
+        "failures": "0",
+        "receiver_x0": "1",
+        "active": "1",
+        "passed": "1",
+    }
+    return (
+        _closure_install_is_proven(logs)
+        and _proven_probe_source(fields) == _proven_probe_source(installed)
+        and all(fields.get(key) == value for key, value in required.items())
+    )
+
+
+def _ordinary_aot_source_is_proven(logs: str) -> bool:
+    fields = _latest_probe_fields(
+        logs, "DartPlant ordinary AOT discovery: ", expected_result="1"
+    )
+    source = _proven_probe_source(fields, named=True)
+    if source is None:
+        return False
+    if source == "live-vm+artifact-evidence" and (
+        fields.get("function") != "0x0" or fields.get("code") != "0x0"
+    ):
+        return False
+    required = {
+        "index_status": "0",
+        "evidence_status": "0",
+        "abi_info_status": "0",
+        "abi_state": "2",
+        "verified_layout": "1",
+        "hook_status": "0",
+        "observer_hook_status": "0",
+    }
+    return all(fields.get(key) == value for key, value in required.items())
+
+
+def _type_arguments_proof_is_proven(logs: str) -> bool:
+    prefix = "TypeArguments proof native summary "
+    summaries = [line for line in logs.splitlines() if prefix in line]
+    if not summaries:
+        return False
+    required_mask = sum(
+        CAPABILITIES_BY_KEY[key].bit
+        for key in (
+            "arguments_descriptor_layout",
+            "invocation_call_abi",
+            "function_type_layout",
+            "closure_call_layout",
+        )
+    )
+    type_arguments_bit = CAPABILITIES_BY_KEY["type_arguments_layout"].bit
+    required = {
+        "enter": "1",
+        "failures": "0",
+        "active": "1",
+        "abi_receipt": "1",
+        "generation_receipt": "1",
+        "capability_state": "2",
+        "passed": "1",
+    }
+    saw_relocation = False
+    for line in summaries:
+        fields = _latest_probe_fields(line, prefix)
+        if _proven_probe_source(fields) is None or any(
+            fields.get(key) != value for key, value in required.items()
+        ):
+            return False
+        try:
+            pointers = [
+                int(fields[key], 0)
+                for key in (
+                    "vector_before", "vector_after", "element_before", "element_after",
+                    "parameter_before", "parameter_after",
+                )
+            ]
+            calls = int(fields["dart_api_calls"])
+            verified = int(fields["capability_verified"], 0)
+            reported_required = int(fields["capability_required"], 0)
+            failed = int(fields["capability_failed"], 0)
+        except (KeyError, ValueError):
+            return False
+        if (
+            any(pointer <= 0 for pointer in pointers)
+            or calls < 0
+            or reported_required != required_mask
+            or (verified & (required_mask | type_arguments_bit))
+            != (required_mask | type_arguments_bit)
+            or failed & (required_mask | type_arguments_bit)
+            or fields.get("require_relocation") not in ("0", "1")
+        ):
+            return False
+        if fields["require_relocation"] == "1":
+            if calls == 0 or fields.get("parameter_relocated") != "1" or pointers[-2] == pointers[-1]:
+                return False
+            saw_relocation = True
+    return saw_relocation
 
 
 def _validate_round(
@@ -1123,18 +1385,11 @@ def _validate_round(
         raise RuntimeError(
             f"cold start {round_index}: four-kind Dart Code entry family was not proven\n{logs}"
         )
-    if (
-        "artifact closure hook status=0 source_offline=1 kind=2 default_only=1 receiver_x0=1"
-        not in logs
-    ):
+    if not _closure_install_is_proven(logs):
         raise RuntimeError(
             f"cold start {round_index}: artifact closure hook installation failed\n{logs}"
         )
-    if (
-        "artifact closure receiver probe enter=1 failures=0 source_offline=1 receiver_x0=1 "
-        "active=1 passed=1"
-        not in logs
-    ):
+    if not _closure_receiver_is_proven(logs):
         raise RuntimeError(
             f"cold start {round_index}: native closure receiver contract failed\n{logs}"
         )
@@ -1162,7 +1417,7 @@ def _validate_round(
         raise RuntimeError(
             f"cold start {round_index}: Tagged parameter was not proven across Dart API GC\n{logs}"
         )
-    if "TypeArguments proof native summary enter=1 failures=0" not in logs:
+    if not _type_arguments_proof_is_proven(logs):
         raise RuntimeError(
             f"cold start {round_index}: native TypeArguments proof summary failed\n{logs}"
         )
@@ -1254,25 +1509,7 @@ def _validate_round(
         and "DartPlant bool semantic probe: 1 values=false/true" not in logs
     ):
         raise RuntimeError(f"cold start {round_index}: bool semantic probe failed\n{logs}")
-    if "DartPlant ordinary AOT discovery: 1" not in logs:
-        raise RuntimeError(
-            f"cold start {round_index}: ordinary AOT Function discovery failed\n{logs}"
-        )
-    ordinary_lines = [
-        line for line in logs.splitlines() if "DartPlant ordinary AOT discovery:" in line
-    ]
-    ordinary_line = ordinary_lines[-1] if ordinary_lines else ""
-    required_ordinary_markers = (
-        "DartPlant ordinary AOT discovery: 1",
-        "evidence_status=0",
-        "abi_info_status=0",
-        "abi_state=2",
-        "verified_layout=1",
-        "hook_status=0",
-        "observer_hook_status=0",
-        *_required_ordinary_source_markers(build_mode),
-    )
-    if any(marker not in ordinary_line for marker in required_ordinary_markers):
+    if not _ordinary_aot_source_is_proven(logs):
         raise RuntimeError(
             f"cold start {round_index}: ordinary AOT compiler ABI binding failed\n{logs}"
         )

@@ -855,7 +855,8 @@ bool CollectReachableArm64Graph(const uint8_t* code, size_t size, uintptr_t logi
                                 std::vector<Arm64ReturnPatch>* out_returns,
                                 std::vector<uintptr_t>* out_calls,
                                 std::span<const uintptr_t> nonreturning_call_targets = {},
-                                bool* out_reached_trap = nullptr) {
+                                bool* out_reached_trap = nullptr,
+                                Arm64ExitInventory* inventory = nullptr) {
     if (code == nullptr || size < sizeof(uint32_t) || (logical_start & 3U) != 0 ||
         (size & 3U) != 0 || logical_start > UINTPTR_MAX - size) {
         return false;
@@ -886,15 +887,18 @@ bool CollectReachableArm64Graph(const uint8_t* code, size_t size, uintptr_t logi
             pending.pop_back();
             if (visited[index] != 0) continue;
             visited[index] = 1;
+            if (inventory) ++inventory->reachable_instructions;
             uint32_t instruction = 0;
             std::memcpy(&instruction, code + index * sizeof(uint32_t), sizeof(instruction));
             const uintptr_t pc = logical_start + index * sizeof(uint32_t);
             if (IsDartReturn(instruction)) {
+                if (inventory) ++inventory->normal_returns;
                 if (out_returns != nullptr)
                     out_returns->push_back({.address = pc, .original_instruction = instruction});
                 continue;
             }
             if (IsTerminalTrap(instruction)) {
+                if (inventory) ++inventory->terminal_traps;
                 if (out_reached_trap != nullptr) *out_reached_trap = true;
                 continue;
             }
@@ -911,8 +915,10 @@ bool CollectReachableArm64Graph(const uint8_t* code, size_t size, uintptr_t logi
                     // an unverified compiler name is a terminal-edge proof.
                     if (std::find(nonreturning_call_targets.begin(),
                                   nonreturning_call_targets.end(),
-                                  target) != nonreturning_call_targets.end())
+                                  target) != nonreturning_call_targets.end()) {
+                        if (inventory) ++inventory->proven_nonreturning_calls;
                         continue;
+                    }
                 }
             }
 
@@ -944,6 +950,33 @@ bool CollectReachableArm64Graph(const uint8_t* code, size_t size, uintptr_t logi
 }
 
 }  // namespace
+
+bool InspectArm64ExitInventory(const uint8_t* code, size_t size, uintptr_t logical_start,
+                               std::span<const uint32_t> root_offsets,
+                               std::span<const uintptr_t> nonreturning_call_targets,
+                               Arm64ExitInventory* out) {
+    if (!out) return false;
+    *out = {};
+    try {
+        std::vector<uint32_t> roots(root_offsets.begin(), root_offsets.end());
+        if (roots.empty()) roots.push_back(0);
+        std::sort(roots.begin(), roots.end());
+        roots.erase(std::unique(roots.begin(), roots.end()), roots.end());
+        Arm64ExitInventory result{};
+        result.code_start = logical_start;
+        result.code_size = size;
+        result.root_offsets = roots;
+        result.root_count = roots.size();
+        if (!CollectReachableArm64Graph(code, size, logical_start, roots, nullptr, nullptr,
+                                        nonreturning_call_targets, nullptr, &result))
+            return false;
+        result.graph_closed = true;
+        *out = std::move(result);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
 
 bool CollectReachableArm64Returns(const uint8_t* code, size_t size, uintptr_t logical_start,
                                   std::vector<Arm64ReturnPatch>* out_returns,
@@ -1146,6 +1179,7 @@ bool PrepareArm64ReturnGraph(DartPlantHook* hook, std::vector<Arm64ReturnPatch>*
     if (!hook || !out_returns || !hook->code_target || !hook->code_target->payload) return false;
     out_returns->clear();
     hook->nonreturning_call_receipts.clear();
+    hook->exit_inventory = {};
     const auto& payload = *hook->code_target->payload;
     const uintptr_t start = hook->code_target->entry;
     const size_t size = hook->code_target->code_size;
@@ -1156,7 +1190,22 @@ bool PrepareArm64ReturnGraph(DartPlantHook* hook, std::vector<Arm64ReturnPatch>*
     const std::span<const uint32_t> handlers =
         hook->method_storage ? std::span<const uint32_t>(hook->method_storage->handler_offsets)
                              : std::span<const uint32_t>();
-    if (CollectReachableArm64Returns(code, size, start, out_returns, handlers)) return true;
+    const auto inspect = [&](std::span<const uintptr_t> terminals) {
+        try {
+            std::vector<uint32_t> roots{0};
+            roots.insert(roots.end(), handlers.begin(), handlers.end());
+            return InspectArm64ExitInventory(code, size, start, roots, terminals,
+                                             &hook->exit_inventory);
+        } catch (...) {
+            hook->exit_inventory = {};
+            return false;
+        }
+    };
+    if (CollectReachableArm64Returns(code, size, start, out_returns, handlers)) {
+        if (inspect({})) return true;
+        out_returns->clear();
+        return false;
+    }
     if (!HasCurrentInstructionImageReceipt(hook)) return false;
     try {
         std::vector<uintptr_t> inspected;
@@ -1191,11 +1240,12 @@ bool PrepareArm64ReturnGraph(DartPlantHook* hook, std::vector<Arm64ReturnPatch>*
             !CollectReachableArm64Returns(code, size, start, out_returns, handlers, proven))
             return false;
         hook->nonreturning_call_receipts = std::move(receipts);
-        if (ValidateArm64ReturnGraphProofs(hook)) return true;
+        if (ValidateArm64ReturnGraphProofs(hook) && inspect(proven)) return true;
     } catch (...) {
     }
     out_returns->clear();
     hook->nonreturning_call_receipts.clear();
+    hook->exit_inventory = {};
     return false;
 }
 

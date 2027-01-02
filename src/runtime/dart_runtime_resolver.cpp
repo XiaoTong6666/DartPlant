@@ -1826,6 +1826,11 @@ DartPlantStatus BuildLiveIndexForContext(DartPlantRuntime* runtime,
         return DARTPLANT_PROFILE_MISMATCH;
     }
     const RuntimeProfileRecord* function_type_profile = function_type_binding->representative;
+    const auto* exception_binding =
+        capability_bindings.Find(vm_abi::kCapabilityExceptionMetadataLayout);
+    const RuntimeProfileRecord* exception_metadata_profile =
+        exception_binding && exception_binding->bound() ? exception_binding->representative
+                                                        : nullptr;
 
     uint64_t bool_true_value = 0;
     uint64_t bool_false_value = 0;
@@ -2005,13 +2010,23 @@ DartPlantStatus BuildLiveIndexForContext(DartPlantRuntime* runtime,
     }
     const bool deferred_load_state_unchanged =
         group_state.image_set.SameDeferredLoadStates(observed_images);
+    const std::string exception_abi_key =
+        exception_metadata_profile
+            ? vm_abi::BuildCapabilityAbiKey(*exception_metadata_profile,
+                                            vm_abi::kCapabilityExceptionMetadataLayout)
+            : "";
+    const bool exception_directory_compatible =
+        !group_state.live_snapshot_index ||
+        group_state.live_snapshot_index->exception_metadata_abi_key == exception_abi_key;
     const bool stable_directory_reusable =
-        !semantic_context_changed && group_state.live_snapshot_index.has_value() &&
+        !semantic_context_changed && exception_directory_compatible &&
+        group_state.live_snapshot_index.has_value() &&
         CanReuseLiveSnapshotIndex(*group_state.live_snapshot_index, group_state.image_set,
                                   *live_index_profile, *function_type_profile,
                                   group_state.live_function_index_info);
     const bool stable_directory_extendable =
-        !semantic_context_changed && group_state.live_snapshot_index.has_value() &&
+        !semantic_context_changed && exception_directory_compatible &&
+        group_state.live_snapshot_index.has_value() &&
         CanExtendLiveSnapshotIndex(*group_state.live_snapshot_index, group_state.image_set,
                                    *live_index_profile, *function_type_profile,
                                    group_state.live_function_index_info);
@@ -2109,7 +2124,8 @@ DartPlantStatus BuildLiveIndexForContext(DartPlantRuntime* runtime,
                     *group_state.live_snapshot_index, live_context, instruction_images,
                     newly_loaded_image_ids, *live_index_profile, *function_type_profile,
                     *deferred_profile, observation_adapter, observation_lease,
-                    group_state.live_function_index_info, &index_info, &error);
+                    group_state.live_function_index_info, &index_info, &error,
+                    exception_metadata_profile);
             }
 #if defined(__ANDROID__)
             if (!index.has_value()) {
@@ -2155,7 +2171,8 @@ DartPlantStatus BuildLiveIndexForContext(DartPlantRuntime* runtime,
         if (!dartplant::RuntimeIsolateGroup(runtime).image_set.empty()) {
             index = BuildLiveSnapshotIndexForImages(
                 live_context, instruction_images, *live_index_profile, *function_type_profile,
-                deferred_profile, observation_adapter, observation_lease, &index_info, &error);
+                deferred_profile, observation_adapter, observation_lease, &index_info, &error,
+                exception_metadata_profile);
         } else {
             // Synthetic/legacy callers that seed runtime fields directly retain the
             // single-image contract until they opt into RuntimeImageSet.

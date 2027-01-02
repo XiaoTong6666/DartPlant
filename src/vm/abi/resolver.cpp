@@ -59,6 +59,12 @@ uint64_t CandidateCapabilitiesImpl(const RuntimeProfileRecord& profile, const Ca
     if (HasReceiverTypeLayout(profile)) {
         capabilities |= kCapabilityReceiverTypeLayout;
     }
+    if (profile.exception_metadata.encoding == 1 &&
+        profile.exception_metadata.code_exception_handlers &&
+        profile.exception_metadata.code_pc_descriptors && profile.exception_metadata.handlers_cid &&
+        profile.exception_metadata.descriptors_cid) {
+        capabilities |= kCapabilityExceptionMetadataLayout;
+    }
     if (HasReceiverSubtypeLayout(profile)) {
         capabilities |= kCapabilityReceiverSubtypeLayout;
     }
@@ -153,6 +159,7 @@ AbiDomainMask CapabilityDomains(uint64_t capability) {
     case kCapabilityFunctionTypeLayout:
     case kCapabilityReceiverTypeLayout:
     case kCapabilityReceiverSubtypeLayout:
+    case kCapabilityExceptionMetadataLayout:
         return core | object;
     case kCapabilityOwnerIdentity:
     case kCapabilityRegisterSemantics:
@@ -221,6 +228,9 @@ std::string BuildCapabilityAbiKey(const RuntimeProfileRecord& profile, uint64_t 
         break;
     case kCapabilityReceiverSubtypeLayout:
         generated::AppendReceiverSubtypeLayoutFields(key, profile);
+        break;
+    case kCapabilityExceptionMetadataLayout:
+        generated::AppendExceptionMetadataLayoutFields(key, profile);
         break;
     case kCapabilityArgumentsDescriptorLayout:
         generated::AppendArgumentsDescriptorLayoutFields(key, profile);

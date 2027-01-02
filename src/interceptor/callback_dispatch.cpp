@@ -749,8 +749,34 @@ void SelectListenerIdentity(DartPlantInvocation* invocation,
     RefreshIdentityState(invocation);
 }
 
+void InvalidateMissedPairing(DartPlantHook* hook) {
+    if (!hook) return;
+    std::lock_guard lock(hook->mutex);
+    if (hook->state != dartplant::HookRecordState::kInstalled ||
+        !hook->active.load(std::memory_order_acquire))
+        return;
+    for (const auto& listener : hook->listeners) {
+        if (listener && listener->active.load(std::memory_order_acquire) &&
+            (!listener->admission || listener->admission->load(std::memory_order_acquire)))
+            listener->invocation_pairing.Invalidate();
+    }
+}
+
+void InvalidateUnenteredPairing(const DartPlantInvocation& invocation) {
+    for (const auto& listener : invocation.entered_listeners)
+        listener->invocation_pairing.Invalidate();
+}
+
 void ClearEnteredListeners(DartPlantInvocation* invocation) {
     if (invocation == nullptr) return;
+    for (size_t i = 0; i < invocation->pairing_tokens.size(); ++i) {
+        if (invocation->pairing_tokens[i]) {
+            invocation->entered_listeners[i]->invocation_pairing.Finish(
+                invocation->pairing_tokens[i],
+                dartplant::InvocationPairingTracker::Exit::kAbandoned);
+        }
+    }
+    invocation->pairing_tokens.clear();
     for (const auto& listener : invocation->entered_listeners) {
         listener->in_flight.fetch_sub(1, std::memory_order_acq_rel);
         dartplant::ReleaseListenerVmAdapterIfIdle(listener);
@@ -833,6 +859,18 @@ void FinishFrame(DispatchFrame* frame, uint64_t result0, uint64_t result1,
         for (auto it = frame->invocation.entered_listeners.rbegin();
              it != frame->invocation.entered_listeners.rend(); ++it) {
             SelectListenerIdentity(&frame->invocation, *it);
+            const auto index = static_cast<size_t>(
+                std::distance(it, frame->invocation.entered_listeners.rend()) - 1);
+            if (index < frame->invocation.pairing_tokens.size()) {
+                auto& token = frame->invocation.pairing_tokens[index];
+                if (token) {
+                    (*it)->invocation_pairing.Finish(
+                        token, frame->invocation.skip_original && !frame->invocation.original_called
+                                   ? dartplant::InvocationPairingTracker::Exit::kSkip
+                                   : dartplant::InvocationPairingTracker::Exit::kReturn);
+                    token = 0;
+                }
+            }
             (*it)->leave_count.fetch_add(1, std::memory_order_relaxed);
             InvokeCallback((*it)->options.on_leave, &frame->invocation, (*it)->options.user_data);
         }
@@ -922,6 +960,7 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
     }
     DispatchStack* stack = CurrentDispatchStack();
     if (stack == nullptr) {
+        InvalidateMissedPairing(hook);
         // A gated real-Dart CPU has already crossed the physical host patch.
         // If TLS setup fails there is no return/exception bookkeeping capable
         // of releasing that lifetime safely, so deliberately retain the gate
@@ -934,6 +973,7 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
         return result;
     }
     if (stack->depth >= kMaxInvocationDepth) {
+        InvalidateMissedPairing(hook);
         if (!gated_real_dart) dartplant::ReleasePublishedHostHookEntrant(hook);
         dartplant::SetLastError("DartPlant invocation depth limit exceeded");
         result.context = context;
@@ -990,6 +1030,7 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
     frame.invocation.validated_bool_false_value = hook->validated_bool_false_value;
 
     if (!dartplant::BeginInvocation(hook, &frame.invocation.entered_listeners)) {
+        InvalidateMissedPairing(hook);
         // If a generated entry somehow reached this point while its backend is
         // still installed, retain the entrant forever rather than returning an
         // untracked original invocation that a concurrent unhook could outlive.
@@ -1065,6 +1106,7 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
         const bool pin_ok = bindings_ok && PinGeneratedRoots(&frame, false);
         const bool bridge_ok = pin_ok && EnterGeneratedVmBridge(&frame, false);
         if (!bridge_ok) {
+            InvalidateUnenteredPairing(frame.invocation);
 #if defined(__ANDROID__) && defined(DARTPLANT_TYPE_ARGUMENTS_PROOF_LOGGING)
             dartplant::AndroidLogPrint(
                 ANDROID_LOG_ERROR, "TypeArgs",
@@ -1082,6 +1124,7 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
     } else if (has_callbacks && !late_shared_fail_closed &&
                frame.invocation.vm_adapter != nullptr) {
         if (dartplant_vm_enter_scope(frame.invocation.vm_adapter) != DARTPLANT_OK) {
+            InvalidateUnenteredPairing(frame.invocation);
             ReleaseSnapshot(&frame.invocation);
             --stack->depth;
             result.context = &frame.context;
@@ -1093,6 +1136,7 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
 
     if (real_dart &&
         !dartplant::EnsureArm64ExceptionBridge(hook, frame.context, execution_listener)) {
+        InvalidateUnenteredPairing(frame.invocation);
         // The physical entry/RET patches remain safe passthrough instrumentation,
         // but callbacks must not start unless Dart non-local unwinds can retire
         // their pending invocation state. A generated VM bridge is already in
@@ -1121,6 +1165,7 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
     }
 
     if (late_shared_fail_closed) {
+        InvalidateUnenteredPairing(frame.invocation);
         // The hook was installed while this target appeared unique, but a later
         // alias made it shared. Without explicit shared-code opt-in, execute no
         // user callback at all; keep only the hook invocation pin until the
@@ -1147,6 +1192,23 @@ extern "C" DartPlantArm64DispatchResult dartplant_arm64_dispatch_enter(
         listener->ObserveCaller(context->x[30]);
         listener->entry_hits.fetch_add(1, std::memory_order_relaxed);
         frame.invocation.entered_listeners[frame.entered_count] = listener;
+        // Pairing is diagnostic. Allocation failure must not escape the
+        // generated bridge or suppress the original/callback invocation.
+        if (frame.invocation.pairing_tokens.size() == frame.entered_count) {
+            const auto token = listener->invocation_pairing.Begin();
+            try {
+                frame.invocation.pairing_tokens.push_back(token);
+            } catch (...) {
+                if (token)
+                    listener->invocation_pairing.Finish(
+                        token, dartplant::InvocationPairingTracker::Exit::kAbandoned);
+                listener->invocation_pairing.Invalidate();
+            }
+        } else {
+            // A preceding allocation failure lost positional tracking for
+            // this frame. Do not attach a later token to the wrong listener.
+            listener->invocation_pairing.Invalidate();
+        }
         ++frame.entered_count;
         InvokeCallback(listener->options.on_enter, &frame.invocation, listener->options.user_data);
         if (frame.invocation.skip_original) {
@@ -1264,6 +1326,14 @@ extern "C" void dartplant_arm64_dispatch_exception_unwind(uintptr_t target_spreg
         frame.invocation.phase = DARTPLANT_INVOCATION_EXCEPTION;
         for (size_t i = frame.entered_count; i > 0; --i) {
             const auto& listener = frame.invocation.entered_listeners[i - 1];
+            if (i <= frame.invocation.pairing_tokens.size()) {
+                auto& token = frame.invocation.pairing_tokens[i - 1];
+                if (token) {
+                    listener->invocation_pairing.Finish(
+                        token, dartplant::InvocationPairingTracker::Exit::kException);
+                    token = 0;
+                }
+            }
             listener->exception_count.fetch_add(1, std::memory_order_relaxed);
             DartPlantExceptionCallback callback =
                 listener->on_exception.load(std::memory_order_acquire);

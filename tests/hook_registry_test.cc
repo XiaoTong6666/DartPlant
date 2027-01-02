@@ -223,6 +223,50 @@ struct Arm64TerminalGraphFixture {
 
 }  // namespace
 
+TEST_CASE(Arm64ExitInventorySeparatesStaticExitsAndDeduplicatesRoots) {
+    const std::array<uint32_t, 4> code = {0x54000040U, 0xd65f03c0U, 0xd4200000U, 0xd65f03c0U};
+    dartplant::Arm64ExitInventory inventory;
+    const std::array<uint32_t, 3> roots{0, 12, 12};
+    EXPECT_TRUE(dartplant::InspectArm64ExitInventory(reinterpret_cast<const uint8_t*>(code.data()),
+                                                     sizeof(code), 0x1000, roots, {}, &inventory));
+    EXPECT_TRUE(inventory.graph_closed);
+    EXPECT_EQ(2U, inventory.root_count);
+    EXPECT_EQ(4U, inventory.reachable_instructions);
+    EXPECT_EQ(2U, inventory.normal_returns);
+    EXPECT_EQ(1U, inventory.terminal_traps);
+    EXPECT_EQ(0U, inventory.proven_nonreturning_calls);
+    const std::array<uint32_t, 1> invalid_root{16};
+    EXPECT_FALSE(dartplant::InspectArm64ExitInventory(reinterpret_cast<const uint8_t*>(code.data()),
+                                                      sizeof(code), 0x1000, invalid_root, {},
+                                                      &inventory));
+    EXPECT_FALSE(inventory.graph_closed);
+    EXPECT_EQ(0U, inventory.reachable_instructions);
+}
+
+TEST_CASE(Arm64ExitInventoryRejectsValidPrefixBeforeUnknownTransfer) {
+    const std::array<uint32_t, 3> code = {0x54000040U, 0xd65f03c0U, 0xd61f0200U};
+    dartplant::Arm64ExitInventory inventory;
+    inventory.graph_closed = true;
+    EXPECT_FALSE(dartplant::InspectArm64ExitInventory(reinterpret_cast<const uint8_t*>(code.data()),
+                                                      sizeof(code), 0x1000, {}, {}, &inventory));
+    EXPECT_FALSE(inventory.graph_closed);
+    EXPECT_EQ(0U, inventory.normal_returns);
+}
+
+TEST_CASE(Arm64ExitInventoryDistinguishesProvenTerminalCallsFromReturns) {
+    const std::array<uint32_t, 3> code = {0x54000040U, 0xd65f03c0U, 0x940003feU};
+    const std::array<uintptr_t, 1> terminals{0x6000};
+    dartplant::Arm64ExitInventory inventory;
+    EXPECT_FALSE(dartplant::InspectArm64ExitInventory(reinterpret_cast<const uint8_t*>(code.data()),
+                                                      sizeof(code), 0x5000, {}, {}, &inventory));
+    EXPECT_TRUE(dartplant::InspectArm64ExitInventory(reinterpret_cast<const uint8_t*>(code.data()),
+                                                     sizeof(code), 0x5000, {}, terminals,
+                                                     &inventory));
+    EXPECT_EQ(1U, inventory.normal_returns);
+    EXPECT_EQ(1U, inventory.proven_nonreturning_calls);
+    EXPECT_EQ(0U, inventory.terminal_traps);
+}
+
 TEST_CASE(Arm64ReturnGraphDoesNotClaimUnreachableSiblingRet) {
     // entry+0 branches over a sibling entry at +4. Linear scanning used to
     // claim both RETs; entry-reachable CFG ownership must claim only +12.

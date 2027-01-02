@@ -1428,6 +1428,68 @@ def _verify_receiver_subtype_mixin_contract(
             raise ValueError(f"{source_name}: receiver-subtype legacy mixin library contract changed")
 
 
+def _verify_exception_metadata_contract(profile, runtime_offsets, raw_object,
+                                        object_header, exceptions_header, class_id_text, *, source_name):
+    """Exact 3.12 immutable exception metadata layout; older families unavailable."""
+    layout = profile["exception_metadata"]
+    if profile["dart_version"] != "3.12.1":
+        if any(int(value) for value in layout.values()):
+            raise ValueError(f"{source_name}: exception metadata is only source-proven for 3.12.1")
+        return
+    def require(text, fragment):
+        if " ".join(fragment.split()) not in " ".join(text.split()):
+            raise ValueError(f"{source_name}: exception metadata source contract changed: {fragment}")
+    code = raw_object.split("class UntaggedCode : public UntaggedObject", 1)[1].split("class UntaggedObjectPool", 1)[0]
+    code = re.sub(r"//[^\n]*", "", code)
+    require(code, """POINTER_FIELD(ObjectPtr, owner)
+        POINTER_FIELD(ExceptionHandlersPtr, exception_handlers)
+        POINTER_FIELD(PcDescriptorsPtr, pc_descriptors)""")
+    handlers = raw_object.split("class UntaggedExceptionHandlers : public UntaggedObject", 1)[1].split("class UntaggedContext", 1)[0]
+    require(handlers, "uint32_t packed_fields_;")
+    require(handlers, "using AsyncHandlerBit = BitField<decltype(packed_fields_), bool>;")
+    require(handlers, """using NumEntriesBits =
+        BitField<decltype(packed_fields_), uint32_t, AsyncHandlerBit::kNextBit>;""")
+    require(handlers, "COMPRESSED_POINTER_FIELD(ArrayPtr, handled_types_data)")
+    require(handlers, "OPEN_ARRAY_START(ExceptionHandlerInfo, intptr_t);")
+    require(exceptions_header, """uint32_t handler_pc_offset;""")
+    require(exceptions_header, "int16_t outer_try_index;")
+    require(exceptions_header, "int8_t needs_stacktrace;")
+    require(exceptions_header, "int8_t has_catch_all;")
+    require(exceptions_header, "int8_t is_generated;")
+    info = re.sub(r"//[^\n]*", "", exceptions_header.split("struct ExceptionHandlerInfo {", 1)[1].split("};", 1)[0])
+    require(info, """uint32_t handler_pc_offset; int16_t outer_try_index;
+        int8_t needs_stacktrace; int8_t has_catch_all; int8_t is_generated;""")
+    require(raw_object, "uword length_;")
+    require(raw_object, "OPEN_ARRAY_START(uint8_t, intptr_t);")
+    require(raw_object, "BitField<uint32_t, intptr_t, KindShiftBits::kNextBit, 10>;")
+    require(raw_object, "V(Other, kBSSRelocation << 1)")
+    require(object_header, "const int32_t kind_and_metadata = stream.ReadSLEB128<int32_t>();")
+    require(object_header, "cur_pc_offset_ += stream.ReadSLEB128();")
+    block = _arm64_compressed_aot_block(runtime_offsets, product=bool(profile["machine"]["product"]))
+    object_size = _parse_aot_offset(block, "AOT_Object_InstanceSize")
+    pointer_size = int(profile["machine"]["pointer_size"])
+    owner = _parse_aot_offset(block, "AOT_Code_owner_offset")
+    # Source-verified field order is evaluated only by this generator. Runtime
+    # consumers use emitted immutable offsets, never adjacent-field guesses.
+    expected = {
+        "code_exception_handlers": owner + pointer_size,
+        "code_pc_descriptors": owner + 2 * pointer_size,
+        "handlers_cid": _class_id_map(class_id_text)["ExceptionHandlersCid"],
+        "descriptors_cid": _class_id_map(class_id_text)["PcDescriptorsCid"],
+        "handlers_packed_fields": object_size,
+        "handlers_handled_types": object_size + 4,
+        "handlers_data": _parse_aot_offset(block, "AOT_ExceptionHandlers_elements_start_offset"),
+        "handler_stride": _parse_aot_offset(block, "AOT_ExceptionHandlers_element_size"),
+        "handler_pc": 0, "handler_outer_try": 4, "handler_needs_stacktrace": 6,
+        "handler_has_catch_all": 7, "handler_is_generated": 8,
+        "descriptors_length": object_size,
+        "descriptors_data": _parse_aot_offset(block, "AOT_PcDescriptors_HeaderSize"),
+        "encoding": 1,
+    }
+    if expected != layout:
+        raise ValueError(f"{source_name}: exception metadata differs from source: {expected}")
+
+
 def _verify_code_instructions_length_contract(
     profile: dict[str, object], raw_object: str, *, source_name: str
 ) -> None:
@@ -1609,6 +1671,7 @@ ABI_PROFILE_SECTIONS = (
     "transition",
     "receiver_type",
     "receiver_subtype",
+    "exception_metadata",
 )
 
 RECEIVER_TYPE_FIELDS = (
@@ -1644,6 +1707,25 @@ RECEIVER_SUBTYPE_FIELDS = (
     ("receiver_subtype.cid_illegal", "profile.receiver_subtype.cid_illegal"),
     ("receiver_subtype.finalized_uninstantiated", "profile.receiver_subtype.finalized_uninstantiated"),
     ("receiver_subtype.class_transformed_mixin_application_mask", "profile.receiver_subtype.class_transformed_mixin_application_mask"),
+)
+
+EXCEPTION_METADATA_FIELDS = (
+    ("exception_metadata.code_exception_handlers", "profile.exception_metadata.code_exception_handlers"),
+    ("exception_metadata.code_pc_descriptors", "profile.exception_metadata.code_pc_descriptors"),
+    ("exception_metadata.handlers_cid", "profile.exception_metadata.handlers_cid"),
+    ("exception_metadata.descriptors_cid", "profile.exception_metadata.descriptors_cid"),
+    ("exception_metadata.handlers_packed_fields", "profile.exception_metadata.handlers_packed_fields"),
+    ("exception_metadata.handlers_handled_types", "profile.exception_metadata.handlers_handled_types"),
+    ("exception_metadata.handlers_data", "profile.exception_metadata.handlers_data"),
+    ("exception_metadata.handler_stride", "profile.exception_metadata.handler_stride"),
+    ("exception_metadata.handler_pc", "profile.exception_metadata.handler_pc"),
+    ("exception_metadata.handler_outer_try", "profile.exception_metadata.handler_outer_try"),
+    ("exception_metadata.handler_needs_stacktrace", "profile.exception_metadata.handler_needs_stacktrace"),
+    ("exception_metadata.handler_has_catch_all", "profile.exception_metadata.handler_has_catch_all"),
+    ("exception_metadata.handler_is_generated", "profile.exception_metadata.handler_is_generated"),
+    ("exception_metadata.descriptors_length", "profile.exception_metadata.descriptors_length"),
+    ("exception_metadata.descriptors_data", "profile.exception_metadata.descriptors_data"),
+    ("exception_metadata.encoding", "profile.exception_metadata.encoding"),
 )
 
 ABI_DOMAIN_FIELDS = {
@@ -1719,6 +1801,7 @@ ABI_DOMAIN_FIELDS = {
 
 ABI_DOMAIN_FIELDS["object"] += tuple(path for path, _ in RECEIVER_TYPE_FIELDS)
 ABI_DOMAIN_FIELDS["object"] += tuple(path for path, _ in RECEIVER_SUBTYPE_FIELDS)
+ABI_DOMAIN_FIELDS["object"] += tuple(path for path, _ in EXCEPTION_METADATA_FIELDS)
 
 # This is the single declaration of the profile fields consumed by each
 # capability proof. The C++ appenders and mutation-coverage tests are derived
@@ -2109,6 +2192,22 @@ CAPABILITY_FINGERPRINT_FIELDS["receiver_subtype_layout"] = (
         ("string.data", "profile.live_vm.string_data_offset"),
         ("array.elements", "profile.live_vm.array_elements_offset"),
     )
+)
+
+
+CAPABILITY_FINGERPRINT_FIELDS["exception_metadata_layout"] = (
+    tuple(dict.fromkeys(
+        _FUNCTION_CODE_FIELDS + EXCEPTION_METADATA_FIELDS + (
+            ("machine.architecture", "static_cast<uint8_t>(profile.machine.architecture)"),
+            ("machine.pointer_size", "profile.machine.pointer_size"),
+            ("machine.compressed_pointers", "profile.machine.compressed_pointers"),
+            ("code.instructions_length", "profile.live_vm.code_instructions_length_offset"),
+            ("cids.array", "profile.live_vm.cid_array"),
+            ("cids.immutable_array", "profile.live_vm.cid_immutable_array"),
+            ("array.length", "profile.live_vm.array_length_offset"),
+        ) +
+        tuple(field for field in _RUNTIME_ROOT_FIELDS if field[0].startswith("raw_object."))
+    ))
 )
 
 
@@ -2918,6 +3017,11 @@ def verify_historical_profiles(sdk_root: Path, profiles: list[dict[str, object]]
              for name, path in RECEIVER_MIXIN_SOURCE_PATHS.items()},
             source_name=f"Dart SDK {version}",
         )
+        _verify_exception_metadata_contract(
+            profile, runtime_offsets, raw_object, object_header,
+            _git_show(sdk_root, version, "runtime/vm/exceptions.h"), class_id,
+            source_name=f"Dart SDK {version}",
+        )
         _verify_code_instructions_length_contract(
             profile, raw_object, source_name=f"Dart SDK {version}"
         )
@@ -3315,6 +3419,13 @@ def verify_sdk_contract(sdk_root: Path) -> None:
         source_name="current Dart SDK",
     )
     for profile in _load_manifest():
+        if profile["dart_version"] == "3.12.1":
+            _verify_exception_metadata_contract(
+                profile, (sdk_root / "runtime/vm/compiler/runtime_offsets_extracted.h").read_text(),
+                raw_object_text, object_header_text,
+                (sdk_root / "runtime/vm/exceptions.h").read_text(),
+                (sdk_root / "runtime/vm/class_id.h").read_text(), source_name="current Dart SDK",
+            )
         _verify_function_kinds(profile, raw_object_text, object_header_text)
     _verify_aot_payload_contract(
         object_header_text,
@@ -3603,6 +3714,24 @@ def _render_profile(profile: dict[str, object]) -> str:
             .cid_illegal = {int(profile["receiver_subtype"]["cid_illegal"])}u,
             .finalized_uninstantiated = {int(profile["receiver_subtype"]["finalized_uninstantiated"])}u,
             .class_transformed_mixin_application_mask = {int(profile["receiver_subtype"]["class_transformed_mixin_application_mask"])}u,
+        }},
+        .exception_metadata = {{
+            .code_exception_handlers = {int(profile["exception_metadata"]["code_exception_handlers"])}u,
+            .code_pc_descriptors = {int(profile["exception_metadata"]["code_pc_descriptors"])}u,
+            .handlers_cid = {int(profile["exception_metadata"]["handlers_cid"])}u,
+            .descriptors_cid = {int(profile["exception_metadata"]["descriptors_cid"])}u,
+            .handlers_packed_fields = {int(profile["exception_metadata"]["handlers_packed_fields"])}u,
+            .handlers_handled_types = {int(profile["exception_metadata"]["handlers_handled_types"])}u,
+            .handlers_data = {int(profile["exception_metadata"]["handlers_data"])}u,
+            .handler_stride = {int(profile["exception_metadata"]["handler_stride"])}u,
+            .handler_pc = {int(profile["exception_metadata"]["handler_pc"])}u,
+            .handler_outer_try = {int(profile["exception_metadata"]["handler_outer_try"])}u,
+            .handler_needs_stacktrace = {int(profile["exception_metadata"]["handler_needs_stacktrace"])}u,
+            .handler_has_catch_all = {int(profile["exception_metadata"]["handler_has_catch_all"])}u,
+            .handler_is_generated = {int(profile["exception_metadata"]["handler_is_generated"])}u,
+            .descriptors_length = {int(profile["exception_metadata"]["descriptors_length"])}u,
+            .descriptors_data = {int(profile["exception_metadata"]["descriptors_data"])}u,
+            .encoding = {int(profile["exception_metadata"]["encoding"])}u,
         }},
     }}"""
 

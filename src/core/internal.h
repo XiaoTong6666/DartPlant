@@ -21,9 +21,12 @@
 #include "dartplant/host_api.h"
 #include "dartplant/invocation.h"
 #include "elf/elf_types.h"
+#include "interceptor/invocation_pairing.h"
 #include "vm/object_bridge.h"
 
 namespace dartplant {
+
+struct LiveFunctionExceptionSnapshot;
 
 inline bool IsSuspendableEntry(uint32_t flags) {
     return flags == DARTPLANT_HOOK_OBSERVE_ENTRY || flags == DARTPLANT_HOOK_SUSPENDABLE_ENTRY;
@@ -236,6 +239,7 @@ struct DartPlantListenerRecord {
     std::atomic_uint64_t entry_hits{0};
     std::atomic_uint64_t leave_count{0};
     std::atomic_uint64_t exception_count{0};
+    InvocationPairingTracker invocation_pairing;
     uint64_t id = 0;
     int32_t priority = 0;
     uint64_t registration_order = 0;
@@ -351,6 +355,24 @@ void* CreateArm64PayloadReturnStub(DartCodePayload* payload, uintptr_t target, s
 void DestroyArm64CallbackStub(void* entry, size_t size);
 // Nonreturning call targets require independent owner-bound proof. Matching
 // direct BL edges terminate; all unproven calls still fall through.
+struct Arm64ExitInventory {
+    uintptr_t code_start = 0;
+    size_t code_size = 0;
+    std::vector<uint32_t> root_offsets;
+    size_t root_count = 0;
+    size_t reachable_instructions = 0;
+    size_t normal_returns = 0;
+    size_t terminal_traps = 0;
+    size_t proven_nonreturning_calls = 0;
+    bool graph_closed = false;
+};
+// Classifies the supplied roots only. A closed graph does not prove that the
+// caller supplied every VM handler/entry root, nor that a trap was observed.
+// Failure clears the entire inventory rather than publishing a valid prefix.
+bool InspectArm64ExitInventory(const uint8_t* code, size_t size, uintptr_t logical_start,
+                               std::span<const uint32_t> root_offsets,
+                               std::span<const uintptr_t> nonreturning_call_targets,
+                               Arm64ExitInventory* out);
 bool CollectReachableArm64Returns(const uint8_t* code, size_t size, uintptr_t logical_start,
                                   std::vector<Arm64ReturnPatch>* out_returns,
                                   std::span<const uint32_t> handler_offsets = {},
@@ -385,6 +407,7 @@ void InvocationExited(DartPlantHook* hook);
 
 bool HostBindingSupportsPublishedHooks(const HostApiBinding* binding);
 DartPlantStatus CheckPlanTarget(uintptr_t target, const HostApiBinding* binding, bool* existing);
+DartPlantStatus CheckPlanReturnRoots(const DartPlantMethod* method);
 // Run every non-mutating VM/ABI check required by InstallCallbackHook. HookPlan
 // uses this while preparing all targets so a later target cannot fail after an
 // earlier executable patch has already been published.
@@ -449,6 +472,7 @@ struct DartPlantMethod {
     dartplant::MethodRecord record;
     // Private copy on a single-entry plan. Never written to a shared target.
     std::vector<uint32_t> handler_offsets;
+    std::shared_ptr<const dartplant::LiveFunctionExceptionSnapshot> native_exception_metadata;
     dartplant::ModuleImage module;
     std::shared_ptr<const dartplant::RuntimeInstructionImageReceipt> instruction_image;
     std::shared_ptr<dartplant::DartFunctionHandle> function;
@@ -525,6 +549,9 @@ struct DartPlantHook {
     std::vector<uintptr_t> payload_return_sites;
     std::vector<dartplant::ManagedCodePatch> managed_backend_patches;
     std::vector<dartplant::Arm64NonReturningCallReceipt> nonreturning_call_receipts;
+    // Static classification for the exact entry range and supplied handler
+    // roots. Completeness of the VM metadata is a separate proof obligation.
+    dartplant::Arm64ExitInventory exit_inventory;
     bool exception_bridge_consumer = false;
     dartplant::DartPlantListenerRecord::ExceptionBridgeBinding exception_bridge_binding;
     bool vm_adapter_retained = false;

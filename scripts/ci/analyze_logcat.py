@@ -96,6 +96,8 @@ class FixtureCoverageReceipt:
     verified_dart_oracles: int = 0
     required_hook_plan_scenarios: int = 0
     verified_hook_plan_scenarios: int = 0
+    unsupported_scenarios: int = 0
+    requested_scope_accepted: bool = False
 
 
 @dataclass(frozen=True)
@@ -130,7 +132,7 @@ class Analysis:
     def hook_plan_coverage(self) -> dict:
         # Keep raw receipts even on failure. Only a complete, attributed run
         # can verify behavior, and only within the requested fixture scope.
-        verified = self.fixture_coverage.requested_scope_verified
+        verified = self.fixture_coverage.requested_scope_accepted
         passed = {check.name for check in self.checks if check.passed}
         result = {}
         if self.native_receipts is not None:
@@ -159,6 +161,13 @@ class Analysis:
             for name, case in result["scenarios"].items():
                 if name in AOT_SCENARIOS:
                     case["target"] = hook_plan.target_receipt(name, case["native"] or [])
+                    unsupported = hook_plan.aot_unsupported_receipt(
+                        name, case["receipt"] or {}, case["native"] or [], self.flutter)
+                    if unsupported:
+                        case["verification_state"] = "unsupported"
+                        case["unsupported"] = unsupported
+                        case["behavior_verified"] = False
+
                 elif name == "hook_plan_async":
                     case["tickets"] = hook_plan.ticket_receipts(case["native"] or [])
                 elif name == "framework_back":
@@ -180,6 +189,12 @@ class Analysis:
     def fixture_coverage(self) -> FixtureCoverageReceipt:
         required = required_scenarios(self.test)
         scenario_names = {f"Scenario {name}" for name in required}
+        unsupported_names = {
+            f"Scenario {name}" for name in required
+            if hook_plan.aot_unsupported_receipt(
+                name, (self.scenario_receipts or {}).get(name) or {},
+                (self.aot_native or {}).get(name, []), self.flutter)
+        }
         dart_names = {f"Scenario {name}" for name in METHOD_SCENARIOS}
         plan_names = {f"Scenario {name}" for name in HOOK_PLAN_SCENARIOS}
         if self.flutter == "3.44.1":
@@ -203,13 +218,15 @@ class Analysis:
             requested_scope=self.test,
             runtime_tier=self.runtime_tier,
             required_scenarios=len(scenario_names),
-            verified_scenarios=len(passed_names),
-            requested_scope_verified=scope_verified,
-            full_scenario_set_verified=scope_verified and self.test == "all",
+            verified_scenarios=len(passed_names - unsupported_names),
+            requested_scope_verified=scope_verified and not unsupported_names,
+            requested_scope_accepted=scope_verified,
+            full_scenario_set_verified=scope_verified and self.test == "all" and not unsupported_names,
             required_dart_oracles=len(scenario_names & dart_names),
             verified_dart_oracles=len(passed_names & dart_names),
             required_hook_plan_scenarios=len(scenario_names & plan_names),
-            verified_hook_plan_scenarios=len(passed_names & plan_names),
+            verified_hook_plan_scenarios=len((passed_names - unsupported_names) & plan_names),
+            unsupported_scenarios=len(passed_names & unsupported_names),
         )
 
 
@@ -546,7 +563,7 @@ def _check_scenarios(
             if name in HOOK_PLAN_SCENARIOS and (len(named) != 1 or "error" in event):
                 return False
             if name in AOT_SCENARIOS:
-                return hook_plan.aot_passed(name, event, aot_native.get(name, []))
+                return hook_plan.aot_passed(name, event, aot_native.get(name, []), expected_flutter)
             if name == "hook_plan_async":
                 return hook_plan.async_passed(event, aot_native.get(name, []))
             if name == "hook_plan":
@@ -597,7 +614,9 @@ def _check_scenarios(
                 return isinstance(proof, dict) and all(proof.get(key) is True for key in required_proofs)
             return True
         passed = bool(named) and all(
-            event.get("state") == "pass" and scenario_receipt(event) for event in named
+            (event.get("state") == "pass" or
+             (name in AOT_SCENARIOS and event.get("state") == "unsupported"))
+            and scenario_receipt(event) for event in named
         )
         detail = f"events={len(named)} states={[event.get('state') for event in named]}"
         if name in AOT_SCENARIOS and len(named) == 1:
@@ -992,7 +1011,9 @@ def _markdown(analysis: Analysis) -> str:
             (
                 f"Fixture scope: {receipt.requested_scope}; "
                 f"verified scenarios: {receipt.verified_scenarios}/"
-                f"{receipt.required_scenarios}; "
+                f"{receipt.required_scenarios}; unsupported scenarios: {receipt.unsupported_scenarios}; "
+                f"requested scope accepted by policy: "
+                f"{'yes' if receipt.requested_scope_accepted else 'no'}; "
                 f"full scenario set for this run verified: "
                 f"{'yes' if receipt.full_scenario_set_verified else 'no'}."
             ),
@@ -1028,6 +1049,18 @@ def _markdown(analysis: Analysis) -> str:
             hook_scope = case.get("hook_scope", "–")
             async_scope = (case["receipt"] or {}).get("async_scope", "–")
             lines.append(f"| {name} | {scope} | {policy} | {hook_scope} | {async_scope} | {case['behavior_verified']} |")
+        lines.append("")
+    unsupported_cases = {name: case["unsupported"]
+                         for name, case in coverage.get("scenarios", {}).items()
+                         if case.get("verification_state") == "unsupported"}
+    if unsupported_cases:
+        lines.extend(["### Unsupported native capabilities", "",
+                      "Accepted capability absence is not behavior verification. No hook or compiler fallback ran.", "",
+                      "| Scenario | State | Reason | Dart | Native profile |",
+                      "| --- | --- | --- | --- | --- |"])
+        for name, unsupported in unsupported_cases.items():
+            lines.append(f"| {name} | unsupported | {unsupported['reason']} | "
+                         f"{unsupported['dart_version']} | {unsupported['native_profile_version']} |")
         lines.append("")
     targets = {name: case["target"] for name, case in coverage.get("scenarios", {}).items()
                if "target" in case}

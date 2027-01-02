@@ -172,7 +172,7 @@ TEST_CASE(RuntimeProfileCandidatesDistinguishProductAndNonProductWithSameSnapsho
 
 TEST_CASE(RuntimeProfileAbiIdentityTracksPrivateLayoutNotArtifactIdentity) {
     const auto* profiles = dartplant::RuntimeProfiles();
-    EXPECT_EQ("dart-vm-arm64-product-compressed/abi-39a885d5326eaeca1ea3c6aa",
+    EXPECT_EQ("dart-vm-arm64-product-compressed/abi-2975ab1b5df3c3ebda5ee76c",
               std::string_view(profiles[0].abi_identity.full));
     EXPECT_TRUE(std::string_view(profiles[0].abi_id) != std::string_view(profiles[1].abi_id));
     EXPECT_TRUE(std::string_view(profiles[0].abi_id) != std::string_view(profiles[2].abi_id));
@@ -181,7 +181,7 @@ TEST_CASE(RuntimeProfileAbiIdentityTracksPrivateLayoutNotArtifactIdentity) {
               std::string_view(profiles[0].abi_identity.core));
     EXPECT_EQ("dart-vm-arm64-product-compressed/abi-call-273aebdc747bafdd341f2e18",
               std::string_view(profiles[0].abi_identity.call));
-    EXPECT_EQ("dart-vm-arm64-product-compressed/abi-object-3372b942f86d761316151151",
+    EXPECT_EQ("dart-vm-arm64-product-compressed/abi-object-aa9f5980a41491abaa406302",
               std::string_view(profiles[0].abi_identity.object));
     EXPECT_EQ("dart-vm-arm64-product-compressed/abi-transition-13e6a36c40f82036520fe423",
               std::string_view(profiles[0].abi_identity.transition));
@@ -328,7 +328,7 @@ TEST_CASE(RuntimeProfileDependentDomainsRejectMixedCallAndObjectRows) {
 }
 
 TEST_CASE(VmCapabilityRegistryDefinesColdAndEagerMasks) {
-    EXPECT_EQ(21U, dartplant::vm_abi::CapabilityRegistrySize());
+    EXPECT_EQ(22U, dartplant::vm_abi::CapabilityRegistrySize());
     uint64_t all = 0;
     for (size_t index = 0; index < dartplant::vm_abi::CapabilityRegistrySize(); ++index) {
         const auto& capability = dartplant::vm_abi::CapabilityRegistry()[index];
@@ -341,7 +341,7 @@ TEST_CASE(VmCapabilityRegistryDefinesColdAndEagerMasks) {
         EXPECT_EQ(0U, all & capability.capability);
         all |= capability.capability;
     }
-    EXPECT_EQ(UINT64_C(0x1fffff), all);
+    EXPECT_EQ(UINT64_C(0x3fffff), all);
     EXPECT_EQ(UINT64_C(0xfff7), dartplant::vm_abi::ColdRequiredCapabilityMask());
     EXPECT_EQ(UINT64_C(0x237), dartplant::vm_abi::VerifiedAfterCreateCapabilityMask());
     EXPECT_EQ(UINT64_C(0x37), dartplant::vm_abi::ProfileAbiSelectableCapabilityMask(
@@ -1192,4 +1192,24 @@ TEST_CASE(VmGeneratedTransitionProofIsReadOnlyAndStateSensitive) {
     EXPECT_FALSE(native.passed);
     EXPECT_EQ(transition.execution_native, native.execution_state);
     EXPECT_EQ(transition.exit_through_ffi, native.exit_through_ffi);
+}
+
+TEST_CASE(RuntimeProfileExceptionMetadataCapabilityIsIndependentAndUnavailableOnOldFamilies) {
+    const auto cap = dartplant::vm_abi::kCapabilityExceptionMetadataLayout;
+    for (size_t i = 0; i < dartplant::RuntimeProfileCount(); ++i) {
+        const auto& profile = dartplant::RuntimeProfiles()[i];
+        const bool available = profile.exception_metadata.encoding == 1;
+        EXPECT_TRUE(available ==
+                    (profile.live_vm.profile_version == 3 || profile.live_vm.profile_version == 6));
+        if (!available) continue;
+        const auto key = dartplant::vm_abi::BuildCapabilityAbiKey(profile, cap);
+        EXPECT_FALSE(key.empty());
+        auto mutated = profile;
+        ++mutated.exception_metadata.handler_outer_try;
+        EXPECT_TRUE(key != dartplant::vm_abi::BuildCapabilityAbiKey(mutated, cap));
+        EXPECT_TRUE(dartplant::vm_abi::BuildCapabilityAbiKey(
+                        profile, dartplant::vm_abi::kCapabilityLiveFunctionIndexLayout) ==
+                    dartplant::vm_abi::BuildCapabilityAbiKey(
+                        mutated, dartplant::vm_abi::kCapabilityLiveFunctionIndexLayout));
+    }
 }

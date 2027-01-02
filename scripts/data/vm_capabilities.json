@@ -189,6 +189,15 @@
       "cold_required": false,
       "verified_after_create": false,
       "ci_required_event": false
+    },
+    {
+      "key": "exception_metadata_layout",
+      "cpp_symbol": "kCapabilityExceptionMetadataLayout",
+      "diagnostic_name": "ExceptionMetadata",
+      "bit": 2097152,
+      "cold_required": false,
+      "verified_after_create": false,
+      "ci_required_event": false
     }
   ]
 }

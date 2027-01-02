@@ -317,6 +317,9 @@ struct DartPlantInvocation {
     bool call_original = false;
     bool original_called = false;
     std::vector<std::shared_ptr<dartplant::DartPlantListenerRecord>> entered_listeners;
+    // Tokens align with entered_listeners only after synchronous admission.
+    // Entry-only suspendable observations deliberately have no pairing token.
+    std::vector<uint64_t> pairing_tokens;
 };
 
 const std::vector<dartplant::abi::DartParameterLayout>* InvocationParameters(

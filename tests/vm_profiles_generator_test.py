@@ -932,6 +932,40 @@ constexpr intptr_t kBitsPerWordLog2 = kWordSizeLog2 + kBitsPerByteLog2;
                 "current Dart SDK",
             )
 
+    def test_exception_metadata_is_independent_optional_and_family_bounded(self) -> None:
+        registry = generate_vm_profiles._load_capability_registry()
+        cap = next(row for row in registry if row["key"] == "exception_metadata_layout")
+        self.assertEqual(1 << 21, cap["bit"])
+        self.assertFalse(cap["cold_required"])
+        fields = set(generate_vm_profiles.CAPABILITY_FINGERPRINT_FIELDS["exception_metadata_layout"])
+        self.assertTrue(set(generate_vm_profiles.EXCEPTION_METADATA_FIELDS) <= fields)
+        for profile in generate_vm_profiles._load_manifest():
+            enabled = profile["dart_version"] == "3.12.1"
+            self.assertEqual(enabled, profile["exception_metadata"]["encoding"] == 1)
+            if not enabled:
+                self.assertFalse(any(profile["exception_metadata"].values()))
+
+    def test_exception_metadata_layout_matches_sources_and_rejects_drift(self) -> None:
+        sdk_root = ROOT.parent / "sdk"
+        if not (sdk_root / ".git").is_dir():
+            self.skipTest("Dart SDK source checkout is unavailable")
+        paths = ("runtime/vm/compiler/runtime_offsets_extracted.h", "runtime/vm/raw_object.h",
+                 "runtime/vm/object.h", "runtime/vm/exceptions.h", "runtime/vm/class_id.h")
+        sources = [generate_vm_profiles._git_show(sdk_root, "3.12.1", path) for path in paths]
+        for profile in generate_vm_profiles._load_manifest():
+            if profile["dart_version"] != "3.12.1":
+                continue
+            generate_vm_profiles._verify_exception_metadata_contract(profile, *sources, source_name="test SDK")
+            for field in profile["exception_metadata"]:
+                mutated = copy.deepcopy(profile)
+                mutated["exception_metadata"][field] += 1
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    generate_vm_profiles._verify_exception_metadata_contract(mutated, *sources, source_name="mutated")
+            drift = sources.copy()
+            drift[3] = drift[3].replace("int16_t outer_try_index;", "int32_t outer_try_index;")
+            with self.assertRaises(ValueError):
+                generate_vm_profiles._verify_exception_metadata_contract(profile, *drift, source_name="drift")
+
     def test_receiver_subtype_owns_object_domain_and_optional_capability(self) -> None:
         profile = generate_vm_profiles._load_manifest()[0]
         original = {

@@ -53,6 +53,23 @@ bool AppendLiveSnapshotRecord(const LiveVmFunctionSnapshotRecord& record,
                                           live_index_profile.live_vm.profile_version, index)) {
         return false;
     }
+    index->live_function_exceptions.push_back({
+        .runtime_image_id = record.function.runtime_image_id,
+        .runtime_image_incarnation_epoch = record.function.runtime_image_incarnation_epoch,
+        .engine_incarnation_epoch = record.function.engine_incarnation_epoch,
+        .isolate_group_incarnation_epoch = record.function.isolate_group_incarnation_epoch,
+        .runtime_generation = record.function.runtime_generation,
+        .owner_class_id = record.function.owner_class_id,
+        .owner_function_index = record.function.owner_function_index,
+        .library_uri = record.function.library_uri,
+        .class_name = record.function.class_name,
+        .function_name = record.function.function_name,
+        .profile_version = record.exception_metadata_profile_version,
+        .abi_key = record.exception_metadata_abi_key,
+        .payload_start = record.exception_payload_start,
+        .payload_size = record.exception_payload_size,
+        .metadata = record.exception_metadata,
+    });
     if (!record.has_semantics) return true;
     index->live_function_semantics.push_back({
         .runtime_image_id = record.function.runtime_image_id,
@@ -480,6 +497,11 @@ bool PruneStableLiveSnapshotIndexForImages(SnapshotIndex* index,
                            semantic.engine_incarnation_epoch,
                            semantic.isolate_group_incarnation_epoch, semantic.runtime_generation);
         });
+    std::erase_if(pruned.live_function_exceptions, [&](const auto& semantic) {
+        return retired(semantic.runtime_image_id, semantic.runtime_image_incarnation_epoch,
+                       semantic.engine_incarnation_epoch, semantic.isolate_group_incarnation_epoch,
+                       semantic.runtime_generation);
+    });
 
     if (pruned.live_function_infos.empty() || pruned.functions.empty()) {
         if (error != nullptr) *error = "stable live Function prune removed the entire directory";
@@ -821,7 +843,8 @@ std::optional<SnapshotIndex> BuildLiveSnapshotIndexForImages(
     const DartPlantLiveVmContext& context, std::span<const LiveVmInstructionImage> images,
     const RuntimeProfileRecord& profile, const RuntimeProfileRecord& function_type_profile,
     const RuntimeProfileRecord* deferred_profile, DartPlantVmAdapter* observation_adapter,
-    const void* observation_lease, DartPlantLiveVmFunctionIndexInfo* out_info, std::string* error) {
+    const void* observation_lease, DartPlantLiveVmFunctionIndexInfo* out_info, std::string* error,
+    const RuntimeProfileRecord* exception_metadata_profile) {
     if (images.empty()) {
         if (error != nullptr) *error = "live snapshot index has no runtime images";
         return std::nullopt;
@@ -853,13 +876,16 @@ std::optional<SnapshotIndex> BuildLiveSnapshotIndexForImages(
         vm_abi::BuildCapabilityAbiKey(profile, vm_abi::kCapabilityLiveFunctionIndexLayout);
     index.function_type_abi_key =
         vm_abi::BuildCapabilityAbiKey(function_type_profile, vm_abi::kCapabilityFunctionTypeLayout);
+    if (exception_metadata_profile)
+        index.exception_metadata_abi_key = vm_abi::BuildCapabilityAbiKey(
+            *exception_metadata_profile, vm_abi::kCapabilityExceptionMetadataLayout);
 
     DartPlantLiveVmFunctionIndexInfo local_info{};
     local_info.struct_size = sizeof(local_info);
     std::vector<LiveVmFunctionSnapshotRecord> records;
     const DartPlantStatus status = CollectLiveVmFunctionSnapshotRecordsForImages(
         context, images, profile, function_type_profile, deferred_profile, observation_adapter,
-        observation_lease, &records, &local_info);
+        observation_lease, &records, &local_info, exception_metadata_profile);
     bool append_failed = false;
     if (status == DARTPLANT_OK) {
         for (const auto& record : records) {
@@ -895,7 +921,7 @@ std::optional<SnapshotIndex> BuildDeferredLiveSnapshotIndexIncrement(
     const RuntimeProfileRecord& function_type_profile, const RuntimeProfileRecord& deferred_profile,
     DartPlantVmAdapter* observation_adapter, const void* observation_lease,
     const DartPlantLiveVmFunctionIndexInfo& base_info, DartPlantLiveVmFunctionIndexInfo* out_info,
-    std::string* error) {
+    std::string* error, const RuntimeProfileRecord* exception_metadata_profile) {
     if (out_info == nullptr || changed_runtime_image_ids.empty() || !base.stable_live_directory ||
         base_info.struct_size < sizeof(DartPlantLiveVmFunctionIndexInfo) ||
         base_info.function_count != base.live_function_infos.size()) {
@@ -906,9 +932,15 @@ std::optional<SnapshotIndex> BuildDeferredLiveSnapshotIndexIncrement(
         live_index_profile, vm_abi::kCapabilityLiveFunctionIndexLayout);
     const std::string expected_function_type_abi =
         vm_abi::BuildCapabilityAbiKey(function_type_profile, vm_abi::kCapabilityFunctionTypeLayout);
+    const std::string expected_exception_abi =
+        exception_metadata_profile
+            ? vm_abi::BuildCapabilityAbiKey(*exception_metadata_profile,
+                                            vm_abi::kCapabilityExceptionMetadataLayout)
+            : "";
     if (base.vm_profile_version != live_index_profile.live_vm.profile_version ||
         base.live_index_abi_key != expected_live_abi ||
-        base.function_type_abi_key != expected_function_type_abi) {
+        base.function_type_abi_key != expected_function_type_abi ||
+        base.exception_metadata_abi_key != expected_exception_abi) {
         if (error != nullptr) *error = "stable live Function delta capability ABI changed";
         return std::nullopt;
     }
@@ -942,7 +974,8 @@ std::optional<SnapshotIndex> BuildDeferredLiveSnapshotIndexIncrement(
     delta_info.struct_size = sizeof(delta_info);
     const DartPlantStatus status = CollectLiveVmDeferredFunctionSnapshotRecordsForImages(
         context, images, changed_runtime_image_ids, live_index_profile, function_type_profile,
-        deferred_profile, observation_adapter, observation_lease, &records, &delta_info);
+        deferred_profile, observation_adapter, observation_lease, &records, &delta_info,
+        exception_metadata_profile);
     if (status != DARTPLANT_OK) {
         if (error != nullptr) {
             const char* detail = dartplant_last_error();
@@ -993,6 +1026,9 @@ std::optional<SnapshotIndex> BuildDeferredLiveSnapshotIndexIncrement(
         return slot_changed(function.owner_class_id, function.owner_function_index);
     });
     std::erase_if(index.live_function_semantics, [&](const LiveFunctionSemanticSnapshot& semantic) {
+        return slot_changed(semantic.owner_class_id, semantic.owner_function_index);
+    });
+    std::erase_if(index.live_function_exceptions, [&](const auto& semantic) {
         return slot_changed(semantic.owner_class_id, semantic.owner_function_index);
     });
 

@@ -492,5 +492,48 @@ inline void AppendReceiverSubtypeLayoutFields(std::string& key, const RuntimePro
     AppendCapabilityValue(key, profile.live_vm.string_data_offset);  // string.data
     AppendCapabilityValue(key, profile.live_vm.array_elements_offset);  // array.elements
 }
+inline void AppendExceptionMetadataLayoutFields(std::string& key, const RuntimeProfileRecord& profile) {
+    AppendCapabilityValue(key, profile.raw_object.heap_object_tag);  // raw_object.heap_object_tag
+    AppendCapabilityValue(key, profile.raw_object.smi_tag_mask);  // raw_object.smi_tag_mask
+    AppendCapabilityValue(key, profile.raw_object.compressed_word_size);  // raw_object.compressed_word_size
+    AppendCapabilityValue(key, profile.live_vm.thread_heap_base_offset);  // thread.heap_base
+    AppendCapabilityValue(key, profile.live_vm.function_code_offset);  // function.code
+    AppendCapabilityValue(key, profile.live_vm.function_entry_point_offset);  // function.entry_point
+    AppendCapabilityValue(key, profile.live_vm.function_unchecked_entry_point_offset);  // function.unchecked_entry_point
+    AppendCapabilityValue(key, profile.live_vm.code_entry_point_offset);  // code.entry_point
+    AppendCapabilityValue(key, profile.live_vm.code_unchecked_entry_point_offset);  // code.unchecked_entry_point
+    AppendCapabilityValue(key, profile.live_vm.code_monomorphic_entry_point_offset);  // code.monomorphic_entry_point
+    AppendCapabilityValue(key, profile.live_vm.code_monomorphic_unchecked_entry_point_offset);  // code.monomorphic_unchecked_entry_point
+    AppendCapabilityValue(key, profile.live_vm.code_owner_offset);  // code.owner
+    AppendCapabilityValue(key, profile.live_vm.cid_function);  // cids.function
+    AppendCapabilityValue(key, profile.live_vm.cid_code);  // cids.code
+    AppendCapabilityValue(key, profile.exception_metadata.code_exception_handlers);  // exception_metadata.code_exception_handlers
+    AppendCapabilityValue(key, profile.exception_metadata.code_pc_descriptors);  // exception_metadata.code_pc_descriptors
+    AppendCapabilityValue(key, profile.exception_metadata.handlers_cid);  // exception_metadata.handlers_cid
+    AppendCapabilityValue(key, profile.exception_metadata.descriptors_cid);  // exception_metadata.descriptors_cid
+    AppendCapabilityValue(key, profile.exception_metadata.handlers_packed_fields);  // exception_metadata.handlers_packed_fields
+    AppendCapabilityValue(key, profile.exception_metadata.handlers_handled_types);  // exception_metadata.handlers_handled_types
+    AppendCapabilityValue(key, profile.exception_metadata.handlers_data);  // exception_metadata.handlers_data
+    AppendCapabilityValue(key, profile.exception_metadata.handler_stride);  // exception_metadata.handler_stride
+    AppendCapabilityValue(key, profile.exception_metadata.handler_pc);  // exception_metadata.handler_pc
+    AppendCapabilityValue(key, profile.exception_metadata.handler_outer_try);  // exception_metadata.handler_outer_try
+    AppendCapabilityValue(key, profile.exception_metadata.handler_needs_stacktrace);  // exception_metadata.handler_needs_stacktrace
+    AppendCapabilityValue(key, profile.exception_metadata.handler_has_catch_all);  // exception_metadata.handler_has_catch_all
+    AppendCapabilityValue(key, profile.exception_metadata.handler_is_generated);  // exception_metadata.handler_is_generated
+    AppendCapabilityValue(key, profile.exception_metadata.descriptors_length);  // exception_metadata.descriptors_length
+    AppendCapabilityValue(key, profile.exception_metadata.descriptors_data);  // exception_metadata.descriptors_data
+    AppendCapabilityValue(key, profile.exception_metadata.encoding);  // exception_metadata.encoding
+    AppendCapabilityValue(key, static_cast<uint8_t>(profile.machine.architecture));  // machine.architecture
+    AppendCapabilityValue(key, profile.machine.pointer_size);  // machine.pointer_size
+    AppendCapabilityValue(key, profile.machine.compressed_pointers);  // machine.compressed_pointers
+    AppendCapabilityValue(key, profile.live_vm.code_instructions_length_offset);  // code.instructions_length
+    AppendCapabilityValue(key, profile.live_vm.cid_array);  // cids.array
+    AppendCapabilityValue(key, profile.live_vm.cid_immutable_array);  // cids.immutable_array
+    AppendCapabilityValue(key, profile.live_vm.array_length_offset);  // array.length
+    AppendCapabilityValue(key, profile.raw_object.smi_tag);  // raw_object.smi_tag
+    AppendCapabilityValue(key, profile.raw_object.smi_tag_shift);  // raw_object.smi_tag_shift
+    AppendCapabilityValue(key, profile.raw_object.class_id_tag_shift);  // raw_object.class_id_tag_shift
+    AppendCapabilityValue(key, profile.raw_object.class_id_tag_bits);  // raw_object.class_id_tag_bits
+}
 
 }  // namespace dartplant::vm_abi::generated

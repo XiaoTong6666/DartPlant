@@ -2629,7 +2629,8 @@ dartplant_fixture_changed_slotless_reject_probe() {
         const std::array<uint64_t, 1> changed = {deferred.id};
         const auto result = dartplant::BuildDeferredLiveSnapshotIndexIncrement(
             bad_base, context, {}, changed, *vm_profile, *vm_profile, *vm_profile, nullptr, nullptr,
-            corrupt_info, &out_info, &rejection);
+            corrupt_info, &out_info, &rejection,
+            base.exception_metadata_abi_key.empty() ? nullptr : vm_profile);
         rejected =
             !result.has_value() &&
             rejection == "changed deferred image contains a slotless stable-directory record";

@@ -95,6 +95,7 @@ add_library(
     src/vm/live_vm_bootstrap.cpp
     src/vm/object_bridge.cpp
     src/vm/receiver_type.cpp
+    src/vm/exception_metadata.cpp
     src/interceptor/runtime_hook.cpp
     src/interceptor/hook_plan.cpp
     src/interceptor/invocation.cpp
@@ -486,6 +487,7 @@ if(DARTPLANT_BUILD_TESTS AND NOT ANDROID)
         tests/signal_lease_test.cc
         tests/metadata_test.cc
         tests/hook_registry_test.cc
+        tests/invocation_pairing_test.cc
         tests/runtime_test.cc
         tests/runtime_image_set_test.cc
         tests/lifecycle_mapping_test.cc
@@ -497,6 +499,7 @@ if(DARTPLANT_BUILD_TESTS AND NOT ANDROID)
         tests/aot_abi_analyzer_test.cc
         tests/runtime_profiles_test.cc
         tests/receiver_type_test.cc
+        tests/exception_metadata_test.cc
         tests/flutter_vm_observation_test.cc
         tests/vm_object_lease_test.cc
         tests/shadowhook_adapter_test.cc

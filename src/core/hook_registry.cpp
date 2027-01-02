@@ -730,6 +730,31 @@ DartPlantStatus CheckPlanTarget(uintptr_t target, const HostApiBinding* binding,
     return DARTPLANT_OK;
 }
 
+DartPlantStatus CheckPlanReturnRoots(const DartPlantMethod* method) {
+    if (!method || !method->function || !method->native_exception_metadata)
+        return DARTPLANT_INVALID_ARGUMENT;
+    std::lock_guard lock(State().mutex);
+    const auto* hook = FindHookLocked(MethodTarget(method));
+    if (!hook) return DARTPLANT_ALREADY_HOOKED;
+    std::lock_guard hook_lock(hook->mutex);
+    const auto* installed = hook->method_storage.get();
+    const auto& graph = hook->exit_inventory;
+    if (!installed || !installed->function ||
+        installed->function->owner != method->function->owner ||
+        !SameLogicalFunctionIdentity(installed->function->identity, method->function->identity) ||
+        MethodTarget(installed) != MethodTarget(method) ||
+        MethodCodeSize(installed) != MethodCodeSize(method) ||
+        installed->handler_offsets != method->handler_offsets || !graph.graph_closed ||
+        graph.code_start != MethodTarget(method) || graph.code_size != MethodCodeSize(method) ||
+        graph.root_offsets.size() != method->handler_offsets.size() + 1 ||
+        graph.root_offsets.empty() || graph.root_offsets.front() != 0)
+        return DARTPLANT_ALREADY_HOOKED;
+    for (size_t i = 0; i < method->handler_offsets.size(); ++i)
+        if (graph.root_offsets[i + 1] != method->handler_offsets[i])
+            return DARTPLANT_ALREADY_HOOKED;
+    return DARTPLANT_OK;
+}
+
 static DartPlantStatus PrepareCallbackBinding(
     const DartPlantMethod* method, const DartPlantRuntimeProfile& profile,
     const DartPlantHookOptions& options, uintptr_t target,

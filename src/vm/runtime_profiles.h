@@ -201,6 +201,25 @@ struct VmAbiIdentity {
     const char* exception;
 };
 
+struct VmExceptionMetadataLayout {
+    uint32_t code_exception_handlers;
+    uint32_t code_pc_descriptors;
+    uint32_t handlers_cid;
+    uint32_t descriptors_cid;
+    uint32_t handlers_packed_fields;
+    uint32_t handlers_handled_types;
+    uint32_t handlers_data;
+    uint32_t handler_stride;
+    uint32_t handler_pc;
+    uint32_t handler_outer_try;
+    uint32_t handler_needs_stacktrace;
+    uint32_t handler_has_catch_all;
+    uint32_t handler_is_generated;
+    uint32_t descriptors_length;
+    uint32_t descriptors_data;
+    uint32_t encoding;
+};
+
 struct RuntimeProfileRecord {
     // Compatibility alias for abi_identity.full.
     const char* abi_id;
@@ -227,6 +246,7 @@ struct RuntimeProfileRecord {
     VmTransitionLayout transition;
     VmReceiverTypeLayout receiver_type;
     VmReceiverSubtypeLayout receiver_subtype;
+    VmExceptionMetadataLayout exception_metadata;
 };
 
 // Runtime facts narrow a finite, source-verified ABI registry. They never

@@ -9,6 +9,7 @@
 #include "dartplant/invocation.h"
 #include "dartplant/vm_adapter.h"
 #include "vm/abi/probe.h"
+#include "vm/exception_metadata.h"
 #include "vm/runtime_profiles.h"
 
 namespace dartplant {
@@ -33,6 +34,11 @@ struct LiveVmFunctionSnapshotRecord {
     bool has_semantics = false;
     DartPlantDartFunctionSignatureInfo signature{};
     std::vector<DartPlantDartParameterInfo> parameters;
+    ExceptionMetadataResult exception_metadata;
+    uint32_t exception_metadata_profile_version = 0;
+    std::string exception_metadata_abi_key;
+    uint64_t exception_payload_start = 0;
+    uint32_t exception_payload_size = 0;
 };
 
 struct LiveVmDeferredLoadingUnitState {
@@ -77,7 +83,8 @@ DartPlantStatus CollectLiveVmFunctionSnapshotRecordsForImages(
     const RuntimeProfileRecord& function_type_profile, const RuntimeProfileRecord* deferred_profile,
     DartPlantVmAdapter* observation_adapter, const void* observation_lease,
     std::vector<LiveVmFunctionSnapshotRecord>* out_records,
-    DartPlantLiveVmFunctionIndexInfo* out_info);
+    DartPlantLiveVmFunctionIndexInfo* out_info,
+    const RuntimeProfileRecord* exception_metadata_profile = nullptr);
 
 // Deferred-load delta collector. It scans only the requested RuntimeImages'
 // LoadingUnit roots, then snapshots complete immutable FunctionType semantics
@@ -89,7 +96,8 @@ DartPlantStatus CollectLiveVmDeferredFunctionSnapshotRecordsForImages(
     const RuntimeProfileRecord& function_type_profile, const RuntimeProfileRecord& deferred_profile,
     DartPlantVmAdapter* observation_adapter, const void* observation_lease,
     std::vector<LiveVmFunctionSnapshotRecord>* out_records,
-    DartPlantLiveVmFunctionIndexInfo* out_info);
+    DartPlantLiveVmFunctionIndexInfo* out_info,
+    const RuntimeProfileRecord* exception_metadata_profile = nullptr);
 
 // Candidate-scoped canonical Bool proof used before capability selection has
 // chosen a whole source row. Unlike ResolveLiveVmCanonicalBoolRoots(), this

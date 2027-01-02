@@ -5,15 +5,21 @@
 
 #include <android/log.h>
 
+#include <algorithm>
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <vector>
 
+#include "core/internal.h"
 #include "dartplant/runtime.h"
 #include "fixture_host.h"
 #include "hook_plan_sites.h"
+#include "interceptor/hook_plan.h"
 #include "p6_int64_sidecar.h"
+#include "runtime/runtime_internal.h"
 #include "semantic_consumer.h"
+#include "vm/runtime_profiles.h"
 
 namespace {
 
@@ -21,6 +27,8 @@ constexpr char kMethods[] = "package:dartplant_fixture/method_counterexamples.da
 constexpr char kCases[] = "package:dartplant_fixture/semantic_probe.dart";
 constexpr char kMain[] = "package:dartplant_fixture/main.dart";
 constexpr uint32_t kDefault = 1u << DARTPLANT_ENTRY_DEFAULT;
+constexpr uint64_t kSemanticSnapshotPending = UINT64_MAX;
+constexpr uint64_t kSemanticSnapshotInvalid = UINT64_MAX - 1;
 
 // The enum order matches _Target in semantic_probe.dart. Each entry is a
 // separate, serial, resident-mutator experiment with a quiescent unhook.
@@ -49,7 +57,7 @@ constexpr Target kTargets[] = {
     {kCases, "Global", "semanticRecord"},
     {kCases, "SemanticLate", "initialize"},
 };
-enum : uint32_t { kFull, kLive, kArtifact, kConsumer };
+enum : uint32_t { kFull, kLive, kArtifact, kConsumer, kException = 13 };
 
 struct Probe {
     uint32_t target = 0;
@@ -57,10 +65,12 @@ struct Probe {
     DartPlantRuntime* images = nullptr;
     DartPlantHookPlan* plan = nullptr;
     DartPlantHookHandle* handle = nullptr;
+    DartPlantHookHandle* second = nullptr;
     bool owns_default = false;
     bool removed = false;
     bool valid = true;
     uint64_t enters = 0, leaves = 0, exceptions = 0;
+    uint64_t second_enters = 0, second_leaves = 0, second_exceptions = 0;
     bool typed() const { return target == kFull || target == kArtifact || target == kConsumer; }
 } probe;
 
@@ -220,18 +230,30 @@ bool Build(DartPlantRuntime* runtime) {
         if (!planned) return false;
         if (query.library_uri == kCases &&
             std::string_view(query.function_name) == "semanticThrow") {
+            const auto& entry = *probe.plan->entries[DARTPLANT_ENTRY_DEFAULT];
+            const auto* profile =
+                dartplant::FindRuntimeProfileByVersion(entry.function->runtime_profile_version);
+            if (!profile || !profile->exception_metadata.encoding ||
+                !entry.native_exception_metadata || entry.handler_offsets.empty()) {
+                __android_log_print(
+                    ANDROID_LOG_WARN, "DartPlantSemantic",
+                    "target_id=%u native_exception_metadata=unsupported; compiler inputs are not "
+                    "used as fallback",
+                    probe.target);
+                return false;
+            } else {
+                // The installed plan uses only the captured live tables.
+                // The owned fixture may compare an independent compiler
+                // oracle, but must never bind it back into this native plan.
 #if defined(DARTPLANT_FIXTURE_SITES)
-            auto stale = kSemanticHandlers;
-            stale.fingerprint = "stale";
-            if (dartplant_runtime_bind_hook_plan_exception_handlers(runtime, probe.plan, &stale) !=
-                DARTPLANT_FINGERPRINT_MISMATCH)
-                return false;
-            if (dartplant_runtime_bind_hook_plan_exception_handlers(
-                    runtime, probe.plan, &kSemanticHandlers) != DARTPLANT_OK)
-                return false;
-#else
-            return false;
+                std::vector<uint32_t> expected(
+                    kSemanticHandlers.offsets,
+                    kSemanticHandlers.offsets + kSemanticHandlers.offset_count);
+                std::sort(expected.begin(), expected.end());
+                expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
+                if (expected != entry.handler_offsets) return false;
 #endif
+            }
         }
     }
     DartPlantHookCoverageReceipt receipt{};
@@ -282,17 +304,77 @@ bool ReportTarget(const char* phase, const DartPlantTargetReceipt& target) {
 
 bool Read(bool installed, DartPlantSemanticCoverageReceipt* receipt, const char* phase = nullptr) {
     receipt->struct_size = sizeof(*receipt);
-    if (!probe.handle || !dartplant_hook_handle_is_idle(probe.handle) ||
-        dartplant_hook_handle_get_semantic_coverage(probe.handle, receipt) != DARTPLANT_OK ||
-        receipt->installed_entry_mask != (installed ? kDefault : 0) ||
-        receipt->typed_layout_target_mask != (installed && probe.typed() ? 1u : 0u) || !probe.valid)
+    const auto semantic_status =
+        probe.handle ? dartplant_hook_handle_get_semantic_coverage(probe.handle, receipt)
+                     : DARTPLANT_INVALID_ARGUMENT;
+    const bool receipt_ok =
+        semantic_status == DARTPLANT_OK &&
+        receipt->installed_entry_mask == (installed ? kDefault : 0) &&
+        receipt->typed_layout_target_mask == (installed && probe.typed() ? 1u : 0u) && probe.valid;
+    if (!receipt_ok) {
+        __android_log_print(ANDROID_LOG_WARN, "DartPlantSemantic",
+                            "target_id=%u receipt_unavailable status=%d installed=%u "
+                            "expected=%u valid=%u",
+                            probe.target, semantic_status, receipt->installed_entry_mask,
+                            installed ? kDefault : 0, unsigned(probe.valid));
         return false;
+    }
     DartPlantTargetReceipt target{};
     target.struct_size = sizeof(target);
     if (dartplant_hook_handle_get_target_receipt(probe.handle, 0, &target) != DARTPLANT_OK ||
         target.entries != receipt->target_hits[0] || target.leaves != receipt->leave_count ||
         target.unwinds != receipt->exception_count || (target.entries && !target.exits_accounted))
         return false;
+    const auto paired = probe.handle->listeners.front()->record->invocation_pairing.Read();
+    const auto skips = probe.typed() && probe.target != kConsumer && target.entries >= 2 ? 1u : 0u;
+    if (paired.skipped != skips || paired.returned != target.leaves - skips ||
+        paired.unwound != target.unwinds)
+        return false;
+    if (probe.second) {
+        DartPlantTargetReceipt second{};
+        second.struct_size = sizeof(second);
+        if (dartplant_hook_handle_get_target_receipt(probe.second, 0, &second) != DARTPLANT_OK ||
+            second.entries != target.entries || second.leaves != target.leaves ||
+            second.unwinds != target.unwinds || probe.second_enters != second.entries ||
+            probe.second_leaves != second.leaves || probe.second_exceptions != second.unwinds)
+            return false;
+    }
+    // Exercise the independent contract on the actual native subscription.
+    // This fixture intentionally requests only DEFAULT. Native handler and
+    // supplied-root graph evidence cannot close the Function's entry family.
+    if (probe.runtime) {
+        DartPlantFunctionCompletenessRequest request{sizeof(request), DARTPLANT_FUNCTION_OBSERVE};
+        DartPlantFunctionCompletenessReceipt completeness{};
+        completeness.struct_size = sizeof(completeness);
+        const auto valid = [&] {
+            return dartplant_runtime_get_function_completeness(
+                       probe.runtime, probe.handle, &request, &completeness) == DARTPLANT_OK &&
+                   !completeness.complete &&
+                   (completeness.proven_proofs & DARTPLANT_FUNCTION_PROOF_OWNER) &&
+                   (completeness.blocked_proofs & DARTPLANT_FUNCTION_PROOF_ENTRY_FAMILY) &&
+                   bool(completeness.proven_proofs & DARTPLANT_FUNCTION_PROOF_INVOCATION_PAIRING) ==
+                       bool(target.entries);
+        };
+        if (!valid()) return false;
+        const auto& method = probe.handle->listeners.front()->record->requested_method;
+        const auto* profile =
+            dartplant::FindRuntimeProfileByVersion(method->function->runtime_profile_version);
+        const bool supported_native =
+            profile && profile->exception_metadata.encoding &&
+            method->function->source == dartplant::DartFunctionSource::kLiveVm;
+        if (supported_native &&
+            (probe.target == kLive ||
+             std::string_view(kTargets[probe.target].name) == "semanticThrow")) {
+            constexpr auto native_proofs =
+                DARTPLANT_FUNCTION_PROOF_CODE_RANGE | DARTPLANT_FUNCTION_PROOF_HANDLER_ROOTS;
+            const bool proven = (completeness.proven_proofs & native_proofs) == native_proofs;
+            __android_log_print(ANDROID_LOG_INFO, "DartPlantSemantic",
+                                "target_id=%u native_exit_metadata=%u proof=%u blocked=%u",
+                                probe.target, unsigned(proven), completeness.proven_proofs,
+                                completeness.blocked_proofs);
+            if (!proven) return false;
+        }
+    }
     if (phase && !ReportTarget(phase, target)) return false;
     if (!installed && target.leaves && (!target.physical_returns || !target.observed_callers))
         return false;
@@ -317,14 +399,48 @@ bool Install() {
         dartplant_hook_handle_set_exception_callback(probe.handle, Exception, nullptr) !=
             DARTPLANT_OK)
         return false;
+    const auto& method = probe.handle->listeners.front()->record->requested_method;
+    if (method->native_exception_metadata && !method->handler_offsets.empty() &&
+        std::string_view(kTargets[probe.target].name) == "semanticThrow") {
+        DartPlantHookOptions second_options{};
+        second_options.struct_size = sizeof(second_options);
+        second_options.on_enter = [](DartPlantInvocation*, void*) { ++probe.second_enters; };
+        second_options.on_leave = [](DartPlantInvocation*, void*) { ++probe.second_leaves; };
+        if (dartplant_runtime_install_hook_plan(probe.runtime, probe.plan, &second_options,
+                                                DARTPLANT_HOOK_REQUIRE_ALL_PROVEN,
+                                                &probe.second) != DARTPLANT_OK ||
+            !probe.second ||
+            probe.second->listeners.front()->hook != probe.handle->listeners.front()->hook ||
+            dartplant_hook_handle_set_exception_callback(
+                probe.second, [](DartPlantInvocation*, void*) { ++probe.second_exceptions; },
+                nullptr) != DARTPLANT_OK)
+            return false;
+    }
     DartPlantSemanticCoverageReceipt receipt{};
     return Read(true, &receipt) && receipt.target_hits[0] == 0 && receipt.leave_count == 0 &&
            receipt.exception_count == 0;
 }
 
+bool Release();
+
 bool Unhook() {
     DartPlantSemanticCoverageReceipt receipt{};
     const bool before = Read(true, &receipt, "active");
+    if (probe.second && (dartplant_unhook_handle(probe.second) != DARTPLANT_OK ||
+                         dartplant_hook_handle_is_active(probe.second) ||
+                         !dartplant_hook_handle_is_active(probe.handle)))
+        return false;
+    if (probe.second) {
+        // A rejected release must not free the already removed second handle
+        // before discovering that the first subscription is still active.
+        auto* first = probe.handle;
+        auto* second = probe.second;
+        if (Release() || probe.handle != first || probe.second != second || !Read(true, &receipt) ||
+            Release() || probe.handle != first || probe.second != second)
+            return false;
+        __android_log_print(ANDROID_LOG_INFO, "DartPlantSemanticCleanup",
+                            "target_id=%u release_retry_preserved=1", probe.target);
+    }
     if (!probe.handle || dartplant_unhook_handle(probe.handle) != DARTPLANT_OK ||
         dartplant_hook_handle_is_active(probe.handle))
         return false;
@@ -341,23 +457,73 @@ bool Unhook() {
 }
 
 bool Release() {
+    // Preflight every resource before the first release so a failed request
+    // remains retryable with all retained pointers still valid.
+    if (probe.second && (dartplant_hook_handle_is_active(probe.second) ||
+                         !dartplant_hook_handle_is_idle(probe.second)))
+        return false;
+    if (probe.handle && (!probe.removed || dartplant_hook_handle_is_active(probe.handle) ||
+                         !dartplant_hook_handle_is_idle(probe.handle)))
+        return false;
+    if (probe.second) {
+        dartplant_release_hook_handle(probe.second);
+        probe.second = nullptr;
+    }
     if (probe.handle) {
-        if (!probe.removed || dartplant_hook_handle_is_active(probe.handle) ||
-            !dartplant_hook_handle_is_idle(probe.handle))
-            return false;
         dartplant_release_hook_handle(probe.handle);
+        probe.handle = nullptr;
     }
     dartplant_release_hook_plan(probe.plan);
-    if (probe.images) dartplant_runtime_destroy(probe.images);
-    if (probe.owns_default) dartplant_shutdown();
+    probe.plan = nullptr;
+    if (probe.images) {
+        dartplant_runtime_destroy(probe.images);
+        if (probe.runtime == probe.images) probe.runtime = nullptr;
+        probe.images = nullptr;
+    }
+    if (probe.owns_default) {
+        dartplant_shutdown();
+        probe.owns_default = false;
+    }
     probe = {};
     return true;
+}
+
+// This is a capability-absence handshake, not a fallback hook path. Unknown
+// profiles, unbound current capabilities and missing 3.12 metadata must fail.
+uint64_t ExceptionCapabilityPreflight(DartPlantRuntime* runtime) {
+    if (probe.plan || probe.handle || probe.images || probe.owns_default) return 0;
+    auto operation = dartplant::AcquireRuntimeOperation(runtime);
+    if (!operation) return 0;
+    std::lock_guard lock(runtime->mutex);
+    const auto& group = dartplant::RuntimeIsolateGroup(runtime);
+    const auto owner = dartplant::RuntimeCapabilityOwner(runtime);
+    const auto* live = group.capability_bindings.FindForOwner(
+        dartplant::vm_abi::kCapabilityLiveFunctionIndexLayout, owner);
+    if (!live || !live->bound() || !live->representative || !group.snapshot ||
+        !group.live_snapshot_index)
+        return 0;
+    const auto& profile = *live->representative;
+    const uint32_t version = profile.live_vm.profile_version;
+    if ((version != 1 && version != 2 && version != 4 && version != 5) ||
+        profile.exception_metadata.encoding ||
+        group.snapshot->snapshot_hash != std::string_view(profile.live_vm.snapshot_hash) ||
+        group.live_snapshot_index->snapshot_hash != profile.live_vm.snapshot_hash ||
+        group.live_snapshot_index->dart_version != profile.live_vm.dart_version ||
+        group.capability_bindings.Find(dartplant::vm_abi::kCapabilityExceptionMetadataLayout))
+        return 0;
+    __android_log_print(
+        ANDROID_LOG_INFO, "DartPlantSemantic",
+        "target_id=%u native_exception_metadata=unsupported reason=capability_absent "
+        "profile_version=%u dart=%s installed=0 fallback=0",
+        kException, version, profile.live_vm.dart_version);
+    return version;
 }
 
 }  // namespace
 
 uint64_t RunSemanticProbe(DartPlantRuntime* runtime, uint32_t operation, uint32_t target) {
     if (!runtime || target >= std::size(kTargets)) return 0;
+    if (operation == 6) return target == kException ? ExceptionCapabilityPreflight(runtime) : 0;
     bool ok = false;
     if (operation == 0) {
         if (probe.plan || probe.handle || probe.images || probe.owns_default) return 0;
@@ -368,12 +534,14 @@ uint64_t RunSemanticProbe(DartPlantRuntime* runtime, uint32_t operation, uint32_
     } else if (operation == 1) {
         ok = Install();
     } else if (operation == 2 || operation == 3) {
-        // Small bounded scenarios. Reserve UINT64_MAX for an invalid snapshot.
+        // Small bounded scenarios. Pending and invalid snapshots are distinct.
+        if (!probe.handle) return kSemanticSnapshotInvalid;
+        if (!dartplant_hook_handle_is_idle(probe.handle)) return kSemanticSnapshotPending;
         DartPlantSemanticCoverageReceipt receipt{};
         if (!Read(operation == 2, &receipt, operation == 3 ? "restored" : nullptr) ||
             receipt.target_hits[0] > 255 || receipt.leave_count > 255 ||
             receipt.exception_count > 255)
-            return UINT64_MAX;
+            return kSemanticSnapshotInvalid;
         return receipt.target_hits[0] | (receipt.leave_count << 8) |
                (receipt.exception_count << 16);
     } else if (operation == 4) {

@@ -50,8 +50,8 @@ List<Map<String, Object?>> mixinOrigins(Member member) {
             member.fileEndOffset > member.fileOffset)
           <String, Object?>{
             'proof': 'anonymous-mixin-implemented-member-source-interval',
-            'library_uri': interface.classNode.enclosingLibrary.importUri
-                .toString(),
+            'library_uri':
+                interface.classNode.enclosingLibrary.importUri.toString(),
             'class_name': interface.classNode.name,
             'function_name': origin.name.text,
             'member_file_uri': member.fileUri.toString(),

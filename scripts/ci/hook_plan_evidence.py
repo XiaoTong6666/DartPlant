@@ -65,6 +65,8 @@ def aot_native_receipts(log_text: str) -> dict[str, list[str]]:
     """Use target_id to distinguish three subscriptions to verifiedAbiInt64."""
     names = tuple(AOT_SCENARIOS)
     receipts = {}
+    unsupported_targets: set[int] = set()
+    native_proof_targets: set[int] = set()
     for line in log_text.splitlines():
         _, tag, operation = line.partition("DartPlantFrameworkBack: ")
         if tag:
@@ -108,10 +110,53 @@ def aot_native_receipts(log_text: str) -> dict[str, list[str]]:
         if not tag:
             continue
         target_id, _, fields = message.partition(" ")
+        # Independent completeness diagnostics may be sampled after every
+        # invocation. They do not replace the five lifecycle receipts below.
+        if fields.startswith("native_exit_metadata="):
+            diagnostic = re.fullmatch(
+                r"native_exit_metadata=1 proof=([0-9]{1,10}) blocked=([0-9]{1,10})",
+                fields.rstrip())
+            valid_target = (target_id.isascii() and target_id.isdecimal() and
+                            len(target_id) <= 2 and int(target_id) < len(names) and
+                            names[int(target_id)] in ("aot_live", "aot_exception"))
+            valid = False
+            if diagnostic and valid_target:
+                proven, blocked = map(int, diagnostic.groups())
+                # Public FunctionProof bits 0..10; OBSERVE ABI and synchronous
+                # continuation are N/A. Exception unwind remains unproven.
+                allowed, native, not_applicable = 0x7ff, 0x51, 0x208
+                valid = (not ((proven | blocked) & ~allowed) and
+                         not (proven & blocked) and not (proven & not_applicable) and
+                         proven & native == native and blocked & 0x400 != 0 and
+                         blocked == allowed & ~(proven | not_applicable))
+                # Exit inventory is conditional on the entire entry/root
+                # domain, not just the native handler table.
+                if proven & 0x080:
+                    dependencies = 0x004 | 0x020 | native
+                    valid &= proven & dependencies == dependencies
+                # These two fixture subscriptions request DEFAULT only. Their
+                # native capture proves retained identity/range/handler roots;
+                # pairing becomes proven after a quiescent observed call.
+                # No entry-family/entry-root/exit-inventory proof is possible.
+                valid &= proven in (0x053, 0x153)
+            if not valid:
+                # An invalid/unknown target cannot be silently dropped and
+                # cannot stand in for a normal lifecycle receipt.
+                for name in names:
+                    receipts.setdefault(name, []).append("invalid completeness diagnostic")
+            elif target_id.isascii() and target_id.isdecimal():
+                native_proof_targets.add(int(target_id))
+            continue
         if target_id.isascii() and target_id.isdecimal() and len(target_id) <= 2:
             index = int(target_id)
             if index < len(names):
                 receipts.setdefault(names[index], []).append(fields.rstrip())
+                if fields.startswith("native_exception_metadata=unsupported"):
+                    unsupported_targets.add(index)
+    for index in unsupported_targets & native_proof_targets:
+        if index < len(names):
+            receipts.setdefault(names[index], []).append(
+                "contradictory unsupported and native exception proof")
     return receipts
 
 
@@ -703,7 +748,36 @@ def target_receipt(name: str, native: list[str]) -> dict | None:
                 returns=sites, callers=origins)
 
 
-def aot_passed(name: str, event: dict, native: list[str]) -> bool:
+def aot_unsupported_receipt(name: str, event: dict, native: list[str],
+                            flutter: str | None = None) -> dict | None:
+    """Accept only exact old-family capability absence, never missing new proof."""
+    if name != "aot_exception":
+        return None
+    fields = {"event", "name", "state", "scope", "mode", "reason",
+              "native_profile_version", "dart_version", "installed", "fallback"}
+    profile = event.get("native_profile_version")
+    families = {1: ("3.4.4", "3.22.3"), 4: ("3.4.4", "3.22.3"),
+                2: ("3.5.0", "3.24.0"), 5: ("3.5.0", "3.24.0")}
+    if type(profile) is not int or profile not in families:
+        return None
+    dart, expected_flutter = families[profile]
+    expected = (f"native_exception_metadata=unsupported reason=capability_absent "
+                f"profile_version={profile} dart={dart} installed=0 fallback=0")
+    if (set(event) != fields or event.get("event") != "scenario" or event.get("name") != name
+            or event.get("state") != "unsupported" or event.get("scope") != "aot_hook_plan"
+            or event.get("mode") != "handlers"
+            or event.get("reason") != "native_exception_metadata_capability_absent"
+            or event.get("dart_version") != dart or event.get("installed") is not False
+            or event.get("fallback") is not False or native != [expected]
+            or (flutter is not None and flutter != expected_flutter)):
+        return None
+    return dict(state="unsupported", reason=event["reason"], native_profile_version=profile,
+                dart_version=dart, installed=False, fallback=False)
+
+
+def aot_passed(name: str, event: dict, native: list[str], flutter: str | None = None) -> bool:
+    if event.get("state") == "unsupported":
+        return aot_unsupported_receipt(name, event, native, flutter) is not None
     expected = AOT_SCENARIOS[name]
     if target_receipt(name, native) is None:
         return False

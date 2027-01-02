@@ -13,6 +13,7 @@
 #include "dartplant/advanced/live_vm.h"
 #include "dartplant/vm_adapter.h"
 #include "runtime/runtime_image_set.h"
+#include "vm/exception_metadata.h"
 #include "vm/runtime_profiles.h"
 
 namespace dartplant {
@@ -36,6 +37,24 @@ struct LiveFunctionSemanticSnapshot {
     std::string function_type_abi_key;
     DartPlantDartFunctionSignatureInfo signature{};
     std::vector<DartPlantDartParameterInfo> parameters;
+};
+
+struct LiveFunctionExceptionSnapshot {
+    uint64_t runtime_image_id = 0;
+    uint64_t runtime_image_incarnation_epoch = 0;
+    uint64_t engine_incarnation_epoch = 0;
+    uint64_t isolate_group_incarnation_epoch = 0;
+    uint64_t runtime_generation = 0;
+    uint32_t owner_class_id = 0;
+    uint32_t owner_function_index = UINT32_MAX;
+    std::string library_uri;
+    std::string class_name;
+    std::string function_name;
+    uint32_t profile_version = 0;
+    std::string abi_key;
+    uint64_t payload_start = 0;
+    uint32_t payload_size = 0;
+    ExceptionMetadataResult metadata;
 };
 
 struct SnapshotFunction {
@@ -91,6 +110,7 @@ struct SnapshotIndex {
     // without rescanning the moving heap.
     std::string live_index_abi_key;
     std::string function_type_abi_key;
+    std::string exception_metadata_abi_key;
     // Published live directories are reusable only after every movable Dart
     // heap receipt has been stripped. Keep this as an explicit state bit so a
     // synthetic/legacy index with coincidentally-null object fields can never
@@ -107,6 +127,7 @@ struct SnapshotIndex {
     // later runtime APIs must consume this immutable copy rather than
     // dereference a cached movable FunctionPtr.
     std::vector<LiveFunctionSemanticSnapshot> live_function_semantics;
+    std::vector<LiveFunctionExceptionSnapshot> live_function_exceptions;
 
     const SnapshotFunction* FindSnapshotFunction(std::string_view library_uri,
                                                  std::string_view class_name,
@@ -140,7 +161,8 @@ std::optional<SnapshotIndex> BuildLiveSnapshotIndexForImages(
     const RuntimeProfileRecord& live_index_profile,
     const RuntimeProfileRecord& function_type_profile, const RuntimeProfileRecord* deferred_profile,
     DartPlantVmAdapter* observation_adapter, const void* observation_lease,
-    DartPlantLiveVmFunctionIndexInfo* out_info, std::string* error);
+    DartPlantLiveVmFunctionIndexInfo* out_info, std::string* error,
+    const RuntimeProfileRecord* exception_metadata_profile = nullptr);
 
 // Incrementally refreshes only newly-loaded deferred RuntimeImages. The base
 // directory must already be stable and owner/ABI-valid for the pre-load image
@@ -156,7 +178,7 @@ std::optional<SnapshotIndex> BuildDeferredLiveSnapshotIndexIncrement(
     const RuntimeProfileRecord& function_type_profile, const RuntimeProfileRecord& deferred_profile,
     DartPlantVmAdapter* observation_adapter, const void* observation_lease,
     const DartPlantLiveVmFunctionIndexInfo& base_info, DartPlantLiveVmFunctionIndexInfo* out_info,
-    std::string* error);
+    std::string* error, const RuntimeProfileRecord* exception_metadata_profile = nullptr);
 
 // Internal record adapter shared by the live-VM visitor and host regression
 // tests. Returns false rather than publishing a partial entry family.

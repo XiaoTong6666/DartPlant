@@ -51,7 +51,15 @@ enum _Target {
   late,
 }
 
-enum _Op { plan, install, activeCounts, removedCounts, unhook, release }
+enum _Op {
+  plan,
+  install,
+  activeCounts,
+  removedCounts,
+  unhook,
+  release,
+  capability
+}
 
 final _native = DynamicLibrary.open('libdartplant_fixture_bridge.so')
     .lookupFunction<Uint64 Function(Uint32, Uint32), int Function(int, int)>(
@@ -70,14 +78,31 @@ int semanticCalculate(int value) {
 int semanticThrow(int mode, Object error, List<int> order) {
   try {
     order.add(1);
+    if (mode == 5) {
+      try {
+        order.add(4);
+        throw error;
+      } catch (_) {
+        order.add(5);
+        rethrow;
+      }
+    }
     if (mode != 0) throw error;
     return 13;
   } catch (_) {
     order.add(2);
-    if (mode == 2) rethrow;
+    if (mode == 2 || mode == 6 || mode == 7) rethrow;
     return 17;
   } finally {
     order.add(3);
+    // Deliberately exercise exits that replace the pending return/exception.
+    // ignore: control_flow_in_finally
+    if (mode == 3) return 29;
+    if (mode == 4) throw ArgumentError(error);
+    // Pending rethrows are independently replaced by a return and a new error.
+    // ignore: control_flow_in_finally
+    if (mode == 6) return 31;
+    if (mode == 7) throw ArgumentError(error);
   }
 }
 
@@ -89,7 +114,14 @@ int semanticRecursive(int depth, Object? failure, List<int> order) {
       if (failure != null) throw failure;
       return 19;
     }
-    return semanticRecursive(depth - 1, failure, order) + depth;
+    try {
+      return semanticRecursive(depth - 1, failure, order) + depth;
+    } catch (_) {
+      // The List marker requests a catch inside the retained recursive target:
+      // inner frames unwind, this frame and outer frames return normally.
+      if (depth == 2 && failure is List<Object>) return 41;
+      rethrow;
+    }
   } finally {
     order.add(depth);
   }
@@ -265,13 +297,47 @@ bool _positive(_Target target, bool hooked, bool Function(int, int) count) {
       final secondOk = order.join() == '13123' && check(2);
       final rethrown =
           _caught<StateError>(() => semanticThrow(2, marker, order), marker);
+      final rethrowOk = order.join() == '13123123' && check(3, 1);
+      final overridden = semanticThrow(3, marker, order);
+      final overrideOk = order.join() == '13123123123' && check(4, 1);
+      Object? replacement;
+      try {
+        semanticThrow(4, marker, order);
+      } catch (error) {
+        replacement = error;
+      }
+      final replacementOk = replacement is ArgumentError &&
+          identical(replacement.message, marker) &&
+          order.join() == '13123123123123' &&
+          check(5, 2);
+      final nested = semanticThrow(5, marker, order);
+      final nestedOk =
+          nested == 17 && order.join() == '1312312312312314523' && check(6, 2);
+      final swallowed = semanticThrow(6, marker, order);
+      final swallowedOk = swallowed == 31 &&
+          order.join() == '1312312312312314523123' &&
+          check(7, 2);
+      Object? replacedRethrow;
+      try {
+        semanticThrow(7, marker, order);
+      } catch (error) {
+        replacedRethrow = error;
+      }
       return firstOk &&
           secondOk &&
           first == 13 &&
           second == 17 &&
           rethrown &&
-          order.join() == '13123123' &&
-          check(3, 1);
+          rethrowOk &&
+          overrideOk &&
+          overridden == 29 &&
+          replacementOk &&
+          nestedOk &&
+          swallowedOk &&
+          replacedRethrow is ArgumentError &&
+          identical(replacedRethrow.message, marker) &&
+          order.join() == '1312312312312314523123123' &&
+          check(8, 3);
     case _Target.recursive:
       final marker = StateError('recursive');
       final order = <int>[];
@@ -279,11 +345,13 @@ bool _positive(_Target target, bool hooked, bool Function(int, int) count) {
           () => semanticRecursive(3, marker, order), marker);
       final unwind = order.join() == '0123' && check(4, 4);
       final normal = semanticRecursive(2, null, order);
+      final normalOk = normal == 22 && order.join() == '0123012' && check(7, 4);
+      final partiallyCaught = semanticRecursive(3, <Object>[marker], order);
       return thrown &&
           unwind &&
-          normal == 22 &&
-          order.join() == '0123012' &&
-          check(7, 4);
+          normalOk &&
+          partiallyCaught == 44 &&
+          order.join() == '01230120123';
     case _Target.nullable:
       return semanticNullable(null) == null &&
           check(1) &&
@@ -353,8 +421,8 @@ bool _negative(_Target target) {
   }
 }
 
-void runSemanticProbe(
-    String name, void Function(String, bool, Map<String, Object?>) report) {
+Future<void> runSemanticProbe(String name,
+    void Function(String, bool, Map<String, Object?>) report) async {
   final target = _Target.values.byName(name.substring('aot_'.length));
   final mode = target == _Target.exception
       ? 'handlers'
@@ -362,6 +430,23 @@ void runSemanticProbe(
           ? target.name
           : 'live';
   int op(_Op command) => _native(command.index, target.index);
+  if (target == _Target.exception) {
+    final profile = op(_Op.capability);
+    if (profile == 1 || profile == 2 || profile == 4 || profile == 5) {
+      report(name, true, {
+        'state': 'unsupported',
+        'scope': 'aot_hook_plan',
+        'mode': mode,
+        'reason': 'native_exception_metadata_capability_absent',
+        'native_profile_version': profile,
+        'dart_version': profile == 1 || profile == 4 ? '3.4.4' : '3.5.0',
+        'installed': false,
+        'fallback': false,
+      });
+      return;
+    }
+  }
+
   final checks = {
     for (final key in [
       'baseline',
@@ -386,13 +471,48 @@ void runSemanticProbe(
       var paired = true;
       checks['positive'] = _positive(target, true, (calls, throws) {
         snapshot = op(_Op.activeCounts);
+        // Exception-unwind bridges may retire their last native listener pin
+        // just after the Dart call resumes. Retry the same observation a few
+        // times; the target invocation itself is never repeated.
+        for (var attempt = 0; snapshot == -1 && attempt < 8; attempt++) {
+          snapshot = op(_Op.activeCounts);
+        }
+        if (snapshot == -1) {
+          throw StateError(
+              'HookPlan receipt did not quiesce after $calls calls');
+        }
+        if (snapshot == -2) {
+          throw StateError('HookPlan receipt failed validation at call $calls');
+        }
         if (snapshot < 0 || snapshot > 0xffffff) {
-          throw StateError('HookPlan receipt unavailable at call $calls');
+          throw StateError(
+              'HookPlan receipt has an invalid range at call $calls');
         }
         paired = paired &&
             snapshot == (calls | ((calls - throws) << 8) | (throws << 16));
         return true;
       });
+      if (target == _Target.recursive && checks['positive']!) {
+        // The final partial-unwind frame may still own a native listener pin
+        // when _positive returns. Yield once before taking the final quiescent
+        // aggregate; do not repeat the Dart target invocation.
+        await Future<void>.delayed(Duration.zero);
+        snapshot = op(_Op.activeCounts);
+        for (var attempt = 0; snapshot == -1 && attempt < 8; attempt++) {
+          await Future<void>.delayed(Duration.zero);
+          snapshot = op(_Op.activeCounts);
+        }
+        if (snapshot == -1) {
+          throw StateError('Recursive HookPlan receipt did not quiesce');
+        }
+        if (snapshot == -2) {
+          throw StateError('Recursive HookPlan receipt failed validation');
+        }
+        if (snapshot < 0 || snapshot > 0xffffff) {
+          throw StateError('Recursive HookPlan receipt has an invalid range');
+        }
+        checks['positive'] = snapshot == (11 | (5 << 8) | (6 << 16));
+      }
       observed = snapshot & 255;
       leaves = (snapshot >> 8) & 255;
       exceptions = (snapshot >> 16) & 255;

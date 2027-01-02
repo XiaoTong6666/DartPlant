@@ -1222,6 +1222,33 @@ class AnalyzeLogcatTest(unittest.TestCase):
                     bad = {**event, "checks": {**event["checks"], key: False}}
                     self.assertFalse(self._analyze(case + [_event(**bad)], expected_test=name).passed)
 
+    def test_completeness_diagnostics_do_not_replace_lifecycle_receipts(self) -> None:
+        key = "DartPlantSemantic: target_id=13 "
+        diagnostic = key + "native_exit_metadata=1 proof=339 blocked=1188"
+        self.assertTrue(self._analyze(_passing_lines() + [diagnostic, diagnostic]).passed)
+        self.assertTrue(self._analyze(_passing_lines() + [
+            "DartPlantSemantic: target_id=1 native_exit_metadata=1 proof=83 blocked=1444"]).passed)
+        self.assertFalse(self._analyze(_passing_lines() + [
+            key + "native_exit_metadata=0 proof=339 blocked=1188"]).passed)
+        missing = [line for line in _passing_lines()
+                   if not line.startswith(key + "phase=active")]
+        self.assertFalse(self._analyze(missing + [diagnostic]).passed)
+
+    def test_completeness_diagnostic_rejects_contradictory_or_unknown_masks(self) -> None:
+        key = "DartPlantSemantic: target_id=13 "
+        for fields in ["proof=0 blocked=0", "proof=339 blocked=8356",
+                       "proof=339 blocked=1527", "proof=83 blocked=1188",
+                       "proof=851 blocked=676", "proof=211 blocked=1316",
+                       "proof=247 blocked=1280", "proof=42949672960 blocked=0"]:
+            with self.subTest(fields=fields):
+                self.assertFalse(self._analyze(_passing_lines() + [
+                    key + "native_exit_metadata=1 " + fields]).passed)
+        for target in ("0", "2", "17", "99", "-1", "abc", "013"):
+            with self.subTest(target=target):
+                self.assertFalse(self._analyze(_passing_lines() + [
+                    f"DartPlantSemantic: target_id={target} "
+                    "native_exit_metadata=1 proof=339 blocked=1188"]).passed)
+
     def test_path_evidence_respects_fixture_scope_and_observability(self) -> None:
         lines = _passing_lines()
         analysis = self._analyze(lines)
@@ -1291,7 +1318,7 @@ class AnalyzeLogcatTest(unittest.TestCase):
     def test_physical_sites_and_exits_are_independently_checked(self) -> None:
         lines = _passing_lines()
         scenarios = self._analyze(lines).hook_plan_coverage["scenarios"]
-        self.assertEqual(scenarios["aot_recursive"]["target"]["unwinds"], 4)
+        self.assertEqual(scenarios["aot_recursive"]["target"]["unwinds"], 6)
         full = scenarios["aot_full"]["target"]
         self.assertEqual(full["physical_returns"], full["leaves"] - 1)
         returns = scenarios["aot_returns"]["target"]
@@ -1299,7 +1326,7 @@ class AnalyzeLogcatTest(unittest.TestCase):
         self.assertEqual(returns["callers"], [{"pc": 8192, "hits": 4}])
         self.assertTrue(returns["retained_after_unhook"])
         for old, new in (
-            ("unwinds=4", "unwinds=3"), ("paired=1", "paired=0"), ("all=1", "all=0"),
+            ("unwinds=6", "unwinds=5"), ("paired=1", "paired=0"), ("all=1", "all=0"),
             ("unclassified=0", "unclassified=1"), ("ret=2/2", "ret=1/2"),
             ("4096=1,4100=3", "4096=1,4096=3"), ("4096=1,4100=3", "4096=1,4100=2"),
             ("origins=8192=4", "origins=8192=3"), ("origins=8192=4", "origins=8193=4"),
@@ -1366,7 +1393,7 @@ class AnalyzeLogcatTest(unittest.TestCase):
             ('"handlers_bound":true', '"handlers_bound":false'),
             ('"invalid_tickets":true', '"invalid_tickets":false'),
             ('"unhook_pending":true', '"unhook_pending":true,"cross_owner_ticket":true'),
-            ("observed=7 leaves=3 exceptions=4", "observed=7 leaves=4 exceptions=3"),
+            ("observed=11 leaves=5 exceptions=6", "observed=11 leaves=6 exceptions=5"),
             ("op=58 pass=1 status=0", "op=58 pass=0 status=0"),
             ('"event":"suite"', '"event":"incomplete"'),
         ):
@@ -1392,7 +1419,7 @@ class AnalyzeLogcatTest(unittest.TestCase):
             ("evidence=4", "evidence=2"),
             ("install=0 handle=1", "install=0 handle=0"),
             ("removed_mask=0", "removed_mask=1"),
-            ("observed=7 leaves=3 exceptions=4", "observed=7 leaves=4 exceptions=3"),
+            ("observed=11 leaves=5 exceptions=6", "observed=11 leaves=6 exceptions=5"),
             ("op=55 pass=1 status=0", "op=55 pass=0 status=0"),
         ):
             with self.subTest(field=valid):
@@ -1506,13 +1533,13 @@ class AnalyzeLogcatTest(unittest.TestCase):
         self.assertIn("Semantic function coverage: not established", analyze_logcat._markdown(analysis))
         plan = document["hook_plan_coverage"]
         self.assertTrue(plan["scenarios"]["aot_consumer"]["behavior_verified"])
-        self.assertEqual(plan["scenarios"]["aot_recursive"]["receipt"]["exceptions"], 4)
+        self.assertEqual(plan["scenarios"]["aot_recursive"]["receipt"]["exceptions"], 6)
         self.assertEqual(plan["sites"]["dynamic_dispatch"]["observed"], 32)
         self.assertEqual(plan["entry_pair"]["distinct_targets"], "not_exercised")
         summary = aggregate_runtime_reports._summary("Matrix", [document])
         self.assertIn("verified | not_exercised", summary)
         self.assertIn("Observed HookPlan evidence", summary)
-        self.assertIn("4 | 2 | 2/2 | 2/1 | 10 | PASS", summary)
+        self.assertIn("4 | 2 | 2/2 | 5/3 | 10 | PASS", summary)
         self.assertIn("Embedded AOT HookPlan", summary)
         self.assertIn("Pure Dart semantics", summary)
         subset = aggregate_runtime_reports._summary("Matrix", [{**document, "test": "method_all",
@@ -2061,6 +2088,84 @@ class AnalyzeLogcatTest(unittest.TestCase):
             runtime_tier="native",
         )
         self.assertTrue(analysis.passed, [check for check in analysis.checks if not check.passed])
+
+
+class UnsupportedExceptionMetadataTest(unittest.TestCase):
+    @staticmethod
+    def event(profile: int = 1) -> dict:
+        return dict(event="scenario", name="aot_exception", state="unsupported",
+                    scope="aot_hook_plan", mode="handlers",
+                    reason="native_exception_metadata_capability_absent",
+                    native_profile_version=profile,
+                    dart_version="3.4.4" if profile in (1, 4) else "3.5.0",
+                    installed=False, fallback=False)
+
+    @staticmethod
+    def native(profile: int = 1) -> str:
+        dart = "3.4.4" if profile in (1, 4) else "3.5.0"
+        return ("native_exception_metadata=unsupported reason=capability_absent "
+                f"profile_version={profile} dart={dart} installed=0 fallback=0")
+
+    def test_known_old_family_absence_is_accepted_without_verification(self) -> None:
+        for profile, flutter in ((1, "3.22.3"), (4, "3.22.3"), (2, "3.24.0"), (5, "3.24.0")):
+            event, native = self.event(profile), [self.native(profile)]
+            with self.subTest(profile=profile):
+                self.assertTrue(hook_plan_evidence.aot_passed("aot_exception", event, native, flutter))
+                self.assertIsNone(hook_plan_evidence.target_receipt("aot_exception", native))
+        prefix = "DartPlantSemantic: target_id=13 "
+        lines = [line for line in _passing_lines()
+                 if not line.startswith(prefix) and '"name":"aot_exception"' not in line]
+        lines += [prefix + self.native(), _event(**self.event())]
+        analysis = analyze_logcat.analyze("\n".join(lines) + "\n", _metadata(),
+            expected_flutter="3.22.3", expected_dart="3.4.4", expected_test="all")
+        self.assertTrue(analysis.passed, [check for check in analysis.checks if not check.passed])
+        scope = analysis.fixture_coverage
+        self.assertTrue(scope.requested_scope_accepted)
+        self.assertFalse(scope.requested_scope_verified)
+        self.assertFalse(scope.full_scenario_set_verified)
+        self.assertEqual(1, scope.unsupported_scenarios)
+        self.assertEqual(scope.required_scenarios - 1, scope.verified_scenarios)
+        case = analysis.hook_plan_coverage["scenarios"]["aot_exception"]
+        self.assertEqual("unsupported", case["verification_state"])
+        self.assertFalse(case["behavior_verified"])
+        self.assertIsNone(case["target"])
+        self.assertTrue(analysis.hook_plan_coverage["scenarios"]["aot_live"]["behavior_verified"])
+        markdown = analyze_logcat._markdown(analysis)
+        self.assertIn("unsupported scenarios: 1", markdown)
+        self.assertIn("requested scope accepted by policy: yes", markdown)
+        self.assertIn("| aot_exception | unsupported |", markdown)
+
+        fn = analysis.hook_plan_coverage["functions"]["Global.semanticThrow"]["aot_exception"]
+        self.assertEqual([], fn["verified"])
+
+    def test_native_proof_cannot_coexist_with_old_family_unsupported(self) -> None:
+        prefix = "DartPlantSemantic: target_id=13 "
+        lines = [line for line in _passing_lines()
+                 if not line.startswith(prefix) and '"name":"aot_exception"' not in line]
+        lines += [prefix + self.native(), _event(**self.event()),
+                  prefix + "native_exit_metadata=1 proof=83 blocked=1444"]
+        analysis = analyze_logcat.analyze("\n".join(lines) + "\n", _metadata(),
+            expected_flutter="3.22.3", expected_dart="3.4.4", expected_test="all")
+        self.assertFalse(analysis.passed)
+        self.assertFalse(analysis.fixture_coverage.requested_scope_accepted)
+
+    def test_unexpected_absence_or_unproven_fallback_cannot_pass(self) -> None:
+        event, row = self.event(), self.native()
+        bad = [dict(event, native_profile_version=value) for value in (0, 3, 6, 7, True)]
+        bad += [dict(event, **{key: value}) for key, value in (
+            ("state", "pass"), ("dart_version", "3.12.1"), ("installed", True),
+            ("fallback", True), ("reason", "capture_failed"), ("unexpected", True),
+            ("baseline", False))]
+        for invalid in bad:
+            with self.subTest(event=invalid):
+                self.assertFalse(hook_plan_evidence.aot_passed("aot_exception", invalid, [row], "3.22.3"))
+        for native in ([], [row, row], [row, "target=semanticThrow install=0 handle=1"],
+                       [row.replace("fallback=0", "fallback=1")],
+                       [row.replace("profile_version=1", "profile_version=2")]):
+            with self.subTest(native=native):
+                self.assertFalse(hook_plan_evidence.aot_passed("aot_exception", event, native, "3.22.3"))
+        self.assertFalse(hook_plan_evidence.aot_passed("aot_exception", event, [row], "3.44.1"))
+        self.assertFalse(hook_plan_evidence.aot_passed("aot_returns", event, [row], "3.22.3"))
 
 
 if __name__ == "__main__":

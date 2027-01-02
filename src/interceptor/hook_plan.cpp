@@ -148,6 +148,126 @@ bool MissingArtifactEntry(DartPlantRuntime* runtime, const DartPlantMethod* meth
            !ambiguous;
 }
 
+bool NativeExceptionMetadataCurrent(DartPlantRuntime* runtime, const DartPlantMethod& method) {
+    const auto& evidence = method.native_exception_metadata;
+    if (!evidence || !ValidMethod(runtime, &method)) return false;
+    const auto& fn = *method.function;
+    const auto& owner = fn.owner;
+    const auto payload = fn.code_target->Payload();
+    const auto& group = dartplant::RuntimeIsolateGroup(runtime);
+    if (!group.live_snapshot_index) return false;
+    const dartplant::LiveFunctionExceptionSnapshot* current = nullptr;
+    for (const auto& candidate : group.live_snapshot_index->live_function_exceptions) {
+        if (candidate.runtime_generation != owner.runtime_generation ||
+            candidate.engine_incarnation_epoch != owner.engine_incarnation_epoch ||
+            candidate.isolate_group_incarnation_epoch != owner.isolate_group_incarnation_epoch ||
+            candidate.runtime_image_id != owner.image_id ||
+            candidate.runtime_image_incarnation_epoch != owner.image_incarnation_epoch ||
+            candidate.library_uri != method.record.library_uri ||
+            candidate.class_name != method.record.class_name ||
+            candidate.function_name != method.record.function_name)
+            continue;
+        // A retained installation snapshot cannot override a missing,
+        // ambiguous or semantically changed current VM directory observation.
+        if (current) return false;
+        current = &candidate;
+    }
+    if (!current || current->owner_class_id != evidence->owner_class_id ||
+        current->owner_function_index != evidence->owner_function_index ||
+        current->profile_version != evidence->profile_version ||
+        current->abi_key != evidence->abi_key ||
+        current->payload_start != evidence->payload_start ||
+        current->payload_size != evidence->payload_size ||
+        current->metadata.state != evidence->metadata.state ||
+        current->metadata.has_async_handler != evidence->metadata.has_async_handler ||
+        current->metadata.synchronous_roots_supported !=
+            evidence->metadata.synchronous_roots_supported ||
+        current->metadata.handler_roots != evidence->metadata.handler_roots ||
+        current->metadata.pc_relations.size() != evidence->metadata.pc_relations.size())
+        return false;
+    for (size_t i = 0; i < current->metadata.pc_relations.size(); ++i) {
+        const auto& left = current->metadata.pc_relations[i];
+        const auto& right = evidence->metadata.pc_relations[i];
+        if (left.pc_offset != right.pc_offset || left.try_index != right.try_index ||
+            left.yield_index != right.yield_index || left.kind != right.kind)
+            return false;
+    }
+    const auto* binding = group.capability_bindings.FindForOwner(
+        dartplant::vm_abi::kCapabilityExceptionMetadataLayout,
+        dartplant::RuntimeCapabilityOwner(runtime));
+    return binding && binding->bound() && binding->representative && payload &&
+           fn.source == dartplant::DartFunctionSource::kLiveVm && fn.live_observation_receipt &&
+           !fn.is_suspendable && !fn.code_target->IsShared() &&
+           evidence->runtime_generation == owner.runtime_generation &&
+           evidence->engine_incarnation_epoch == owner.engine_incarnation_epoch &&
+           evidence->isolate_group_incarnation_epoch == owner.isolate_group_incarnation_epoch &&
+           evidence->runtime_image_id == owner.image_id &&
+           evidence->runtime_image_incarnation_epoch == owner.image_incarnation_epoch &&
+           evidence->library_uri == method.record.library_uri &&
+           evidence->class_name == method.record.class_name &&
+           evidence->function_name == method.record.function_name &&
+           evidence->payload_start == payload->start &&
+           evidence->payload_size == payload->instructions_length &&
+           evidence->abi_key == dartplant::vm_abi::BuildCapabilityAbiKey(
+                                    *binding->representative,
+                                    dartplant::vm_abi::kCapabilityExceptionMetadataLayout) &&
+           evidence->metadata.synchronous_roots_supported &&
+           (evidence->metadata.state == dartplant::ExceptionMetadataState::kValid ||
+            evidence->metadata.state == dartplant::ExceptionMetadataState::kValidEmpty);
+}
+
+DartPlantStatus BindNativeExceptionMetadata(DartPlantRuntime* runtime, DartPlantMethod* method) {
+    if (method->native_exception_metadata) {
+        method->native_exception_metadata.reset();
+        method->handler_offsets.clear();
+    }
+    const auto& index = dartplant::RuntimeIsolateGroup(runtime).live_snapshot_index;
+    if (!index || method->function->is_suspendable ||
+        method->function->source != dartplant::DartFunctionSource::kLiveVm ||
+        method->function->code_target->IsShared())
+        return DARTPLANT_OK;
+    const auto& owner = method->function->owner;
+    const dartplant::LiveFunctionExceptionSnapshot* selected = nullptr;
+    for (const auto& evidence : index->live_function_exceptions) {
+        if (evidence.runtime_image_id != owner.image_id ||
+            evidence.runtime_image_incarnation_epoch != owner.image_incarnation_epoch ||
+            evidence.engine_incarnation_epoch != owner.engine_incarnation_epoch ||
+            evidence.isolate_group_incarnation_epoch != owner.isolate_group_incarnation_epoch ||
+            evidence.runtime_generation != owner.runtime_generation ||
+            evidence.library_uri != method->record.library_uri ||
+            evidence.class_name != method->record.class_name ||
+            evidence.function_name != method->record.function_name)
+            continue;
+        if (selected) return DARTPLANT_AMBIGUOUS_METHOD;
+        selected = &evidence;
+    }
+    if (!selected) return DARTPLANT_OK;
+    if (selected->metadata.state == dartplant::ExceptionMetadataState::kMalformed)
+        return DARTPLANT_PROFILE_MISMATCH;
+    if (!selected->metadata.synchronous_roots_supported) return DARTPLANT_OK;
+    const auto start = dartplant::MethodTarget(method);
+    const auto size = dartplant::MethodCodeSize(method);
+    if (start < selected->payload_start || start - selected->payload_start > UINT32_MAX)
+        return DARTPLANT_PROFILE_MISMATCH;
+    const auto offset = static_cast<uint32_t>(start - selected->payload_start);
+    std::vector<uint32_t> roots;
+    for (const auto root : selected->metadata.handler_roots) {
+        if (root <= offset || root - offset >= size) return DARTPLANT_OK;
+        roots.push_back(root - offset);
+    }
+    method->native_exception_metadata =
+        std::make_shared<const dartplant::LiveFunctionExceptionSnapshot>(*selected);
+    if (!NativeExceptionMetadataCurrent(runtime, *method)) {
+        method->native_exception_metadata.reset();
+        return DARTPLANT_PROFILE_MISMATCH;
+    }
+    method->handler_offsets = std::move(roots);
+    if (!method->handler_offsets.empty())
+        method->record.fingerprint = dartplant::FingerprintCodeWithManagedPatches(
+            reinterpret_cast<const void*>(start), size);
+    return DARTPLANT_OK;
+}
+
 }  // namespace
 
 extern "C" DartPlantStatus dartplant_runtime_build_hook_plan(DartPlantRuntime* runtime,
@@ -212,6 +332,8 @@ extern "C" DartPlantStatus dartplant_runtime_build_hook_plan(DartPlantRuntime* r
                 "hook plan entry family disagrees with the Function owner/payload");
             return DARTPLANT_PROFILE_MISMATCH;
         }
+        const auto exception_status = BindNativeExceptionMetadata(runtime, entry.get());
+        if (exception_status != DARTPLANT_OK) return exception_status;
         plan->entries[kind] = std::move(entry);
         coverage = DARTPLANT_COVERAGE_PROVEN;
     }
@@ -297,7 +419,7 @@ extern "C" DartPlantStatus dartplant_runtime_bind_hook_plan_exception_handlers(
     auto& entry = plan->entries[DARTPLANT_ENTRY_DEFAULT];
     if (plan->site || plan->coverage.requested_entry_mask != 1 ||
         plan->coverage.proven_entry_mask != 1 || !entry || !entry->handler_offsets.empty() ||
-        entry->function->is_suspendable)
+        entry->native_exception_metadata || entry->function->is_suspendable)
         return DARTPLANT_UNSUPPORTED_ABI;
     if (!ValidMethod(runtime, entry.get())) return DARTPLANT_RUNTIME_NOT_READY;
     if (entry->function->code_target->IsShared()) return DARTPLANT_SHARED_CODE_ENTRY;
@@ -411,6 +533,9 @@ extern "C" DartPlantStatus dartplant_runtime_install_hook_plan(DartPlantRuntime*
         for (auto& subscription : target.subscriptions) {
             const auto& method = subscription.method;
             if (!ValidMethod(runtime, method.get())) return DARTPLANT_RUNTIME_NOT_READY;
+            if (method->native_exception_metadata &&
+                !NativeExceptionMetadataCurrent(runtime, *method))
+                return DARTPLANT_PROFILE_MISMATCH;
             if (method->function->code_target->IsShared()) return DARTPLANT_SHARED_CODE_ENTRY;
             if (method->function->owner != first->function->owner ||
                 dartplant::MethodTarget(method.get()) != dartplant::MethodTarget(first.get()))
@@ -468,8 +593,13 @@ extern "C" DartPlantStatus dartplant_runtime_install_hook_plan(DartPlantRuntime*
         const auto address = dartplant::MethodTarget(method.get());
         const auto status = dartplant::CheckPlanTarget(address, binding, &target.existing);
         if (status != DARTPLANT_OK) return status;
+        if (target.existing && method->native_exception_metadata) {
+            const auto compatible = dartplant::CheckPlanReturnRoots(method.get());
+            if (compatible != DARTPLANT_OK) return compatible;
+        }
         if (!method->handler_offsets.empty()) {
-            if (target.existing) return DARTPLANT_ALREADY_HOOKED;
+            if (target.existing && !method->native_exception_metadata)
+                return DARTPLANT_ALREADY_HOOKED;
             if (dartplant::FingerprintCodeWithManagedPatches(
                     reinterpret_cast<const void*>(address),
                     dartplant::MethodCodeSize(method.get())) != method->record.fingerprint)
@@ -544,6 +674,8 @@ extern "C" DartPlantStatus dartplant_runtime_install_hook_plan(DartPlantRuntime*
             const auto& record = *listener->record;
             if (!record.active.load(std::memory_order_acquire) ||
                 !ValidMethod(runtime, record.requested_method.get()) ||
+                (record.requested_method->native_exception_metadata &&
+                 !NativeExceptionMetadataCurrent(runtime, *record.requested_method)) ||
                 record.requested_method->function->code_target->IsShared()) {
                 dartplant::SetLastError("hook plan target changed before publication");
                 status = DARTPLANT_RUNTIME_NOT_READY;
@@ -694,6 +826,173 @@ extern "C" DartPlantStatus dartplant_hook_handle_get_semantic_coverage(
         if (receipt.site_kind == DARTPLANT_SITE_INLINE_LEAF)
             receipt.inline_attribution = entries.inline_coverage;
     }
+    *out = receipt;
+    return DARTPLANT_OK;
+}
+
+extern "C" DartPlantStatus dartplant_runtime_get_function_completeness(
+    DartPlantRuntime* runtime, const DartPlantHookHandle* handle,
+    const DartPlantFunctionCompletenessRequest* request,
+    DartPlantFunctionCompletenessReceipt* out) {
+    constexpr uint32_t operations =
+        DARTPLANT_FUNCTION_OBSERVE | DARTPLANT_FUNCTION_TYPED_READ | DARTPLANT_FUNCTION_TYPED_WRITE;
+    if (!runtime || !handle || !request || !out || request->struct_size < sizeof(*request) ||
+        out->struct_size < sizeof(*out) || !request->operations ||
+        (request->operations & ~operations) || handle->listeners.empty())
+        return DARTPLANT_INVALID_ARGUMENT;
+    if (handle->site || !handle->dispatch_members.empty()) return DARTPLANT_UNSUPPORTED_ABI;
+    auto operation = dartplant::AcquireRuntimeOperation(runtime);
+    if (!operation) return DARTPLANT_RUNTIME_NOT_READY;
+    std::lock_guard lock(runtime->mutex);
+    const auto& first = handle->listeners.front()->record->requested_method;
+    if (!ValidMethod(runtime, first.get())) return DARTPLANT_PROFILE_MISMATCH;
+    for (const auto* listener : handle->listeners) {
+        const auto& method = listener->record->requested_method;
+        if (!ValidMethod(runtime, method.get()) ||
+            method->function->owner != first->function->owner ||
+            !dartplant::SameLogicalFunctionIdentity(method->function->identity,
+                                                    first->function->identity))
+            return DARTPLANT_PROFILE_MISMATCH;
+    }
+    DartPlantHookCoverageReceipt entries{};
+    entries.struct_size = sizeof(entries);
+    const auto status = dartplant_hook_handle_get_coverage(handle, &entries);
+    if (status != DARTPLANT_OK) return status;
+    DartPlantFunctionCompletenessReceipt receipt{};
+    receipt.struct_size = sizeof(receipt);
+    receipt.operations = request->operations;
+    receipt.required_proofs = ((1u << 10) - 1) | DARTPLANT_FUNCTION_PROOF_EXCEPTION_UNWIND;
+    const auto& owner = first->function->owner;
+    receipt.runtime_generation = owner.runtime_generation;
+    receipt.engine_incarnation_epoch = owner.engine_incarnation_epoch;
+    receipt.isolate_group_incarnation_epoch = owner.isolate_group_incarnation_epoch;
+    receipt.runtime_image_id = owner.image_id;
+    receipt.runtime_image_incarnation_epoch = owner.image_incarnation_epoch;
+    receipt.selected_entry = dartplant::MethodTarget(first.get());
+    receipt.sample_quiescent = dartplant_hook_handle_is_idle(handle);
+    // Report raw immutable availability independently from capability-checked
+    // proof promotion. The owner/name lookup cannot turn an unsupported or
+    // absent snapshot into a verified empty handler table.
+    const auto& index = dartplant::RuntimeIsolateGroup(runtime).live_snapshot_index;
+    const dartplant::LiveFunctionExceptionSnapshot* metadata = nullptr;
+    bool ambiguous_metadata = false;
+    if (index) {
+        for (const auto& candidate : index->live_function_exceptions) {
+            if (candidate.runtime_generation != owner.runtime_generation ||
+                candidate.engine_incarnation_epoch != owner.engine_incarnation_epoch ||
+                candidate.isolate_group_incarnation_epoch !=
+                    owner.isolate_group_incarnation_epoch ||
+                candidate.runtime_image_id != owner.image_id ||
+                candidate.runtime_image_incarnation_epoch != owner.image_incarnation_epoch ||
+                candidate.library_uri != first->record.library_uri ||
+                candidate.class_name != first->record.class_name ||
+                candidate.function_name != first->record.function_name)
+                continue;
+            if (metadata) ambiguous_metadata = true;
+            metadata = &candidate;
+        }
+    }
+    receipt.exception_metadata = DARTPLANT_EXCEPTION_METADATA_UNAVAILABLE;
+    if (ambiguous_metadata) {
+        receipt.exception_metadata = DARTPLANT_EXCEPTION_METADATA_AMBIGUOUS;
+    } else if (metadata) {
+        switch (metadata->metadata.state) {
+        case dartplant::ExceptionMetadataState::kUnavailable:
+            break;
+        case dartplant::ExceptionMetadataState::kValidEmpty:
+            receipt.exception_metadata = DARTPLANT_EXCEPTION_METADATA_VALID_EMPTY;
+            break;
+        case dartplant::ExceptionMetadataState::kValid:
+            receipt.exception_metadata = DARTPLANT_EXCEPTION_METADATA_VALID;
+            break;
+        case dartplant::ExceptionMetadataState::kUnsupported:
+            receipt.exception_metadata = DARTPLANT_EXCEPTION_METADATA_UNSUPPORTED;
+            break;
+        case dartplant::ExceptionMetadataState::kMalformed:
+            receipt.exception_metadata = DARTPLANT_EXCEPTION_METADATA_MALFORMED;
+            break;
+        }
+    }
+    receipt.proven_proofs = DARTPLANT_FUNCTION_PROOF_OWNER;
+    bool retained = true;
+    bool synchronous = true;
+    // Pairing is a per-Invocation token proof. HookRecord/bridge quiescence is
+    // a separate lifetime condition and can lag behind the final token close.
+    bool paired = true;
+    bool graph_closed = true;
+    bool native_roots = !ambiguous_metadata;
+    bool graphs_match_native_roots = !ambiguous_metadata;
+    for (const auto* listener : handle->listeners) {
+        const auto& function = *listener->record->requested_method->function;
+        retained &= function.source == dartplant::DartFunctionSource::kLiveVm &&
+                    function.live_observation_receipt && !function.code_target->IsShared();
+        synchronous &= !function.is_suspendable;
+        const auto entries_before = listener->record->entry_hits.load(std::memory_order_acquire);
+        const auto pairing = listener->record->invocation_pairing.Read();
+        const auto entries_after = listener->record->entry_hits.load(std::memory_order_acquire);
+        const auto terminal =
+            pairing.returned + pairing.skipped + pairing.unwound + pairing.abandoned;
+        paired &= entries_before == entries_after && pairing.started == entries_after &&
+                  terminal == pairing.started && pairing.Verified();
+        const auto& method = *listener->record->requested_method;
+        const auto& graph = listener->hook->exit_inventory;
+        graph_closed &= graph.graph_closed;
+        const bool current = NativeExceptionMetadataCurrent(runtime, method);
+        native_roots &= current;
+        if (!current) {
+            graphs_match_native_roots = false;
+            continue;
+        }
+        const auto start = dartplant::MethodTarget(&method);
+        const auto size = dartplant::MethodCodeSize(&method);
+        const auto& metadata = *method.native_exception_metadata;
+        bool roots_in_range =
+            start >= metadata.payload_start && start - metadata.payload_start <= UINT32_MAX;
+        const auto offset = start - metadata.payload_start;
+        const auto& handlers = metadata.metadata.handler_roots;
+        bool roots_match = graph.root_offsets.size() == handlers.size() + 1 &&
+                           !graph.root_offsets.empty() && graph.root_offsets.front() == 0;
+        // Native metadata roots are already sorted and deduplicated. Compare
+        // without allocating across this C diagnostic boundary.
+        for (size_t i = 0; i < handlers.size(); ++i) {
+            const auto root = handlers[i];
+            if (!roots_in_range || root <= offset || root - offset >= size) {
+                roots_in_range = false;
+                break;
+            }
+            roots_match &=
+                i + 1 < graph.root_offsets.size() && graph.root_offsets[i + 1] == root - offset;
+        }
+        native_roots &= roots_in_range;
+        graphs_match_native_roots &= roots_in_range && roots_match && graph.graph_closed &&
+                                     graph.code_start == start && graph.code_size == size;
+    }
+    receipt.supplied_root_graph_closed = graph_closed;
+    if (retained) receipt.proven_proofs |= DARTPLANT_FUNCTION_PROOF_RETAINED_IDENTITY;
+    if (entries.all_entries_covered && !handle->removed)
+        receipt.proven_proofs |= DARTPLANT_FUNCTION_PROOF_ENTRY_FAMILY;
+    if (request->operations == DARTPLANT_FUNCTION_OBSERVE)
+        receipt.not_applicable_proofs |= DARTPLANT_FUNCTION_PROOF_OPERATION_ABI;
+    if (synchronous) {
+        receipt.not_applicable_proofs |= DARTPLANT_FUNCTION_PROOF_CONTINUATION;
+        if (paired) receipt.proven_proofs |= DARTPLANT_FUNCTION_PROOF_INVOCATION_PAIRING;
+    }
+    if (native_roots)
+        receipt.proven_proofs |=
+            DARTPLANT_FUNCTION_PROOF_CODE_RANGE | DARTPLANT_FUNCTION_PROOF_HANDLER_ROOTS;
+    // A graph over one supplied entry is not the complete Function root set.
+    // Reused physical hooks must match the exact current native root inventory;
+    // adding native metadata later cannot upgrade an older, narrower graph.
+    if (native_roots && graphs_match_native_roots && entries.all_entries_covered &&
+        !handle->removed)
+        receipt.proven_proofs |=
+            DARTPLANT_FUNCTION_PROOF_ENTRY_ROOTS | DARTPLANT_FUNCTION_PROOF_EXIT_INVENTORY;
+    // Handler roots describe the in-body CFG. They do not prove that every
+    // exceptional escape is paired through the runtime unwind bridge. Keep
+    // that independent obligation blocked until its complete receipt exists.
+    receipt.blocked_proofs =
+        receipt.required_proofs & ~(receipt.proven_proofs | receipt.not_applicable_proofs);
+    receipt.complete = receipt.blocked_proofs == 0;
     *out = receipt;
     return DARTPLANT_OK;
 }

@@ -3152,13 +3152,129 @@ DartPlantStatus VisitLiveVmFunctionsForImages(const DartPlantLiveVmContext& cont
     return DARTPLANT_OK;
 }
 
+namespace {
+void CaptureFunctionExceptionMetadata(const ProcessMemoryReader& reader,
+                                      const DartPlantLiveVmContext& context,
+                                      const RuntimeProfileRecord* profile,
+                                      LiveVmFunctionSnapshotRecord* record) {
+    if (!profile || profile->exception_metadata.encoding != 1) return;
+    const auto& vm = profile->live_vm;
+    const auto& layout = profile->exception_metadata;
+    record->exception_metadata_profile_version = vm.profile_version;
+    record->exception_metadata_abi_key =
+        vm_abi::BuildCapabilityAbiKey(*profile, vm_abi::kCapabilityExceptionMetadataLayout);
+    auto fail = [&](ExceptionMetadataState state) {
+        record->exception_metadata = {};
+        record->exception_metadata.state = state;
+    };
+    // This independent capability must corroborate the enumerator's exact
+    // retained Function/Code/body relationship before consuming either table.
+    uint64_t code = 0, owner = 0, normal_entry = 0, mono_entry = 0;
+    uint32_t size = 0;
+    if (!RequireCid(reader, vm, record->function.function, vm.cid_function) ||
+        !ReadCompressedObject(reader, Untag(vm, record->function.function), vm,
+                              vm.function_code_offset, context.heap_base, &code) ||
+        code != record->function.code || !RequireCid(reader, vm, code, vm.cid_code) ||
+        !reader.Read(Untag(vm, code) + vm.code_owner_offset, &owner) ||
+        owner != record->function.function ||
+        !reader.Read(Untag(vm, code) + vm.code_entry_point_offset, &normal_entry) ||
+        !reader.Read(Untag(vm, code) + vm.code_monomorphic_entry_point_offset, &mono_entry) ||
+        !reader.Read(Untag(vm, code) + vm.code_instructions_length_offset, &size) ||
+        normal_entry != record->function.code_entry_point || size != record->function.code_size) {
+        fail(ExceptionMetadataState::kUnavailable);
+        return;
+    }
+    AotCodePayloadRange range;
+    if (!ComputeAotCodePayloadRange(vm.profile_version, normal_entry, mono_entry,
+                                    static_cast<uint32_t>(size), &range) ||
+        range.end <= range.start || range.end - range.start > UINT32_MAX) {
+        fail(ExceptionMetadataState::kMalformed);
+        return;
+    }
+    record->exception_payload_start = range.start;
+    record->exception_payload_size = static_cast<uint32_t>(range.end - range.start);
+    uint64_t handlers = 0, descriptors = 0;
+    if (!reader.Read(Untag(vm, code) + layout.code_exception_handlers, &handlers) ||
+        !reader.Read(Untag(vm, code) + layout.code_pc_descriptors, &descriptors)) {
+        fail(ExceptionMetadataState::kUnavailable);
+        return;
+    }
+    if (!RequireCid(reader, vm, handlers, layout.handlers_cid) ||
+        !RequireCid(reader, vm, descriptors, layout.descriptors_cid)) {
+        fail(ExceptionMetadataState::kMalformed);
+        return;
+    }
+    uint32_t packed = 0;
+    uint64_t descriptor_bytes = 0;
+    if (!reader.Read(Untag(vm, handlers) + layout.handlers_packed_fields, &packed) ||
+        !reader.Read(Untag(vm, descriptors) + layout.descriptors_length, &descriptor_bytes)) {
+        fail(ExceptionMetadataState::kUnavailable);
+        return;
+    }
+    const uint32_t count = packed >> 1;
+    // Per-Function capture is bounded before allocating from hostile lengths.
+    constexpr uint32_t kMaxHandlers = 4096;
+    constexpr uint32_t kMaxDescriptorBytes = 65536;
+    if (count > kMaxHandlers || descriptor_bytes > kMaxDescriptorBytes ||
+        layout.handler_stride != 12) {
+        fail(ExceptionMetadataState::kUnsupported);
+        return;
+    }
+    if (count) {
+        uint64_t types = 0, types_count = 0;
+        if (!ReadCompressedObject(reader, Untag(vm, handlers), vm, layout.handlers_handled_types,
+                                  context.heap_base, &types) ||
+            !ReadArrayLength(reader, vm, types, &types_count) || types_count != count) {
+            fail(ExceptionMetadataState::kMalformed);
+            return;
+        }
+    }
+    std::vector<ExceptionHandlerValue> values;
+    values.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto address =
+            Untag(vm, handlers) + layout.handlers_data + uint64_t{i} * layout.handler_stride;
+        ExceptionHandlerValue value;
+        int16_t outer = 0;
+        if (!reader.Read(address + layout.handler_pc, &value.pc_offset) ||
+            !reader.Read(address + layout.handler_outer_try, &outer) ||
+            !reader.Read(address + layout.handler_needs_stacktrace, &value.needs_stacktrace) ||
+            !reader.Read(address + layout.handler_has_catch_all, &value.has_catch_all) ||
+            !reader.Read(address + layout.handler_is_generated, &value.is_generated)) {
+            fail(ExceptionMetadataState::kUnavailable);
+            return;
+        }
+        value.outer_try_index = outer;
+        values.push_back(value);
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(descriptor_bytes));
+    if (!bytes.empty() && !reader.ReadBytes(Untag(vm, descriptors) + layout.descriptors_data,
+                                            bytes.data(), bytes.size())) {
+        fail(ExceptionMetadataState::kUnavailable);
+        return;
+    }
+    ExceptionMetadataInput input;
+    input.encoding = ExceptionDescriptorEncoding::kDart312ProductArm64;
+    input.handlers_available = true;
+    input.descriptors_available = true;
+    input.has_async_handler = (packed & 1) != 0;
+    input.code_payload_size = record->exception_payload_size;
+    input.analysis_size = record->exception_payload_size;
+    input.handlers = values;
+    input.descriptors = bytes;
+    input.work_budget = 262144;
+    record->exception_metadata = ValidateExceptionMetadata(input);
+}
+}  // namespace
+
 DartPlantStatus CollectLiveVmFunctionSnapshotRecordsForImages(
     const DartPlantLiveVmContext& context, std::span<const LiveVmInstructionImage> images,
     const RuntimeProfileRecord& live_index_profile,
     const RuntimeProfileRecord& function_type_profile,
     const RuntimeProfileRecord* deferred_profile_record, DartPlantVmAdapter* observation_adapter,
     const void* observation_lease, std::vector<LiveVmFunctionSnapshotRecord>* out_records,
-    DartPlantLiveVmFunctionIndexInfo* out_info) {
+    DartPlantLiveVmFunctionIndexInfo* out_info,
+    const RuntimeProfileRecord* exception_metadata_profile) {
     if (out_records == nullptr || out_info == nullptr) {
         SetLastError("live VM semantic snapshot collector arguments are invalid");
         return DARTPLANT_INVALID_ARGUMENT;
@@ -3233,6 +3349,7 @@ DartPlantStatus CollectLiveVmFunctionSnapshotRecordsForImages(
     for (const auto& collected : functions) {
         LiveVmFunctionSnapshotRecord record{};
         record.function = collected.info;
+        CaptureFunctionExceptionMetadata(*reader, context, exception_metadata_profile, &record);
         record.signature.struct_size = sizeof(record.signature);
         if (ReadLiveVmFunctionSemanticsWithReader(
                 *reader, context, function_type_profile, collected.info.function, &record.signature,
@@ -3277,7 +3394,8 @@ DartPlantStatus CollectLiveVmDeferredFunctionSnapshotRecordsForImages(
     const RuntimeProfileRecord& function_type_profile, const RuntimeProfileRecord& deferred_profile,
     DartPlantVmAdapter* observation_adapter, const void* observation_lease,
     std::vector<LiveVmFunctionSnapshotRecord>* out_records,
-    DartPlantLiveVmFunctionIndexInfo* out_info) {
+    DartPlantLiveVmFunctionIndexInfo* out_info,
+    const RuntimeProfileRecord* exception_metadata_profile) {
     if (out_records == nullptr || out_info == nullptr || target_runtime_image_ids.empty()) {
         SetLastError("deferred live VM semantic delta arguments are invalid");
         return DARTPLANT_INVALID_ARGUMENT;
@@ -3445,6 +3563,7 @@ DartPlantStatus CollectLiveVmDeferredFunctionSnapshotRecordsForImages(
         }
         LiveVmFunctionSnapshotRecord record{};
         record.function = collected.info;
+        CaptureFunctionExceptionMetadata(*reader, context, exception_metadata_profile, &record);
         record.signature.struct_size = sizeof(record.signature);
         if (ReadLiveVmFunctionSemanticsWithReader(
                 *reader, context, function_type_profile, collected.info.function, &record.signature,

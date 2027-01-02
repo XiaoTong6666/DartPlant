@@ -433,6 +433,9 @@ typedef struct DartPlantExceptionHandlerEvidence {
 
 // Configure once before installation. Handler-only return paths require
 // additional CFG roots. An existing trampoline cannot be upgraded in place.
+// Legacy optional compiler input: plans with native exception metadata reject
+// this overlay, including verified-empty tables. Live plans bind native roots
+// automatically and do not require this call or compiler materials.
 DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_bind_hook_plan_exception_handlers(
     DartPlantRuntime* runtime, DartPlantHookPlan* plan,
     const DartPlantExceptionHandlerEvidence* evidence);
@@ -470,6 +473,88 @@ typedef struct DartPlantSemanticCoverageReceipt {
     DartPlantEntryCoverage inline_attribution;
     DartPlantEntryCoverage eliminated_boundary_coverage;
 } DartPlantSemanticCoverageReceipt;
+
+// Independent, conservative completeness diagnostic. This does not change the
+// meaning or ABI of SemanticCoverageReceipt. Query a single subscription and
+// serialize the call with mutation/release. Sampling is not atomic with live
+// dispatch; use an idle Handle for a final coherent count. Counts alone never
+// establish a static exit inventory. The scope is a retained Function in an
+// existing APK; source instances eliminated by compilation are outside this
+// contract.
+
+typedef enum DartPlantFunctionOperation {
+    DARTPLANT_FUNCTION_OBSERVE = 1u << 0,
+    DARTPLANT_FUNCTION_TYPED_READ = 1u << 1,
+    DARTPLANT_FUNCTION_TYPED_WRITE = 1u << 2,
+} DartPlantFunctionOperation;
+
+typedef enum DartPlantFunctionProof {
+    DARTPLANT_FUNCTION_PROOF_OWNER = 1u << 0,
+    DARTPLANT_FUNCTION_PROOF_RETAINED_IDENTITY = 1u << 1,
+    DARTPLANT_FUNCTION_PROOF_ENTRY_FAMILY = 1u << 2,
+    DARTPLANT_FUNCTION_PROOF_OPERATION_ABI = 1u << 3,
+    DARTPLANT_FUNCTION_PROOF_CODE_RANGE = 1u << 4,
+    DARTPLANT_FUNCTION_PROOF_ENTRY_ROOTS = 1u << 5,
+    DARTPLANT_FUNCTION_PROOF_HANDLER_ROOTS = 1u << 6,
+    DARTPLANT_FUNCTION_PROOF_EXIT_INVENTORY = 1u << 7,
+    DARTPLANT_FUNCTION_PROOF_INVOCATION_PAIRING = 1u << 8,
+    DARTPLANT_FUNCTION_PROOF_CONTINUATION = 1u << 9,
+    DARTPLANT_FUNCTION_PROOF_EXCEPTION_UNWIND = 1u << 10,
+} DartPlantFunctionProof;
+
+// Availability describes copied VM metadata, not installation or exception
+// completeness. Unsupported and unavailable must never be reported as empty.
+typedef enum DartPlantExceptionMetadataAvailability {
+    DARTPLANT_EXCEPTION_METADATA_UNAVAILABLE = 0,
+    DARTPLANT_EXCEPTION_METADATA_VALID_EMPTY = 1,
+    DARTPLANT_EXCEPTION_METADATA_VALID = 2,
+    DARTPLANT_EXCEPTION_METADATA_UNSUPPORTED = 3,
+    DARTPLANT_EXCEPTION_METADATA_MALFORMED = 4,
+    DARTPLANT_EXCEPTION_METADATA_AMBIGUOUS = 5,
+} DartPlantExceptionMetadataAvailability;
+
+typedef struct DartPlantFunctionCompletenessRequest {
+    uint32_t struct_size;
+    uint32_t operations;
+} DartPlantFunctionCompletenessRequest;
+
+typedef struct DartPlantFunctionCompletenessReceipt {
+    uint32_t struct_size;
+    uint32_t operations;
+    uint32_t required_proofs;
+    uint32_t proven_proofs;
+    uint32_t not_applicable_proofs;
+    uint32_t blocked_proofs;
+    DartPlantExceptionMetadataAvailability exception_metadata;
+    uint64_t runtime_generation;
+    uint64_t engine_incarnation_epoch;
+    uint64_t isolate_group_incarnation_epoch;
+    uint64_t runtime_image_id;
+    uint64_t runtime_image_incarnation_epoch;
+    // Diagnostic address only, not a durable identity or cross-owner token.
+    uintptr_t selected_entry;
+    // CFG closure only for supplied roots, not proof that VM roots are complete.
+    uint8_t supplied_root_graph_closed;
+    uint8_t complete;
+    // Appended after complete to preserve its existing public ABI offset.
+    // This is a Handle-level idle observation at its own sampling instant. It
+    // is not atomic with the other receipt fields and does not prove that every
+    // physical Hook or Bridge is quiescent. Zero-initialize the receipt before
+    // calling: an older library may leave this appended byte untouched, and
+    // zero deliberately makes no positive quiescence claim.
+    uint8_t sample_quiescent;
+} DartPlantFunctionCompletenessReceipt;
+
+// Only single-Function entry subscriptions are accepted; Site Plans and
+// cross-Function Target Sets have a different proof domain. Missing retained
+// identity is an explicit blocker; a stale owner is rejected. A successful
+// query may return complete=0 with explicit blockers.
+// Typed-read/write operation proofs remain blocked until operation/phase/GC
+// evidence is independently available; a call layout alone is insufficient.
+DARTPLANT_EXPORT DartPlantStatus dartplant_runtime_get_function_completeness(
+    DartPlantRuntime* runtime, const DartPlantHookHandle* handle,
+    const DartPlantFunctionCompletenessRequest* request,
+    DartPlantFunctionCompletenessReceipt* out_receipt);
 
 // Additive detail API. Target indices match the entry coverage receipt. Sample
 // after quiescence for consistent totals. Caller PCs are observed LRs only,

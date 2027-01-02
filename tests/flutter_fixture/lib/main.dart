@@ -2669,7 +2669,7 @@ Future<void> main() async {
       if (wants(name)) await _runBehaviorProbe(name);
     }
     for (final name in semanticProbeLabels.keys) {
-      if (wants(name)) runSemanticProbe(name, _ciScenario);
+      if (wants(name)) await runSemanticProbe(name, _ciScenario);
     }
 
     final p6BaselineInt64 = verifiedAbiInt64(100000000, 7);

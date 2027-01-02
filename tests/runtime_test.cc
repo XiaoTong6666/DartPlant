@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
 #include <span>
 #include <string>
@@ -13111,3 +13112,381 @@ TEST_CASE(DispatchSyntheticEnterFreezesLrAndThreadBeforePublicMutation) {
 }
 
 #endif
+
+TEST_CASE(HookPlanUsesNativeHandlerRootsWithoutCompilerMaterials) {
+    for (const bool empty : {false, true}) {
+        // Entry branches over a handler-only RET to the ordinary RET. The
+        // live metadata, not a compiler descriptor, must add the skipped root.
+        std::array<uint32_t, 8> code{0x14000002U, 0xd65f03c0U, 0xd65f03c0U, 0xd503201fU,
+                                     0xd503201fU, 0xd503201fU, 0xd503201fU, 0xd503201fU};
+        PlanFixture fixture({0, 0, 0, 0}, 1, code);
+        auto& group = dartplant::RuntimeIsolateGroup(fixture.runtime);
+        EXPECT_TRUE(group.abi_evidence.empty());
+        EXPECT_FALSE(group.artifact_snapshot_index.has_value());
+        const dartplant::RuntimeProfileRecord* profile = nullptr;
+        for (size_t i = 0; i < dartplant::RuntimeProfileCount(); ++i) {
+            const auto& candidate = dartplant::RuntimeProfiles()[i];
+            if (candidate.exception_metadata.encoding) profile = &candidate;
+        }
+        EXPECT_TRUE(profile != nullptr);
+        dartplant::vm_abi::AbiCandidateSet candidates{};
+        candidates.profiles = {profile};
+        candidates.representative = profile;
+        const auto selection = dartplant::vm_abi::SelectCapabilityAbiSet(
+            candidates, dartplant::vm_abi::kCapabilityExceptionMetadataLayout, {true});
+        EXPECT_TRUE(group.capability_bindings.Bind(
+            dartplant::vm_abi::kCapabilityExceptionMetadataLayout, selection));
+        const auto& owner = fixture.method->function->owner;
+        group.capability_bindings.StampOwner({owner.runtime_generation,
+                                              owner.engine_incarnation_epoch,
+                                              owner.isolate_group_incarnation_epoch});
+        dartplant::LiveFunctionExceptionSnapshot native{};
+        native.runtime_generation = owner.runtime_generation;
+        native.engine_incarnation_epoch = owner.engine_incarnation_epoch;
+        native.isolate_group_incarnation_epoch = owner.isolate_group_incarnation_epoch;
+        native.runtime_image_id = owner.image_id;
+        native.runtime_image_incarnation_epoch = owner.image_incarnation_epoch;
+        native.library_uri = fixture.method->record.library_uri;
+        native.class_name = fixture.method->record.class_name;
+        native.function_name = fixture.method->record.function_name;
+        native.payload_start = dartplant::MethodTarget(fixture.method);
+        native.payload_size = sizeof(code);
+        native.abi_key = dartplant::vm_abi::BuildCapabilityAbiKey(
+            *profile, dartplant::vm_abi::kCapabilityExceptionMetadataLayout);
+        native.metadata.state = empty ? dartplant::ExceptionMetadataState::kValidEmpty
+                                      : dartplant::ExceptionMetadataState::kValid;
+        native.metadata.synchronous_roots_supported = true;
+        if (!empty) native.metadata.handler_roots = {4};
+        auto& snapshots = group.live_snapshot_index->live_function_exceptions;
+        snapshots.push_back(native);
+        EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_build_hook_plan(fixture.runtime, fixture.method,
+                                                                  1, &fixture.plan));
+        const auto& entry = fixture.plan->entries[0];
+        EXPECT_TRUE(entry->native_exception_metadata != nullptr);
+        EXPECT_TRUE(entry->handler_offsets == native.metadata.handler_roots);
+        EXPECT_TRUE(fixture.method->handler_offsets.empty());
+        auto payload = entry->function->code_target->Payload();
+        payload->pristine_bytes.resize(sizeof(code));
+        std::memcpy(payload->pristine_bytes.data(), code.data(), sizeof(code));
+        DartPlantHook physical;
+        physical.code_target = entry->function->code_target;
+        physical.method_storage = std::make_unique<DartPlantMethod>(*entry);
+        std::vector<dartplant::Arm64ReturnPatch> returns;
+        {
+            std::lock_guard lock(dartplant::State().mutex);
+            EXPECT_TRUE(dartplant::PrepareArm64ReturnGraph(&physical, &returns));
+        }
+        EXPECT_EQ(empty ? 1U : 2U, returns.size());
+        EXPECT_EQ(empty ? 1U : 2U, physical.exit_inventory.root_count);
+        const auto& image = *group.image_set.Root();
+        const auto fingerprint = dartplant::FingerprintCode(code.data(), sizeof(code));
+        const uint32_t offset = 4;
+        const DartPlantExceptionHandlerEvidence overlay{sizeof(overlay),
+                                                        image.snapshot.module_build_id.c_str(),
+                                                        image.snapshot.snapshot_hash.c_str(),
+                                                        native.library_uri.c_str(),
+                                                        native.class_name.c_str(),
+                                                        native.function_name.c_str(),
+                                                        0x1000,
+                                                        sizeof(code),
+                                                        fingerprint.c_str(),
+                                                        &offset,
+                                                        1};
+        // Even a verified-empty native table must not accept a compiler
+        // overlay that silently creates an additional handler root.
+        EXPECT_EQ(DARTPLANT_UNSUPPORTED_ABI, dartplant_runtime_bind_hook_plan_exception_handlers(
+                                                 fixture.runtime, fixture.plan, &overlay));
+        EXPECT_TRUE(entry->handler_offsets == native.metadata.handler_roots);
+        dartplant_release_hook_plan(fixture.plan);
+        fixture.plan = nullptr;
+        snapshots.front().metadata.state = dartplant::ExceptionMetadataState::kMalformed;
+        EXPECT_EQ(
+            DARTPLANT_PROFILE_MISMATCH,
+            dartplant_runtime_build_hook_plan(fixture.runtime, fixture.method, 1, &fixture.plan));
+        EXPECT_EQ(nullptr, fixture.plan);
+        snapshots.front() = native;
+        snapshots.push_back(native);
+        EXPECT_EQ(
+            DARTPLANT_AMBIGUOUS_METHOD,
+            dartplant_runtime_build_hook_plan(fixture.runtime, fixture.method, 1, &fixture.plan));
+        EXPECT_EQ(nullptr, fixture.plan);
+    }
+}
+
+TEST_CASE(FunctionCompletenessKeepsStaticObligationsSeparateFromCounts) {
+    EXPECT_EQ(81u, offsetof(DartPlantFunctionCompletenessReceipt, complete));
+    EXPECT_EQ(82u, offsetof(DartPlantFunctionCompletenessReceipt, sample_quiescent));
+    EXPECT_EQ(88u, sizeof(DartPlantFunctionCompletenessReceipt));
+    PlanFixture fixture({0, 0, 0, 0});
+    fixture.Build();
+    fixture.ExistingTargets();
+    DartPlantHookHandle* handle = nullptr;
+    EXPECT_EQ(DARTPLANT_OK,
+              dartplant_runtime_install_hook_plan(fixture.runtime, fixture.plan, &fixture.options,
+                                                  DARTPLANT_HOOK_REQUIRE_ALL_PROVEN, &handle));
+    DartPlantFunctionCompletenessRequest request{sizeof(request), DARTPLANT_FUNCTION_OBSERVE};
+    DartPlantFunctionCompletenessReceipt receipt{};
+    receipt.struct_size = sizeof(receipt);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                        &request, &receipt));
+    EXPECT_FALSE(receipt.complete);
+    EXPECT_TRUE(receipt.proven_proofs & DARTPLANT_FUNCTION_PROOF_OWNER);
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_RETAINED_IDENTITY);
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_HANDLER_ROOTS);
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_EXIT_INVENTORY);
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_INVOCATION_PAIRING);
+    EXPECT_TRUE(receipt.not_applicable_proofs & DARTPLANT_FUNCTION_PROOF_CONTINUATION);
+    auto& listener = *handle->listeners.front()->record;
+    listener.entry_hits = 1;
+    listener.leave_count = 1;
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                        &request, &receipt));
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_INVOCATION_PAIRING);
+    listener.entry_hits = 0;
+    listener.leave_count = 0;
+    DartPlantArm64Context context{};
+    context.x[15] = 0x1000;
+    context.x[29] = 0x1200;
+    context.x[30] = 0x1400;
+    EXPECT_TRUE(dartplant_arm64_dispatch_enter(&context, fixture.hooks.front()).original !=
+                nullptr);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                        &request, &receipt));
+    EXPECT_FALSE(receipt.sample_quiescent);
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_INVOCATION_PAIRING);
+    EXPECT_TRUE(dartplant_arm64_dispatch_leave_from_tls(9, 0, 0).context != nullptr);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                        &request, &receipt));
+    EXPECT_TRUE(receipt.sample_quiescent);
+    EXPECT_TRUE(receipt.proven_proofs & DARTPLANT_FUNCTION_PROOF_INVOCATION_PAIRING);
+    EXPECT_FALSE(receipt.complete);
+    request.operations |= DARTPLANT_FUNCTION_TYPED_READ;
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                        &request, &receipt));
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_OPERATION_ABI);
+    request.operations = 0;
+    EXPECT_EQ(DARTPLANT_INVALID_ARGUMENT, dartplant_runtime_get_function_completeness(
+                                              fixture.runtime, handle, &request, &receipt));
+    request.operations = DARTPLANT_FUNCTION_OBSERVE;
+    request.struct_size = 0;
+    EXPECT_EQ(DARTPLANT_INVALID_ARGUMENT, dartplant_runtime_get_function_completeness(
+                                              fixture.runtime, handle, &request, &receipt));
+    request.struct_size = sizeof(request);
+    auto& owner = handle->listeners.front()->record->requested_method->function->owner;
+    ++owner.image_incarnation_epoch;
+    EXPECT_EQ(DARTPLANT_PROFILE_MISMATCH, dartplant_runtime_get_function_completeness(
+                                              fixture.runtime, handle, &request, &receipt));
+    EXPECT_EQ(DARTPLANT_OK, dartplant_unhook_handle(handle));
+    dartplant_release_hook_handle(handle);
+}
+
+TEST_CASE(FunctionCompletenessRequiresNativeRootsToMatchTheInstalledGraph) {
+    PlanFixture fixture({0, 0, 0, 0});
+    fixture.Build();
+    fixture.ExistingTargets();
+    DartPlantHookHandle* handle = nullptr;
+    EXPECT_EQ(DARTPLANT_OK,
+              dartplant_runtime_install_hook_plan(fixture.runtime, fixture.plan, &fixture.options,
+                                                  DARTPLANT_HOOK_REQUIRE_ALL_PROVEN, &handle));
+    auto& method = *handle->listeners.front()->record->requested_method;
+    auto& function = *method.function;
+    function.source = dartplant::DartFunctionSource::kLiveVm;
+    function.live_observation_receipt = true;
+    const auto& owner = function.owner;
+    const dartplant::RuntimeProfileRecord* profile = nullptr;
+    for (size_t i = 0; i < dartplant::RuntimeProfileCount(); ++i) {
+        const auto& candidate = dartplant::RuntimeProfiles()[i];
+        if (candidate.exception_metadata.encoding != 0) profile = &candidate;
+    }
+    EXPECT_TRUE(profile != nullptr);
+    dartplant::vm_abi::AbiCandidateSet candidates{};
+    candidates.profiles = {profile};
+    candidates.representative = profile;
+    const auto selection = dartplant::vm_abi::SelectCapabilityAbiSet(
+        candidates, dartplant::vm_abi::kCapabilityExceptionMetadataLayout, {true});
+    auto& bindings = dartplant::RuntimeIsolateGroup(fixture.runtime).capability_bindings;
+    EXPECT_TRUE(bindings.Bind(dartplant::vm_abi::kCapabilityExceptionMetadataLayout, selection));
+    bindings.StampOwner({owner.runtime_generation, owner.engine_incarnation_epoch,
+                         owner.isolate_group_incarnation_epoch});
+    auto native = std::make_shared<dartplant::LiveFunctionExceptionSnapshot>();
+    native->runtime_generation = owner.runtime_generation;
+    native->engine_incarnation_epoch = owner.engine_incarnation_epoch;
+    native->isolate_group_incarnation_epoch = owner.isolate_group_incarnation_epoch;
+    native->runtime_image_id = owner.image_id;
+    native->runtime_image_incarnation_epoch = owner.image_incarnation_epoch;
+    native->library_uri = method.record.library_uri;
+    native->class_name = method.record.class_name;
+    native->function_name = method.record.function_name;
+    native->payload_start = function.code_target->Payload()->start;
+    native->payload_size = function.code_target->Payload()->instructions_length;
+    native->abi_key = dartplant::vm_abi::BuildCapabilityAbiKey(
+        *profile, dartplant::vm_abi::kCapabilityExceptionMetadataLayout);
+    native->metadata.state = dartplant::ExceptionMetadataState::kValid;
+    native->metadata.synchronous_roots_supported = true;
+    native->metadata.handler_roots = {4};
+    method.native_exception_metadata = native;
+    auto& graph = handle->listeners.front()->hook->exit_inventory;
+    graph.graph_closed = true;
+    graph.code_start = dartplant::MethodTarget(&method);
+    graph.code_size = dartplant::MethodCodeSize(&method);
+    graph.root_offsets = {0};
+    DartPlantFunctionCompletenessRequest request{sizeof(request), DARTPLANT_FUNCTION_OBSERVE};
+    DartPlantFunctionCompletenessReceipt receipt{};
+    receipt.struct_size = sizeof(receipt);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                        &request, &receipt));
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_HANDLER_ROOTS);
+    EXPECT_EQ(DARTPLANT_EXCEPTION_METADATA_UNAVAILABLE, receipt.exception_metadata);
+    auto& snapshots = dartplant::RuntimeIsolateGroup(fixture.runtime)
+                          .live_snapshot_index->live_function_exceptions;
+    snapshots.push_back(*native);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                        &request, &receipt));
+    EXPECT_EQ(DARTPLANT_EXCEPTION_METADATA_VALID, receipt.exception_metadata);
+    EXPECT_TRUE(receipt.proven_proofs & DARTPLANT_FUNCTION_PROOF_HANDLER_ROOTS);
+    snapshots.push_back(*native);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                        &request, &receipt));
+    EXPECT_EQ(DARTPLANT_EXCEPTION_METADATA_AMBIGUOUS, receipt.exception_metadata);
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_HANDLER_ROOTS);
+    snapshots.pop_back();
+    snapshots.front().metadata.state = dartplant::ExceptionMetadataState::kUnsupported;
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                        &request, &receipt));
+    EXPECT_EQ(DARTPLANT_EXCEPTION_METADATA_UNSUPPORTED, receipt.exception_metadata);
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_HANDLER_ROOTS);
+    snapshots.front().metadata.state = dartplant::ExceptionMetadataState::kValidEmpty;
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                        &request, &receipt));
+    EXPECT_EQ(DARTPLANT_EXCEPTION_METADATA_VALID_EMPTY, receipt.exception_metadata);
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_EXCEPTION_UNWIND);
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_EXIT_INVENTORY);
+    EXPECT_TRUE(receipt.supplied_root_graph_closed);
+    graph.root_offsets = {0, 4};
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                        &request, &receipt));
+    // A current verified-empty table cannot justify an installation's older
+    // nonempty handler roots, even when that old graph is internally closed.
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_HANDLER_ROOTS);
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_EXIT_INVENTORY);
+    snapshots.front() = *native;
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                        &request, &receipt));
+    EXPECT_TRUE(receipt.proven_proofs & DARTPLANT_FUNCTION_PROOF_EXIT_INVENTORY);
+    EXPECT_FALSE(receipt.complete);
+    const auto expect_changed_snapshot_blocked = [&] {
+        EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                            &request, &receipt));
+        EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_HANDLER_ROOTS);
+        EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_EXIT_INVENTORY);
+        snapshots.front() = *native;
+    };
+    ++snapshots.front().owner_class_id;
+    expect_changed_snapshot_blocked();
+    --snapshots.front().owner_function_index;
+    expect_changed_snapshot_blocked();
+    ++snapshots.front().profile_version;
+    expect_changed_snapshot_blocked();
+    snapshots.front().abi_key = "different-current-abi";
+    expect_changed_snapshot_blocked();
+    ++snapshots.front().payload_start;
+    expect_changed_snapshot_blocked();
+    --snapshots.front().payload_size;
+    expect_changed_snapshot_blocked();
+    snapshots.front().metadata.has_async_handler = true;
+    expect_changed_snapshot_blocked();
+    snapshots.front().metadata.synchronous_roots_supported = false;
+    expect_changed_snapshot_blocked();
+    snapshots.front().metadata.handler_roots = {8};
+    expect_changed_snapshot_blocked();
+    snapshots.front().metadata.pc_relations.push_back({4, 0, -1, 1});
+    expect_changed_snapshot_blocked();
+    // Same count with changed PC / try / yield / kind must also revoke proof.
+    native->metadata.pc_relations.push_back({4, 0, -1, 1});
+    snapshots.front() = *native;
+    for (const unsigned field : {0u, 1u, 2u, 3u}) {
+        auto& relation = snapshots.front().metadata.pc_relations.front();
+        if (field == 0) ++relation.pc_offset;
+        if (field == 1) ++relation.try_index;
+        if (field == 2) ++relation.yield_index;
+        if (field == 3) ++relation.kind;
+        expect_changed_snapshot_blocked();
+    }
+    snapshots.clear();
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                        &request, &receipt));
+    EXPECT_EQ(DARTPLANT_EXCEPTION_METADATA_UNAVAILABLE, receipt.exception_metadata);
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_HANDLER_ROOTS);
+    snapshots.push_back(*native);
+    native->abi_key = "stale-capability";
+    EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_get_function_completeness(fixture.runtime, handle,
+                                                                        &request, &receipt));
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_HANDLER_ROOTS);
+    EXPECT_TRUE(receipt.blocked_proofs & DARTPLANT_FUNCTION_PROOF_EXIT_INVENTORY);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_unhook_handle(handle));
+    dartplant_release_hook_handle(handle);
+}
+
+TEST_CASE(PreparedReturnGraphReuseRequiresExactOwnerAndHandlerRoots) {
+    // Synthetic backend coverage: the helper validates installed graph identity;
+    // this test does not claim a live VM metadata capture or native capability.
+    PlanFixture fixture({0, 0, 0, 0}, 1);
+    fixture.Build();
+    fixture.ExistingTargets();
+    auto& method = *fixture.plan->entries[0];
+    auto& hook = *fixture.hooks.front();
+    method.native_exception_metadata =
+        std::make_shared<const dartplant::LiveFunctionExceptionSnapshot>();
+    method.handler_offsets = {4};
+    hook.method_storage->handler_offsets = {4};
+    hook.exit_inventory.graph_closed = true;
+    hook.exit_inventory.code_start = dartplant::MethodTarget(&method);
+    hook.exit_inventory.code_size = dartplant::MethodCodeSize(&method);
+    hook.exit_inventory.root_offsets = {0, 4};
+    EXPECT_EQ(DARTPLANT_OK, dartplant::CheckPlanReturnRoots(&method));
+    hook.exit_inventory.root_offsets = {0};
+    EXPECT_EQ(DARTPLANT_ALREADY_HOOKED, dartplant::CheckPlanReturnRoots(&method));
+    hook.exit_inventory.root_offsets = {0, 4};
+    method.handler_offsets = {8};
+    EXPECT_EQ(DARTPLANT_ALREADY_HOOKED, dartplant::CheckPlanReturnRoots(&method));
+    method.handler_offsets = {4};
+    auto previous = *hook.method_storage;
+    hook.method_storage->function =
+        std::make_shared<dartplant::DartFunctionHandle>(*method.function);
+    ++hook.method_storage->function->owner.image_incarnation_epoch;
+    EXPECT_EQ(DARTPLANT_ALREADY_HOOKED, dartplant::CheckPlanReturnRoots(&method));
+    hook.method_storage = std::make_unique<DartPlantMethod>(previous);
+    EXPECT_EQ(DARTPLANT_OK, dartplant::CheckPlanReturnRoots(&method));
+    // Actual subscription publication / partial removal runs on the same
+    // physical synthetic target, separately from the native proof above.
+    method.native_exception_metadata.reset();
+    method.handler_offsets.clear();
+    hook.method_storage->handler_offsets.clear();
+    DartPlantHookHandle* handles[2]{};
+    uint64_t counts[2]{};
+    for (size_t i = 0; i < 2; ++i) {
+        auto options = fixture.options;
+        options.user_data = &counts[i];
+        options.on_enter = [](DartPlantInvocation*, void* data) {
+            ++*static_cast<uint64_t*>(data);
+        };
+        EXPECT_EQ(DARTPLANT_OK, dartplant_runtime_install_hook_plan(
+                                    fixture.runtime, fixture.plan, &options,
+                                    DARTPLANT_HOOK_REQUIRE_ALL_PROVEN, &handles[i]));
+    }
+    DartPlantArm64Context context{};
+    context.x[15] = 0x1000;
+    context.x[29] = 0x1200;
+    context.x[30] = 0x1400;
+    EXPECT_TRUE(dartplant_arm64_dispatch_enter(&context, &hook).original != nullptr);
+    EXPECT_TRUE(dartplant_arm64_dispatch_leave_from_tls(9, 0, 0).context != nullptr);
+    EXPECT_EQ(1U, counts[0]);
+    EXPECT_EQ(1U, counts[1]);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_unhook_handle(handles[0]));
+    EXPECT_TRUE(dartplant_arm64_dispatch_enter(&context, &hook).original != nullptr);
+    EXPECT_TRUE(dartplant_arm64_dispatch_leave_from_tls(9, 0, 0).context != nullptr);
+    EXPECT_EQ(1U, counts[0]);
+    EXPECT_EQ(2U, counts[1]);
+    EXPECT_EQ(DARTPLANT_OK, dartplant_unhook_handle(handles[1]));
+    for (auto* handle : handles) dartplant_release_hook_handle(handle);
+}
